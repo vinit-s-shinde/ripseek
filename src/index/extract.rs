@@ -1,0 +1,370 @@
+//! Per-file AST extraction for the binary index: symbols, imports, and raw
+//! call/reference identifiers from each declaration body.
+
+use crate::ast::syntax::{extract_declarations_from_tree, LanguageId};
+use crate::index::schema::SUPPORTED_SYMBOL_KINDS;
+use std::collections::{HashMap, HashSet};
+use tree_sitter::{Node, Parser};
+
+const IDENTIFIER_KINDS: &[&str] = &[
+    "identifier",
+    "type_identifier",
+    "field_identifier",
+    "property_identifier",
+    "shorthand_property_identifier",
+    "shorthand_property_identifier_pattern",
+    "private_property_identifier",
+    "namespace_identifier",
+    "jsx_identifier",
+];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtractedImport {
+    pub line: u32,
+    pub signature: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtractedSymbol {
+    pub kind: String,
+    pub name: String,
+    pub signature: String,
+    pub start_line: u32,
+    pub end_line: u32,
+    pub raw_calls: Vec<String>,
+}
+
+/// Extraction result cached/reused by incremental builds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtractedFile {
+    pub language: String,
+    pub line_count: u32,
+    pub symbols: Vec<ExtractedSymbol>,
+    pub imports: Vec<ExtractedImport>,
+}
+
+/// Count logical lines using the same definition as map/extract output.
+pub(crate) fn count_lines(source: &str) -> u32 {
+    u32::try_from(source.lines().count()).unwrap_or(u32::MAX)
+}
+
+/// Parse one source file and extract declarations, imports, and body calls.
+pub fn extract_file(source: &str, language: LanguageId, parser: &mut Parser) -> ExtractedFile {
+    let line_count = count_lines(source);
+    let mut extracted = ExtractedFile {
+        language: language.name().to_string(),
+        line_count,
+        symbols: Vec::new(),
+        imports: Vec::new(),
+    };
+
+    let Some(tree) = language.parse_with_parser(parser, source) else {
+        return extracted;
+    };
+    let declarations = extract_declarations_from_tree(&tree, source);
+
+    let mut declaration_ranges = HashSet::new();
+    let mut body_ranges: HashMap<(usize, usize), usize> = HashMap::new();
+    let mut import_ranges = HashSet::new();
+
+    for declaration in &declarations {
+        let symbol = &declaration.symbol;
+        let declaration_range = (symbol.start_byte, symbol.end_byte);
+        if symbol.is_import() {
+            import_ranges.insert(declaration_range);
+            let signature = symbol.signature.text.trim();
+            if !signature.is_empty() {
+                extracted.imports.push(ExtractedImport {
+                    line: u32::try_from(symbol.span.start).unwrap_or(u32::MAX),
+                    signature: signature.to_string(),
+                });
+            }
+            continue;
+        }
+        if !SUPPORTED_SYMBOL_KINDS.contains(&symbol.kind) {
+            continue;
+        }
+
+        let symbol_index = extracted.symbols.len();
+        let name = symbol
+            .name
+            .clone()
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| fallback_name(symbol.kind, &symbol.signature.text));
+        extracted.symbols.push(ExtractedSymbol {
+            kind: symbol.kind.to_string(),
+            name,
+            signature: symbol.signature.text.clone(),
+            start_line: u32::try_from(symbol.span.start).unwrap_or(u32::MAX),
+            end_line: u32::try_from(symbol.span.end).unwrap_or(u32::MAX),
+            raw_calls: Vec::new(),
+        });
+        declaration_ranges.insert(declaration_range);
+        if let Some((start, end)) = declaration.body_range {
+            if end > start && end <= source.len() {
+                body_ranges.entry((start, end)).or_insert(symbol_index);
+            }
+        }
+    }
+
+    if !extracted.symbols.is_empty() {
+        collect_symbol_calls(
+            tree.root_node(),
+            source,
+            None,
+            &declaration_ranges,
+            &body_ranges,
+            &import_ranges,
+            &mut extracted.symbols,
+        );
+    }
+
+    for symbol in &mut extracted.symbols {
+        symbol.raw_calls.sort();
+        symbol.raw_calls.dedup();
+    }
+    extracted.symbols.sort_by(|left, right| {
+        (
+            left.start_line,
+            left.end_line,
+            left.kind.as_str(),
+            left.name.as_str(),
+            left.signature.as_str(),
+        )
+            .cmp(&(
+                right.start_line,
+                right.end_line,
+                right.kind.as_str(),
+                right.name.as_str(),
+                right.signature.as_str(),
+            ))
+    });
+    extracted.imports.sort_by(|left, right| {
+        (left.line, left.signature.as_str()).cmp(&(right.line, right.signature.as_str()))
+    });
+    extracted.imports.dedup();
+    extracted
+}
+
+fn collect_symbol_calls(
+    node: Node<'_>,
+    source: &str,
+    owner: Option<usize>,
+    declaration_ranges: &HashSet<(usize, usize)>,
+    body_ranges: &HashMap<(usize, usize), usize>,
+    import_ranges: &HashSet<(usize, usize)>,
+    symbols: &mut [ExtractedSymbol],
+) {
+    let range = (node.start_byte(), node.end_byte());
+    if import_ranges.contains(&range) {
+        return;
+    }
+
+    if let Some(&body_owner) = body_ranges.get(&range) {
+        if is_identifier_kind(node.kind()) {
+            record_name(node, source, body_owner, symbols);
+        }
+        let mut cursor = node.walk();
+        for child in node.named_children(&mut cursor) {
+            collect_symbol_calls(
+                child,
+                source,
+                Some(body_owner),
+                declaration_ranges,
+                body_ranges,
+                import_ranges,
+                symbols,
+            );
+        }
+        return;
+    }
+
+    // Entering a nested declaration suppresses the parent's ownership so
+    // method/class headers and nested bodies are attributed to the innermost
+    // symbol body only.
+    let next_owner = if declaration_ranges.contains(&range) {
+        None
+    } else {
+        owner
+    };
+    if let Some(owner_index) = next_owner {
+        if is_identifier_kind(node.kind()) {
+            record_name(node, source, owner_index, symbols);
+        }
+    }
+
+    let mut cursor = node.walk();
+    for child in node.named_children(&mut cursor) {
+        collect_symbol_calls(
+            child,
+            source,
+            next_owner,
+            declaration_ranges,
+            body_ranges,
+            import_ranges,
+            symbols,
+        );
+    }
+}
+
+fn record_name(node: Node<'_>, source: &str, symbol_index: usize, symbols: &mut [ExtractedSymbol]) {
+    let Some(text) = source.get(node.start_byte()..node.end_byte()) else {
+        return;
+    };
+    if !text.is_empty() {
+        if let Some(symbol) = symbols.get_mut(symbol_index) {
+            symbol.raw_calls.push(text.to_string());
+        }
+    }
+}
+
+fn is_identifier_kind(kind: &str) -> bool {
+    IDENTIFIER_KINDS.contains(&kind)
+}
+
+fn fallback_name(kind: &str, signature: &str) -> String {
+    if kind == "impl" {
+        let rest = signature.strip_prefix("impl").map(str::trim).unwrap_or("");
+        if rest.is_empty() {
+            return "impl".to_string();
+        }
+        let end = rest.find(" where ").unwrap_or(rest.len());
+        return rest[..end].to_string();
+    }
+    String::new()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn extract(source: &str, language: LanguageId) -> ExtractedFile {
+        let mut parser = Parser::new();
+        extract_file(source, language, &mut parser)
+    }
+
+    fn raw_calls<'a>(file: &'a ExtractedFile, name: &str) -> &'a [String] {
+        file.symbols
+            .iter()
+            .find(|symbol| symbol.name == name)
+            .unwrap_or_else(|| panic!("missing symbol {name}: {:?}", file.symbols))
+            .raw_calls
+            .as_slice()
+    }
+
+    #[test]
+    fn extracts_rust_symbols_imports_and_body_calls() {
+        let source = r#"use crate::helper;
+
+fn helper() {}
+
+fn main() {
+    helper();
+    helper();
+    missing_target();
+}
+"#;
+        let file = extract(source, LanguageId::Rust);
+        assert_eq!(file.language, "rust");
+        assert_eq!(file.line_count, 9);
+        assert_eq!(file.imports.len(), 1);
+        assert_eq!(file.imports[0].line, 1);
+        assert_eq!(file.imports[0].signature, "use crate::helper;");
+        assert_eq!(raw_calls(&file, "main"), ["helper", "missing_target"]);
+        assert!(raw_calls(&file, "helper").is_empty());
+        assert_eq!(file.symbols.len(), 2);
+    }
+
+    #[test]
+    fn extracts_java_method_calls_without_parent_class_duplication() {
+        let source = r#"import java.util.List;
+
+class Service {
+    void run() {
+        helper();
+    }
+
+    void helper() {}
+}
+"#;
+        let file = extract(source, LanguageId::Java);
+        assert_eq!(file.imports.len(), 1);
+        assert!(file.imports[0].signature.contains("import java.util.List"));
+        assert_eq!(raw_calls(&file, "run"), ["helper"]);
+        assert!(raw_calls(&file, "Service").is_empty());
+        assert_eq!(file.symbols.len(), 3);
+    }
+
+    #[test]
+    fn extracts_python_calls() {
+        let source = r#"import os
+
+def helper():
+    pass
+
+def run():
+    helper()
+"#;
+        let file = extract(source, LanguageId::Python);
+        assert_eq!(file.imports.len(), 1);
+        assert_eq!(file.imports[0].signature, "import os");
+        assert_eq!(raw_calls(&file, "run"), ["helper"]);
+        assert!(raw_calls(&file, "helper").is_empty());
+    }
+
+    #[test]
+    fn extracts_typescript_calls_and_imports() {
+        let source = r#"import { helper } from "./util";
+
+function helper() {}
+
+export function run() {
+  return helper();
+}
+"#;
+        let file = extract(source, LanguageId::TypeScript);
+        assert_eq!(file.imports.len(), 1);
+        assert!(file.imports[0].signature.contains("helper"));
+        assert_eq!(raw_calls(&file, "run"), ["helper"]);
+        assert!(raw_calls(&file, "helper").is_empty());
+    }
+
+    #[test]
+    fn extracts_javascript_calls() {
+        let source = r#"function helper() {}
+function run() {
+  helper();
+}
+"#;
+        let file = extract(source, LanguageId::JavaScript);
+        assert_eq!(raw_calls(&file, "run"), ["helper"]);
+        assert!(raw_calls(&file, "helper").is_empty());
+    }
+
+    #[test]
+    fn derives_impl_names_and_ignores_nested_imports() {
+        let source = r#"struct Runner;
+
+impl Runner {
+    fn execute(&self) {
+        use std::fmt;
+        helper();
+    }
+}
+
+fn helper() {}
+"#;
+        let file = extract(source, LanguageId::Rust);
+        let imp = file
+            .symbols
+            .iter()
+            .find(|symbol| symbol.kind == "impl")
+            .expect("impl symbol");
+        assert_eq!(imp.name, "Runner");
+        assert_eq!(raw_calls(&file, "execute"), ["helper"]);
+        assert!(file
+            .imports
+            .iter()
+            .any(|import| import.signature == "use std::fmt;"));
+    }
+}
