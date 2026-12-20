@@ -1,6 +1,7 @@
 //! `ripseek read`: batch multi-file line reader.
 
 use crate::cli::ReadArgs;
+use crate::tools::{hash, memory};
 use memmap2::MmapOptions;
 use std::borrow::Cow;
 use std::fs::File;
@@ -225,10 +226,35 @@ impl<'a> Iterator for RawLines<'a> {
 
 /// Entry point for `ripseek read`.
 pub fn run(args: ReadArgs) -> Result<i32, String> {
+    let root = std::env::current_dir()
+        .map_err(|err| format!("failed to determine current directory: {err}"))?;
+    let session_id = match (&args.session, args.delta) {
+        (Some(id), _) => {
+            memory::validate_session_id(id)?;
+            Some(id.clone())
+        }
+        (None, true) => Some(memory::DEFAULT_SESSION.to_string()),
+        (None, false) => None,
+    };
+    let mut session_state = match &session_id {
+        Some(id) => Some(memory::load_session(&root, id)?),
+        None => None,
+    };
+    let facts = match memory::load_facts(&root) {
+        Ok(facts) => facts,
+        Err(err) => {
+            eprintln!("warning: {err}");
+            Vec::new()
+        }
+    };
+
     let stdout = io::stdout();
     let mut out = BufWriter::new(stdout.lock());
+    let write_error = |err: io::Error| format!("failed to write output: {err}");
     let mut had_error = false;
     let mut human_blocks = 0usize;
+    let mut any_success = false;
+    let mut touched_paths: Vec<String> = Vec::new();
 
     for raw in &args.targets {
         let target = match parse_target(raw) {
@@ -254,13 +280,44 @@ pub fn run(args: ReadArgs) -> Result<i32, String> {
                 continue;
             }
         };
+        any_success = true;
+        let file_key = memory::relative_key(&root, &target.path);
+        let content_hash = hash::hash_bytes(data.bytes());
+        let unchanged = match (session_state.as_mut(), session_id.is_some()) {
+            (Some(state), true) => {
+                memory::classify_and_record(state, &file_key, &content_hash, target.range)
+            }
+            _ => false,
+        };
+        touched_paths.push(file_key);
+
+        if unchanged {
+            let stub = hash::unchanged_stub(&content_hash);
+            if !args.json {
+                if human_blocks > 0 {
+                    writeln!(out).map_err(write_error)?;
+                }
+                writeln!(out, "== {} ==", target.raw).map_err(write_error)?;
+                writeln!(out, "{stub}").map_err(write_error)?;
+                human_blocks += 1;
+            } else {
+                let record = serde_json::json!({
+                    "type": "unchanged",
+                    "path": display_path,
+                    "hash": content_hash,
+                    "short_hash": hash::short_hash(&content_hash),
+                    "text": stub,
+                });
+                writeln!(out, "{record}").map_err(write_error)?;
+            }
+            continue;
+        }
 
         if !args.json {
             if human_blocks > 0 {
-                writeln!(out).map_err(|err| format!("failed to write output: {err}"))?;
+                writeln!(out).map_err(write_error)?;
             }
-            writeln!(out, "== {} ==", target.raw)
-                .map_err(|err| format!("failed to write output: {err}"))?;
+            writeln!(out, "== {} ==", target.raw).map_err(write_error)?;
         }
 
         let (select_start, select_end) = target.range.unwrap_or((1, usize::MAX));
@@ -276,11 +333,9 @@ pub fn run(args: ReadArgs) -> Result<i32, String> {
                         "line": line.number,
                         "text": text.as_ref(),
                     });
-                    writeln!(out, "{record}")
-                        .map_err(|err| format!("failed to write output: {err}"))?;
+                    writeln!(out, "{record}").map_err(write_error)?;
                 } else {
-                    writeln!(out, "{} | {}", line.number, text)
-                        .map_err(|err| format!("failed to write output: {err}"))?;
+                    writeln!(out, "{} | {}", line.number, text).map_err(write_error)?;
                 }
             }
             if target.range.is_some() && line.number >= select_end {
@@ -312,8 +367,35 @@ pub fn run(args: ReadArgs) -> Result<i32, String> {
         }
     }
 
-    out.flush()
-        .map_err(|err| format!("failed to write output: {err}"))?;
+    if let (Some(id), Some(state)) = (&session_id, &session_state) {
+        if any_success {
+            memory::save_session(&root, id, state)?;
+        }
+    }
+
+    let matched = memory::matching_facts(&facts, &touched_paths);
+    if !matched.is_empty() {
+        if args.json {
+            for fact in &matched {
+                let record = serde_json::json!({
+                    "type": "fact",
+                    "glob": fact.glob,
+                    "fact": fact.fact,
+                });
+                writeln!(out, "{record}").map_err(write_error)?;
+            }
+        } else {
+            if human_blocks > 0 {
+                writeln!(out).map_err(write_error)?;
+            }
+            writeln!(out, "== facts ==").map_err(write_error)?;
+            for fact in &matched {
+                writeln!(out, "[{}] {}", fact.glob, fact.fact).map_err(write_error)?;
+            }
+        }
+    }
+
+    out.flush().map_err(write_error)?;
     Ok(if had_error { 2 } else { 0 })
 }
 
