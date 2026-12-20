@@ -1,0 +1,496 @@
+//! Shared tree-sitter language registry and syntax helpers.
+
+use std::path::Path;
+use tree_sitter::{Language, Node, Parser, Tree};
+
+/// Languages supported by the tree-sitter based `map`, `sym`, `edit`, and
+/// result-shaping passes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LanguageId {
+    Rust,
+    Java,
+    Python,
+    TypeScript,
+    Tsx,
+    JavaScript,
+}
+
+impl LanguageId {
+    /// Resolve a supported language from a file path's extension.
+    pub fn from_path(path: &Path) -> Option<Self> {
+        let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+        match ext.as_str() {
+            "rs" => Some(Self::Rust),
+            "java" => Some(Self::Java),
+            "py" | "pyi" => Some(Self::Python),
+            "ts" | "mts" | "cts" => Some(Self::TypeScript),
+            "tsx" => Some(Self::Tsx),
+            "js" | "jsx" | "mjs" | "cjs" => Some(Self::JavaScript),
+            _ => None,
+        }
+    }
+
+    /// Human-readable language name used in map output.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Rust => "rust",
+            Self::Java => "java",
+            Self::Python => "python",
+            Self::TypeScript => "typescript",
+            Self::Tsx => "tsx",
+            Self::JavaScript => "javascript",
+        }
+    }
+
+    pub fn ts_language(self) -> Language {
+        match self {
+            Self::Rust => tree_sitter_rust::LANGUAGE.into(),
+            Self::Java => tree_sitter_java::LANGUAGE.into(),
+            Self::Python => tree_sitter_python::LANGUAGE.into(),
+            Self::TypeScript => tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
+            Self::Tsx => tree_sitter_typescript::LANGUAGE_TSX.into(),
+            Self::JavaScript => tree_sitter_javascript::LANGUAGE.into(),
+        }
+    }
+
+    /// Parse UTF-8 source reusing a caller-owned tree-sitter parser.
+    pub fn parse_with_parser(self, parser: &mut Parser, source: &str) -> Option<Tree> {
+        parser.set_language(&self.ts_language()).ok()?;
+        parser.parse(source, None)
+    }
+
+    /// Parse UTF-8 source into a tree-sitter syntax tree.
+    pub fn parse(self, source: &str) -> Option<Tree> {
+        let mut parser = Parser::new();
+        self.parse_with_parser(&mut parser, source)
+    }
+
+    /// Line numbers (1-based) containing `ERROR` nodes in the parsed source.
+    pub fn error_lines(self, source: &str) -> Vec<usize> {
+        let Some(tree) = self.parse(source) else {
+            return Vec::new();
+        };
+        let mut lines = Vec::new();
+        collect_error_lines(tree.root_node(), &mut lines);
+        lines.sort_unstable();
+        lines.dedup();
+        lines
+    }
+}
+
+fn collect_error_lines(node: Node<'_>, lines: &mut Vec<usize>) {
+    if node.is_error() {
+        lines.push(node.start_position().row + 1);
+        return;
+    }
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        collect_error_lines(child, lines);
+    }
+}
+
+/// Inclusive 1-indexed line range for a declaration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LineSpan {
+    pub start: usize,
+    pub end: usize,
+}
+
+impl LineSpan {
+    pub fn new(start: usize, end: usize) -> Self {
+        Self { start, end }
+    }
+
+    pub fn contains(self, line: usize) -> bool {
+        self.start <= line && line <= self.end
+    }
+
+    pub fn len(self) -> usize {
+        self.end.saturating_sub(self.start) + 1
+    }
+
+    pub fn is_empty(self) -> bool {
+        self.len() == 0
+    }
+}
+
+/// Normalized declaration header plus the source bytes it came from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Signature {
+    pub text: String,
+    /// 1-indexed line where the signature starts.
+    pub line: usize,
+    /// Byte range of the raw declaration header, before normalization.
+    pub start_byte: usize,
+    pub end_byte: usize,
+}
+
+/// One tree-sitter declaration with its signature, body span, and byte range.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Symbol {
+    pub kind: &'static str,
+    pub name: Option<String>,
+    pub signature: Signature,
+    pub span: LineSpan,
+    /// Byte range covering the whole declaration (including the body).
+    pub start_byte: usize,
+    pub end_byte: usize,
+}
+
+impl Symbol {
+    /// 1-indexed line where the declaration starts.
+    pub fn line(&self) -> usize {
+        self.span.start
+    }
+
+    /// Raw source text for the whole declaration, when the source still
+    /// matches the parse.
+    pub fn text<'a>(&self, source: &'a str) -> &'a str {
+        source.get(self.start_byte..self.end_byte).unwrap_or("")
+    }
+
+    pub fn is_import(&self) -> bool {
+        self.kind == "import"
+    }
+}
+
+/// Extract all structural declarations from source using the language grammar.
+pub fn extract_symbols(source: &str, language: LanguageId) -> Vec<Symbol> {
+    let mut parser = Parser::new();
+    extract_symbols_with_parser(source, language, &mut parser)
+}
+
+/// Extract declarations reusing a caller-owned parser.
+pub fn extract_symbols_with_parser(
+    source: &str,
+    language: LanguageId,
+    parser: &mut Parser,
+) -> Vec<Symbol> {
+    let Some(tree) = language.parse_with_parser(parser, source) else {
+        return Vec::new();
+    };
+    let mut symbols = Vec::new();
+    visit_node(tree.root_node(), source, &mut symbols);
+    symbols
+}
+
+fn visit_node(node: Node<'_>, source: &str, symbols: &mut Vec<Symbol>) {
+    let kind = node.kind();
+
+    if matches!(kind, "export_statement") {
+        visit_export(node, source, symbols);
+        return;
+    }
+
+    if let Some(symbol_kind) = symbol_kind(node, source) {
+        symbols.push(make_symbol(node, source, symbol_kind));
+    }
+
+    let mut cursor = node.walk();
+    for child in node.named_children(&mut cursor) {
+        visit_node(child, source, symbols);
+    }
+}
+
+/// Handle JavaScript/TypeScript `export` wrappers so declarations keep their
+/// export prefix and re-exports count as imports.
+fn visit_export(node: Node<'_>, source: &str, symbols: &mut Vec<Symbol>) {
+    if let Some(declaration) = node.child_by_field_name("declaration") {
+        if let Some(kind) = symbol_kind_for_declaration(declaration, source) {
+            let symbol = make_symbol_span(node, declaration, source, kind);
+            symbols.push(symbol);
+            // Recurse into the wrapped declaration's children (methods etc.)
+            // without emitting the declaration itself a second time.
+            let mut cursor = declaration.walk();
+            for child in declaration.named_children(&mut cursor) {
+                visit_node(child, source, symbols);
+            }
+            return;
+        }
+        // Unrecognized declaration (e.g. `export const ...`): traverse it.
+        let mut cursor = node.walk();
+        for child in node.named_children(&mut cursor) {
+            visit_node(child, source, symbols);
+        }
+        return;
+    }
+
+    if node.child_by_field_name("source").is_some() {
+        let signature = normalize_import_signature(node_text(node, source));
+        if !signature.is_empty() {
+            let line = node.start_position().row + 1;
+            symbols.push(Symbol {
+                kind: "import",
+                name: None,
+                signature: Signature {
+                    text: signature,
+                    line,
+                    start_byte: node.start_byte(),
+                    end_byte: node.end_byte(),
+                },
+                span: LineSpan::new(line, node.end_position().row + 1),
+                start_byte: node.start_byte(),
+                end_byte: node.end_byte(),
+            });
+        }
+    }
+}
+
+fn symbol_kind(node: Node<'_>, source: &str) -> Option<&'static str> {
+    symbol_kind_for_declaration(node, source)
+}
+
+fn symbol_kind_for_declaration(node: Node<'_>, source: &str) -> Option<&'static str> {
+    let kind = node.kind();
+    match kind {
+        "use_declaration" | "import_declaration" | "import_statement" | "import_from_statement" => {
+            Some("import")
+        }
+        "class_declaration"
+        | "abstract_class_declaration"
+        | "record_declaration"
+        | "class_definition" => Some("class"),
+        "interface_declaration" => Some("interface"),
+        "struct_item" => Some("struct"),
+        "enum_item" | "enum_declaration" => Some("enum"),
+        "trait_item" => Some("trait"),
+        "impl_item" => Some("impl"),
+        "function_item"
+        | "function_signature_item"
+        | "function_declaration"
+        | "generator_function_declaration"
+        | "function_signature"
+        | "function_definition" => {
+            if is_method_context(node, source) {
+                Some("method")
+            } else {
+                Some("function")
+            }
+        }
+        "method_declaration"
+        | "constructor_declaration"
+        | "compact_constructor_declaration"
+        | "method_definition"
+        | "method_signature"
+        | "abstract_method_signature" => Some("method"),
+        _ => None,
+    }
+}
+
+fn is_method_context(node: Node<'_>, _source: &str) -> bool {
+    let mut current = node.parent();
+    while let Some(parent) = current {
+        match parent.kind() {
+            "impl_item" | "trait_item" | "class_definition" | "class_body" => return true,
+            _ => current = parent.parent(),
+        }
+    }
+    false
+}
+
+fn symbol_body(node: Node<'_>) -> Option<Node<'_>> {
+    node.child_by_field_name("body")
+}
+
+fn make_symbol(node: Node<'_>, source: &str, kind: &'static str) -> Symbol {
+    make_symbol_span(node, node, source, kind)
+}
+
+/// Build a symbol whose line starts at `outer` but whose body/header is read
+/// from `declaration` (used for `export` wrappers).
+fn make_symbol_span(
+    outer: Node<'_>,
+    declaration: Node<'_>,
+    source: &str,
+    kind: &'static str,
+) -> Symbol {
+    let line = outer.start_position().row + 1;
+    let name = declaration
+        .child_by_field_name("name")
+        .map(|name_node| node_text(name_node, source).to_string());
+    let (signature, signature_end) = if kind == "import" {
+        (
+            normalize_import_signature(node_text(declaration, source)),
+            declaration.end_byte(),
+        )
+    } else if let Some(body) = symbol_body(declaration) {
+        let start = outer.start_byte();
+        let end = body.start_byte().max(start).min(declaration.end_byte());
+        (normalize_signature(&source[start..end]), end)
+    } else {
+        (
+            normalize_signature(node_text(declaration, source)),
+            declaration.end_byte(),
+        )
+    };
+    Symbol {
+        kind,
+        name,
+        signature: Signature {
+            text: signature,
+            line,
+            start_byte: outer.start_byte(),
+            end_byte: signature_end,
+        },
+        span: LineSpan::new(line, outer.end_position().row + 1),
+        start_byte: outer.start_byte(),
+        end_byte: outer.end_byte(),
+    }
+}
+
+fn node_text<'a>(node: Node<'_>, source: &'a str) -> &'a str {
+    &source[node.start_byte()..node.end_byte()]
+}
+
+/// Return the innermost non-import symbol whose span contains `line`.
+///
+/// Ties are resolved by source order so results stay deterministic.
+pub fn enclosing_symbol(symbols: &[Symbol], line: usize) -> Option<&Symbol> {
+    symbols
+        .iter()
+        .filter(|symbol| !symbol.is_import() && symbol.span.contains(line))
+        .min_by_key(|symbol| (symbol.span.len(), symbol.start_byte))
+}
+
+/// Return every non-import definition whose bare name equals `name`.
+pub fn find_symbols_by_name<'a>(symbols: &'a [Symbol], name: &str) -> Vec<&'a Symbol> {
+    symbols
+        .iter()
+        .filter(|symbol| !symbol.is_import() && symbol.name.as_deref() == Some(name))
+        .collect()
+}
+
+/// Collapse runs of whitespace in a declaration header into one line.
+pub fn normalize_signature(raw: &str) -> String {
+    let mut signature = collapse_whitespace(raw);
+    // Strip a trailing body opener / terminator / Python colon that belongs to
+    // the block, not the signature.
+    while let Some(stripped) = signature.strip_suffix(['{', ';', ':']) {
+        let trimmed = stripped.trim_end();
+        if trimmed.len() == signature.len() {
+            break;
+        }
+        signature = trimmed.to_string();
+    }
+    signature
+}
+
+/// Collapse whitespace in an import statement while keeping its terminator.
+pub fn normalize_import_signature(raw: &str) -> String {
+    collapse_whitespace(raw)
+}
+
+fn collapse_whitespace(raw: &str) -> String {
+    raw.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[test]
+    fn maps_extensions_to_languages() {
+        assert_eq!(
+            LanguageId::from_path(&PathBuf::from("a.rs")),
+            Some(LanguageId::Rust)
+        );
+        assert_eq!(
+            LanguageId::from_path(&PathBuf::from("A.JAVA")),
+            Some(LanguageId::Java)
+        );
+        assert_eq!(
+            LanguageId::from_path(&PathBuf::from("x.py")),
+            Some(LanguageId::Python)
+        );
+        assert_eq!(
+            LanguageId::from_path(&PathBuf::from("x.pyi")),
+            Some(LanguageId::Python)
+        );
+        assert_eq!(
+            LanguageId::from_path(&PathBuf::from("x.ts")),
+            Some(LanguageId::TypeScript)
+        );
+        assert_eq!(
+            LanguageId::from_path(&PathBuf::from("x.tsx")),
+            Some(LanguageId::Tsx)
+        );
+        assert_eq!(
+            LanguageId::from_path(&PathBuf::from("x.jsx")),
+            Some(LanguageId::JavaScript)
+        );
+        assert_eq!(LanguageId::from_path(&PathBuf::from("x.toml")), None);
+        assert_eq!(LanguageId::from_path(&PathBuf::from("README")), None);
+    }
+
+    #[test]
+    fn all_grammars_parse_without_errors() {
+        let samples = [
+            (LanguageId::Rust, "fn main() {}\n"),
+            (LanguageId::Java, "class A { void run() {} }\n"),
+            (LanguageId::Python, "def run():\n    pass\n"),
+            (
+                LanguageId::TypeScript,
+                "function run(x: number): number { return x; }\n",
+            ),
+            (LanguageId::Tsx, "const App = () => <div />;\n"),
+            (LanguageId::JavaScript, "function run(x) { return x; }\n"),
+        ];
+        for (language, source) in samples {
+            let tree = language.parse(source).expect("grammar loads");
+            assert!(
+                !tree.root_node().has_error(),
+                "{language:?} sample should parse cleanly"
+            );
+            assert!(language.error_lines(source).is_empty());
+        }
+    }
+
+    #[test]
+    fn reports_error_lines() {
+        let lines = LanguageId::Rust.error_lines("fn main() {\n    let x = ;\n}\n");
+        assert!(!lines.is_empty(), "expected an ERROR node");
+        assert!(lines.contains(&2), "{lines:?}");
+    }
+
+    #[test]
+    fn signatures_collapse_whitespace_and_strip_terminators() {
+        assert_eq!(normalize_signature("pub fn  main( ) {"), "pub fn main( )");
+        assert_eq!(normalize_signature("def run(self):\n    "), "def run(self)");
+        assert_eq!(normalize_signature("impl Foo for Bar "), "impl Foo for Bar");
+        assert_eq!(normalize_signature("void run();"), "void run()");
+    }
+
+    #[test]
+    fn extracts_spans_names_and_full_text() {
+        let source = "pub fn main() {\n    let secret_body = 1;\n}\n";
+        let symbols = extract_symbols(source, LanguageId::Rust);
+        let main = find_symbols_by_name(&symbols, "main")
+            .into_iter()
+            .next()
+            .expect("main symbol");
+        assert_eq!(main.kind, "function");
+        assert_eq!(main.signature.text, "pub fn main()");
+        assert_eq!(main.span, LineSpan::new(1, 3));
+        assert!(main.text(source).contains("secret_body"));
+        assert!(enclosing_symbol(&symbols, 2)
+            .is_some_and(|symbol| symbol.name.as_deref() == Some("main")));
+        assert!(enclosing_symbol(&symbols, 99).is_none());
+    }
+
+    #[test]
+    fn enclosing_symbol_prefers_the_innermost_declaration() {
+        let source = r#"impl Runner for Config {
+    pub fn run(&self) -> bool {
+        true
+    }
+}
+"#;
+        let symbols = extract_symbols(source, LanguageId::Rust);
+        let enclosing = enclosing_symbol(&symbols, 2).expect("enclosing symbol");
+        assert_eq!(enclosing.kind, "method");
+        assert_eq!(enclosing.name.as_deref(), Some("run"));
+        let span = enclosing.span;
+        assert_eq!(span, LineSpan::new(2, 4));
+    }
+}

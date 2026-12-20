@@ -1,0 +1,350 @@
+//! `ripseek sym`: extract one symbol definition by name with its signature and
+//! body (or signature only), using the shared tree-sitter symbol helpers.
+
+use crate::ast::syntax::{extract_symbols_with_parser, find_symbols_by_name, LanguageId, Symbol};
+use crate::cli::SymArgs;
+use ignore::{DirEntry, WalkBuilder};
+use std::fs::File;
+use std::io::{self, BufWriter, Read, Write};
+use std::path::Path;
+use tree_sitter::Parser;
+
+/// Directories that are always skipped, even with custom ignore files.
+const HARD_SKIP_DIRS: &[&str] = &[".git", "target", "node_modules", "build", ".gradle"];
+/// Files larger than this are skipped to keep symbol lookup fast.
+const MAX_SYMBOL_FILE_BYTES: u64 = 2 * 1024 * 1024;
+
+#[derive(Debug, Clone)]
+struct SymbolMatch {
+    path: String,
+    symbol: Symbol,
+    body: String,
+}
+
+/// Entry point for `ripseek sym <NAME> [PATH]`.
+pub fn run(args: SymArgs) -> Result<(), String> {
+    let name = args.name.trim();
+    if name.is_empty() {
+        return Err("symbol name must not be empty".to_string());
+    }
+    if !args.path.exists() {
+        return Err(format!("path does not exist: {}", args.path.display()));
+    }
+
+    let matches = find_matches(&args.path, name)?;
+    let stdout = io::stdout();
+    let mut out = BufWriter::new(stdout.lock());
+    write_matches(&matches, args.json, args.signature_only, &mut out)?;
+    out.flush()
+        .map_err(|err| format!("failed to write output: {err}"))
+}
+
+fn find_matches(root: &Path, name: &str) -> Result<Vec<SymbolMatch>, String> {
+    let mut parser = Parser::new();
+    let mut matches = Vec::new();
+
+    if root.is_file() {
+        collect_from_file(root, name, &mut parser, &mut matches);
+    } else {
+        let mut builder = WalkBuilder::new(root);
+        builder
+            .hidden(true)
+            .git_ignore(true)
+            .git_global(true)
+            .git_exclude(true)
+            .ignore(true)
+            .parents(true)
+            .require_git(false)
+            .filter_entry(|entry| !is_hard_skipped_dir(entry));
+
+        for result in builder.build() {
+            let Ok(entry) = result else {
+                continue;
+            };
+            if !entry.file_type().is_some_and(|ft| ft.is_file()) {
+                continue;
+            }
+            collect_from_file(entry.path(), name, &mut parser, &mut matches);
+        }
+    }
+
+    matches.sort_by(|a, b| {
+        a.path
+            .cmp(&b.path)
+            .then_with(|| a.symbol.span.start.cmp(&b.symbol.span.start))
+            .then_with(|| a.symbol.kind.cmp(b.symbol.kind))
+            .then_with(|| a.symbol.name.cmp(&b.symbol.name))
+    });
+    Ok(matches)
+}
+
+fn is_hard_skipped_dir(entry: &DirEntry) -> bool {
+    if entry.depth() == 0 {
+        return false;
+    }
+    let Some(name) = entry.file_name().to_str() else {
+        return false;
+    };
+    entry.file_type().is_some_and(|ft| ft.is_dir())
+        && HARD_SKIP_DIRS
+            .iter()
+            .any(|skipped| name.eq_ignore_ascii_case(skipped))
+}
+
+fn collect_from_file(path: &Path, name: &str, parser: &mut Parser, matches: &mut Vec<SymbolMatch>) {
+    let Some(language) = LanguageId::from_path(path) else {
+        return;
+    };
+    let Some(source) = read_text_file(path) else {
+        return;
+    };
+    let symbols = extract_symbols_with_parser(&source, language, parser);
+    let display = display_path(path);
+    for symbol in find_symbols_by_name(&symbols, name) {
+        let body = symbol
+            .text(&source)
+            .replace("\r\n", "\n")
+            .trim_end()
+            .to_string();
+        matches.push(SymbolMatch {
+            path: display.clone(),
+            symbol: symbol.clone(),
+            body,
+        });
+    }
+}
+
+fn read_text_file(path: &Path) -> Option<String> {
+    let file = File::open(path).ok()?;
+    let metadata = file.metadata().ok()?;
+    if metadata.len() > MAX_SYMBOL_FILE_BYTES {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    file.take(MAX_SYMBOL_FILE_BYTES.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > MAX_SYMBOL_FILE_BYTES {
+        return None;
+    }
+    if memchr::memchr(0, &bytes).is_some() {
+        return None;
+    }
+    String::from_utf8(bytes).ok()
+}
+
+fn display_path(path: &Path) -> String {
+    let cleaned = match path.strip_prefix(".") {
+        Ok(stripped) if !stripped.as_os_str().is_empty() => stripped,
+        _ => path,
+    };
+    cleaned.to_string_lossy().into_owned()
+}
+
+fn write_matches<W: Write>(
+    matches: &[SymbolMatch],
+    json: bool,
+    signature_only: bool,
+    out: &mut W,
+) -> Result<(), String> {
+    for (index, matched) in matches.iter().enumerate() {
+        if json {
+            let mut object = serde_json::Map::new();
+            object.insert("type".into(), "symbol".into());
+            object.insert("path".into(), matched.path.clone().into());
+            object.insert(
+                "name".into(),
+                matched.symbol.name.clone().unwrap_or_default().into(),
+            );
+            object.insert("kind".into(), matched.symbol.kind.into());
+            object.insert(
+                "signature".into(),
+                matched.symbol.signature.text.clone().into(),
+            );
+            object.insert("start_line".into(), matched.symbol.span.start.into());
+            object.insert("end_line".into(), matched.symbol.span.end.into());
+            if !signature_only {
+                object.insert("body".into(), matched.body.clone().into());
+            }
+            writeln!(out, "{}", serde_json::Value::Object(object))
+                .map_err(|err| format!("failed to write output: {err}"))?;
+        } else {
+            if index > 0 {
+                writeln!(out).map_err(|err| format!("failed to write output: {err}"))?;
+            }
+            let name = matched.symbol.name.as_deref().unwrap_or("");
+            writeln!(
+                out,
+                "== {}:{}-{} ({} {}) ==",
+                matched.path,
+                matched.symbol.span.start,
+                matched.symbol.span.end,
+                matched.symbol.kind,
+                name
+            )
+            .map_err(|err| format!("failed to write output: {err}"))?;
+            if signature_only {
+                writeln!(out, "{}", matched.symbol.signature.text)
+                    .map_err(|err| format!("failed to write output: {err}"))?;
+            } else if matched.body.is_empty() {
+                writeln!(out, "{}", matched.symbol.signature.text)
+                    .map_err(|err| format!("failed to write output: {err}"))?;
+            } else {
+                writeln!(out, "{}", matched.body)
+                    .map_err(|err| format!("failed to write output: {err}"))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "ripseek-sym-unit-{label}-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("system time")
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    fn write_file(root: &Path, relative: &str, contents: &str) {
+        let path = root.join(relative);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).expect("create parent");
+        }
+        fs::write(path, contents).expect("write file");
+    }
+
+    fn render_string(matches: &[SymbolMatch], json: bool, signature_only: bool) -> String {
+        let mut buffer = Vec::new();
+        write_matches(matches, json, signature_only, &mut buffer).expect("render");
+        String::from_utf8(buffer).expect("utf8 output")
+    }
+
+    #[test]
+    fn finds_matching_definitions_across_languages() {
+        let dir = temp_dir("multi");
+        write_file(
+            &dir,
+            "src/app.rs",
+            "pub struct Target;\n\npub fn target() {\n    let secret_body = 1;\n}\n\npub fn other() {}\n",
+        );
+        write_file(
+            &dir,
+            "src/app.py",
+            "def other():\n    return 1\n\ndef target(value):\n    return value + 1\n",
+        );
+        write_file(
+            &dir,
+            "src/Service.java",
+            "class Service {\n    void target() {\n        int value = 2;\n    }\n}\n",
+        );
+        write_file(
+            &dir,
+            "src/app.ts",
+            "export function target(x: number): number {\n  return x * 2;\n}\n",
+        );
+        write_file(&dir, "target/ignored.rs", "pub fn target() {}\n");
+        write_file(&dir, "notes.txt", "target\n");
+
+        let matches = find_matches(&dir, "target").expect("find matches");
+        assert_eq!(matches.len(), 4, "{matches:?}");
+        let rust = matches
+            .iter()
+            .find(|m| m.path.ends_with("app.rs"))
+            .expect("rust match");
+        assert_eq!(rust.symbol.kind, "function");
+        assert_eq!(rust.symbol.signature.text, "pub fn target()");
+        assert_eq!(rust.symbol.span.start, 3);
+        assert_eq!(rust.symbol.span.end, 5);
+        assert!(rust.body.contains("secret_body"), "{}", rust.body);
+
+        let python = matches
+            .iter()
+            .find(|m| m.path.ends_with("app.py"))
+            .expect("python match");
+        assert_eq!(python.symbol.kind, "function");
+        assert_eq!(python.symbol.span.start, 4);
+        assert_eq!(python.symbol.span.end, 5);
+        assert!(python.body.contains("return value + 1"), "{}", python.body);
+
+        assert!(matches
+            .iter()
+            .any(|m| m.path.ends_with("Service.java") && m.symbol.kind == "method"));
+        assert!(matches.iter().any(|m| m.path.ends_with("app.ts")
+            && m.symbol.signature.text.contains("export function target")));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn signature_only_omits_body_in_text_and_json() {
+        let dir = temp_dir("signature");
+        write_file(
+            &dir,
+            "lib.rs",
+            "pub fn compute(value: u32) -> u32 {\n    value * 2\n}\n",
+        );
+        let matches = find_matches(&dir, "compute").expect("find matches");
+        assert_eq!(matches.len(), 1);
+
+        let text = render_string(&matches, false, true);
+        assert!(text.contains("== "), "{text}");
+        assert!(text.contains(":1-3 (function compute) =="), "{text}");
+        assert!(text.contains("pub fn compute(value: u32) -> u32"), "{text}");
+        assert!(!text.contains("value * 2"), "{text}");
+
+        let json = render_string(&matches, true, true);
+        let record: serde_json::Value = serde_json::from_str(json.trim()).expect("valid JSON");
+        assert_eq!(record["type"], "symbol");
+        assert_eq!(record["name"], "compute");
+        assert_eq!(record["kind"], "function");
+        assert_eq!(record["start_line"], 1);
+        assert_eq!(record["end_line"], 3);
+        assert!(record["body"].is_null(), "{record}");
+
+        let full = render_string(&matches, false, false);
+        assert!(full.contains("value * 2"), "{full}");
+        let full_json: serde_json::Value =
+            serde_json::from_str(render_string(&matches, true, false).trim()).expect("valid JSON");
+        assert!(full_json["body"]
+            .as_str()
+            .is_some_and(|body| body.contains("value * 2")));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn skips_ignored_files_and_returns_empty_when_missing() {
+        let dir = temp_dir("ignore");
+        write_file(&dir, ".gitignore", "ignored.rs\n");
+        write_file(&dir, "ignored.rs", "pub fn wanted() {}\n");
+        write_file(&dir, "src/keep.rs", "pub fn wanted() {}\n");
+        write_file(&dir, "target/skip.rs", "pub fn wanted() {}\n");
+
+        let matches = find_matches(&dir, "wanted").expect("find matches");
+        assert_eq!(matches.len(), 1, "{matches:?}");
+        assert!(
+            matches[0].path.ends_with("keep.rs"),
+            "{:?}",
+            matches[0].path
+        );
+
+        let missing = find_matches(&dir, "does_not_exist").expect("find matches");
+        assert!(missing.is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
