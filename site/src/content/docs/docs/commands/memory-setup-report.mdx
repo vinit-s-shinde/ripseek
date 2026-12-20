@@ -1,0 +1,193 @@
+---
+title: memory, setup & report
+description: Scoped repository facts (`memory`), AI agent instruction setup (`setup`), and local redacted bug-report drafts (`report`/`feedback`).
+---
+
+import { Tabs, TabItem } from '@astrojs/starlight/components';
+
+# `ripseek memory`, `ripseek setup`, & `ripseek report`
+
+`ripseek memory [add|list|check]` manages scoped repository facts stored in `.ripseek/facts.json`. `ripseek setup [--global | --project] [--dry-run] [--yes]` configures AI coding agent instruction files. `ripseek report` (alias `feedback`) generates a local, redacted bug-report draft and a prefilled GitHub issue URL.
+
+**`memory` purpose:** Record short, git-trackable invariants (e.g. "auth tokens use UTC seconds") that attach automatically when matching files are read or edited.
+
+**`setup` purpose:** Safely update installed agent instruction files (`~/.claude/CLAUDE.md`, `~/.config/opencode/AGENTS.md`, `~/.gemini/GEMINI.md`, `~/.codex/AGENTS.md`) or the project's `./AGENTS.md`, wrapped in idempotent `<!-- ripseek:start -->` / `<!-- ripseek:end -->` markers.
+
+**`report` purpose:** Produce a safe, local-only bug-report draft (stdout only, never posts) with secrets and home paths redacted, plus a prefilled GitHub issue URL. Always ask the human before submitting.
+
+**Aliases:** `report` → `feedback`.
+
+## `ripseek memory [add|list|check]`
+
+### Syntax
+
+```
+ripseek memory [add <GLOB> <FACT> | list [--json] | check [PATHS]... [--json]]
+```
+
+| Subcommand | Description |
+| --- | --- |
+| `add <GLOB> <FACT>` | Record a scoped fact rule in `.ripseek/facts.json` (idempotent on identical pairs). |
+| `list [--json]` | Print all recorded facts (`{"type":"fact","glob","fact"}` in JSONL mode). |
+| `check [PATHS]... [--json]` | With paths, show facts matching each path; with no paths, validate `.ripseek/facts.json` (`N fact(s) valid`). |
+
+
+### Quick-start recipes
+
+<Tabs>
+<TabItem label="PowerShell">
+
+```powershell
+# Record a scoped team rule
+ripseek memory add "src/mcp/**" "Never write raw diagnostics to process stdout or stderr."
+
+# List all facts
+ripseek memory list
+
+# Check facts matching a path
+ripseek memory check src/mcp/server.rs
+```
+
+</TabItem>
+<TabItem label="bash / zsh">
+
+```bash
+# Record a scoped team rule
+ripseek memory add "src/mcp/**" "Never write raw diagnostics to process stdout or stderr."
+
+# List all facts
+ripseek memory list
+
+# Check facts matching a path
+ripseek memory check src/mcp/server.rs
+```
+
+</TabItem>
+</Tabs>
+
+- Patterns accept `*`, `?`, and `**`; patterns without `/` match basenames at any depth.
+- Matching facts automatically attach to `read` and `edit` runs (printed under `== facts ==` in human output, or as `{"type":"fact",...}` records in JSONL).
+- `.ripseek/facts.json` schema: `{ "version": 1, "facts": [{ "glob": string, "fact": string }] }`.
+
+## `ripseek setup [--global | --project] [--dry-run] [--yes]`
+
+### Syntax
+
+```
+ripseek setup [--global | --project] [--dry-run] [--yes]
+```
+
+| Flag | Default | Aliases | Conflicts with | Description |
+| --- | --- | --- | --- | --- |
+| `--global` | on (when `--project` omitted) | — | `--project` | Update existing user-level agent directories under `$HOME` / `%USERPROFILE%`. |
+| `--project` | off | — | `--global` | Create or update `./AGENTS.md` in the current directory. |
+| `--dry-run` | off | — | — | Preview planned changes without modifying any files. |
+| `-y, --yes` | off | `--yes` | — | Skip the confirmation prompt before writing. |
+
+
+### Quick-start recipes
+
+<Tabs>
+<TabItem label="PowerShell">
+
+```powershell
+# Preview which installed agent configs would be created or updated
+ripseek setup --dry-run
+
+# Configure installed global agent directories
+ripseek setup
+
+# Write/update ./AGENTS.md in the current project repository
+ripseek setup --project
+
+# Skip the confirmation prompt
+ripseek setup --project --yes
+```
+
+</TabItem>
+<TabItem label="bash / zsh">
+
+```bash
+# Preview which installed agent configs would be created or updated
+ripseek setup --dry-run
+
+# Configure installed global agent directories
+ripseek setup
+
+# Write/update ./AGENTS.md in the current project repository
+ripseek setup --project
+
+# Skip the confirmation prompt
+ripseek setup --project --yes
+```
+
+</TabItem>
+</Tabs>
+
+### Supported agent config paths
+
+`setup` touches these directories/files (only where they already exist in `--global` mode; it never creates folders for tools you haven't installed):
+
+- `~/.claude/CLAUDE.md` (Claude Code)
+- `~/.config/opencode/AGENTS.md` (OpenCode)
+- `~/.gemini/GEMINI.md` (Antigravity / Gemini CLI)
+- `~/.codex/AGENTS.md` (Codex CLI)
+- `./AGENTS.md` (project root, with `--project`)
+
+- Instructions are wrapped in `<!-- ripseek:start -->` / `<!-- ripseek:end -->` markers so re-runs update cleanly in place (idempotent).
+- Writes are atomic via temp-file + rename.
+- `setup` only updates agent instruction files; it never modifies source files.
+
+## `ripseek report` (alias `feedback`)
+
+### Syntax
+
+```
+ripseek report [--command <COMMAND>] [--error <TEXT>] [--notes <TEXT>] [--json]
+```
+
+| Flag | Description |
+| --- | --- |
+| `--command <COMMAND>` | Command line that triggered the issue (secrets and home paths are redacted). |
+| `--error <TEXT>` | Error message or traceback to include (truncated and redacted). |
+| `--notes <TEXT>` | Extra context or reproduction notes (truncated and redacted). |
+| `--json` | Emit the report draft as a single JSON record `{"type":"report","title","body","url","version","os","arch"}`. |
+
+
+### Behavior
+
+- Generates a local, redacted Markdown bug-report draft and a prefilled `https://github.com/vinit-s-shinde/ripseek/issues/new` URL on **stdout only** — never sends network requests.
+- Redacts private keys, `Bearer` tokens, GitHub/AWS/Google tokens, secret assignments/flags/query params, and home paths.
+- Length bounds: `command` 500 chars, `error` 4000 chars, `notes` 2000 chars, `title` ~80 chars.
+
+### Safe bug-reporting rule (exact)
+
+> If you hit a real `ripseek` bug (panic, broken `--json` contract, wrong AST match/edit, or severe slowdown), you may prepare a redacted draft with `ripseek report`, but **always ask the human developer for permission before opening or submitting an issue. Never post automatically.**
+
+This rule is embedded in the MCP server's `initialize` instructions and in `ripseek setup`. `report` is read-only and safe to run offline.
+
+## Warnings, error cases & exit codes
+
+- Exit `0`: `memory`, `setup`, and `report` completed successfully.
+- Exit `2`: CLI/validation error (missing `glob`/`fact` for `memory add`, malformed `.ripseek/facts.json`, etc.).
+
+## When to use this vs...
+
+| Task | Use | Why |
+| --- | --- | --- |
+| Record a repo-specific invariant | `memory add <GLOB> <FACT>` | Auto-attaches to matching `read`/`edit` paths. |
+| Configure an AI agent to use ripseek | `setup [--global | --project]` | Idempotent markers, atomic writes, agent config paths. |
+| Draft a bug report for a ripseek failure | `report --command ... --error ...` | Local-only, redacted, prefilled issue URL; ask human first. |
+| Inspect changes after an edit | `diff` / `blame` | See <a href="/docs/commands/err-and-git/">err, diff & blame</a>. |
+
+
+`memory` and `report` are exposed over MCP as the `memory` and `report` tools. `setup` is **CLI-only** and not exposed over MCP. `err` is also CLI-only.
+
+## Related pages
+
+- [read](/docs/commands/read/) — facts auto-attach to matching reads
+- [edit & undo](/docs/commands/edit/) — facts auto-attach to matching edits
+- [err, diff & blame](/docs/commands/err-and-git/) — compact git context and condensed errors
+- [Workspace State (.ripseek/)](/docs/workspace-state/) — `.ripseek/facts.json` schema and `.gitignore` guidance
+- [JSON Output & Tooling Schemas](/docs/json-schemas/) — memory/report JSON field definitions
+- [serve --mcp](/docs/commands/mcp/) — warm native MCP server (13 tools; `err`/`setup` CLI-only)

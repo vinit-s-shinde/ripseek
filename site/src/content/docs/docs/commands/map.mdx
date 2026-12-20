@@ -1,0 +1,229 @@
+---
+title: map & sym
+description: Tree-sitter structural outlines (`map`) and exact symbol definition lookup (`sym`) across six grammar variants, with symbol kinds, body stripping, prioritization, and JSONL output.
+---
+
+import { Tabs, TabItem } from '@astrojs/starlight/components';
+
+# `ripseek map` & `ripseek sym`
+
+`ripseek map [PATH]` produces a parallel, ignore-aware structural outline using tree-sitter. `ripseek sym <NAME> [PATH]` extracts a single symbol definition by exact name.
+
+**`map` purpose:** Survey codebase structure — imports, classes, interfaces, structs, enums, traits, `impl` blocks, and function/method signatures — without loading function bodies into context.
+
+**`sym` purpose:** Fetch one exact symbol's signature and body (or signature only) across supported tree-sitter languages.
+
+**Aliases:** none for `map`; none for `sym`.
+
+## `ripseek map [PATH]`
+
+### Syntax
+
+```
+ripseek map [PATH] [--max-lines N] [--max-filesize SIZE] [--json]
+```
+
+| Flag | Default | Aliases | Description |
+| --- | --- | --- | --- |
+| `[PATH]` | `.` | — | Directory or file to map. Missing paths exit `2`. |
+| `--max-lines <N>` | `300` | — | Limit output. Text mode counts header + symbol lines; JSON mode counts file objects. |
+| `--max-filesize <SIZE>` | `2M` | `--max-file-size` | Skip files larger than `SIZE`. Same size grammar as `search`. |
+| `--json` | off | — | Emit one JSON object per file with a `symbols` array (JSONL). |
+
+
+### Quick-start recipes
+
+<Tabs>
+<TabItem label="PowerShell">
+
+```powershell
+# Survey an unfamiliar repo before reading bodies
+ripseek map . --max-lines 200
+
+# Map one directory or file
+ripseek map src --max-lines 120
+ripseek map src/lib.rs
+
+# Feed structure to a script
+ripseek map . --json --max-filesize 2M
+
+# Ignore large generated bundles but keep configs
+ripseek map . --max-filesize 512K
+```
+
+</TabItem>
+<TabItem label="bash / zsh">
+
+```bash
+# Survey an unfamiliar repo before reading bodies
+ripseek map . --max-lines 200
+
+# Map one directory or file
+ripseek map src --max-lines 120
+ripseek map src/lib.rs
+
+# Feed structure to a script
+ripseek map . --json --max-filesize 2M
+
+# Ignore large generated bundles but keep configs
+ripseek map . --max-filesize 512K
+```
+
+</TabItem>
+</Tabs>
+
+### Recognized files and symbol kinds
+
+- **Parsed languages:** `.rs`, `.java`, `.py`, `.pyi`, `.ts`, `.mts`, `.cts`, `.tsx`, `.js`, `.jsx`, `.mjs`, `.cjs` (case-insensitive).
+- **Text/config files reported without symbols:** `.toml`, `.json`, `.md`, `.astro` (`"supported": false`).
+- **Other extensions:** omitted. Binary files (NUL bytes), invalid UTF-8 files, and files over `--max-filesize` are skipped.
+- **Always-skipped directories:** `.git`, `target`, `node_modules`, `build`, `.gradle` (case-insensitive, below the walk root, even with custom ignore rules). Hidden entries follow `ignore` defaults.
+- **Symbol kinds:** `import`, `class`, `interface`, `struct`, `enum`, `trait`, `impl`, `function`, `method`. Function/method bodies are stripped; signatures collapse whitespace to a single line and remove a trailing `{`, `;`, or `:`. JS/TS `export` declarations keep their `export` prefix and line; re-exports count as imports. Java records report as `class`.
+- **Prioritization:** files sort by symbol count descending, then modification time descending, then display path ascending.
+
+### Text output
+
+```text
+src/lib.rs (12 symbols)
+  4 | use std::fs;
+  18 | pub struct Config
+  42 | pub fn run(&self) -> Result<(), String>
+Cargo.toml (42 lines)
+```
+
+Supported files print `path (N symbols)` followed by `  LINE | SIGNATURE` lines. Text/config files print `path (N lines)`.
+
+### Map JSONL schema (`--json`)
+
+Each line is one file object; output is capped at `--max-lines` file objects.
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `type` | `"file"` | Record type. |
+| `path` | string | Path with a leading `./` stripped. |
+| `language` | string | `rust`, `java`, `python`, `typescript`, `tsx`, `javascript`, or the text language `toml`, `json`, `markdown`, `astro`. |
+| `line_count` | number | Number of lines in the decoded file. |
+| `supported` | boolean | `true` when tree-sitter parsed the file; `false` for text/config files with empty symbols. |
+| `symbols` | array | Objects with `kind` (string), `line` (1-based number), optional `name` (string), and `signature` (string). |
+
+```json
+{"type":"file","path":"src/lib.rs","language":"rust","line_count":640,"supported":true,"symbols":[{"kind":"import","line":4,"signature":"use std::fs;"},{"kind":"function","line":42,"name":"run","signature":"pub fn run(&self) -> Result<(), String>"}]}
+{"type":"file","path":"Cargo.toml","language":"toml","line_count":42,"supported":false,"symbols":[]}
+```
+
+- `symbols[].kind` is one of `import`, `class`, `interface`, `struct`, `enum`, `trait`, `impl`, `function`, `method`.
+- `symbols[].name` is omitted when the grammar does not expose a name (for example `import` and `impl`), rather than emitted as `null`.
+- Files are prioritized by symbol count descending, then modification time descending, then path ascending before truncation.
+- Text/config files are reported with `"supported": false` and only a path/line count. Other extensions are omitted entirely.
+
+## `ripseek sym <NAME> [PATH]`
+
+### Syntax
+
+```
+ripseek sym <NAME> [PATH] [--json] [--signature-only]
+```
+
+| Flag | Default | Aliases | Description |
+| --- | --- | --- | --- |
+| `<NAME>` | required | — | Exact symbol name (empty names exit `2`). |
+| `[PATH]` | `.` | — | File or directory root to search (missing paths exit `2`). |
+| `--json` | off | — | Emit `{"type":"symbol",...}` JSONL sorted by path, line, kind, name. |
+| `--signature-only` | off | — | Print only the declaration signature, without the body. |
+
+
+Looks up exact symbol definitions across supported tree-sitter languages (Rust, Java, Python, TypeScript/TSX, JavaScript/JSX) using ignore-aware traversal. `.git`, `target`, `node_modules`, `build`, and `.gradle` are hard-skipped; 2 MiB file cap. Zero matches exit `0` with empty output.
+
+### Examples
+
+```bash
+# Exact symbol definition (full body)
+ripseek sym SessionStore src
+
+# Signature only
+ripseek sym SessionStore src --signature-only
+
+# Machine-readable JSONL
+ripseek sym search src --json --signature-only
+```
+
+### Sym JSONL schema (`--json`)
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `type` | `"symbol"` | Record type. |
+| `path` | string | File path. |
+| `name` | string | Exact symbol name. |
+| `kind` | string | AST symbol kind (`import`, `class`, `interface`, `struct`, `enum`, `trait`, `impl`, `function`, `method`). |
+| `signature` | string | Collapsed signature. |
+| `start_line` | number | 1-indexed inclusive line span start. |
+| `end_line` | number | 1-indexed inclusive line span end. |
+| `body` | string (optional) | Full symbol body; omitted when `--signature-only` is passed. |
+
+## Six tree-sitter grammar variants
+
+| Variant | Extensions (case-insensitive) | Tree-sitter crate | JSON `language` |
+| --- | --- | --- | --- |
+| Rust | `.rs` | `tree-sitter-rust` | `rust` |
+| Java | `.java` | `tree-sitter-java` | `java` |
+| Python | `.py`, `.pyi` | `tree-sitter-python` | `python` |
+| TypeScript | `.ts`, `.mts`, `.cts` | `tree-sitter-typescript` (TypeScript grammar) | `typescript` |
+| TSX | `.tsx` | `tree-sitter-typescript` (TSX grammar) | `tsx` |
+| JavaScript | `.js`, `.jsx`, `.mjs`, `.cjs` | `tree-sitter-javascript` | `javascript` |
+
+
+Files with these extensions are parsed in parallel, one reused parser per worker. A supported file with no declarations is still reported with `supported: true` and an empty `symbols` array.
+
+### Symbol kinds and extraction rules
+
+| `kind` | Grammar nodes (examples) |
+| --- | --- |
+| `import` | Rust `use`, Java `import`, Python `import`/`from`, JS/TS `import` statements and `export ... from "..."` re-exports |
+| `class` | Rust/JS/TS/Python classes, Java classes and records |
+| `interface` | TypeScript and Java interfaces |
+| `struct` | Rust structs |
+| `enum` | Rust, Java, JS/TS, and Python enums |
+| `trait` | Rust traits |
+| `impl` | Rust `impl` blocks |
+| `function` | Free functions across supported languages |
+| `method` | Functions/methods inside Rust `impl`/traits, classes, Python class definitions, JS/TS method definitions/signatures, Java methods and constructors |
+
+- **Bodies are stripped.** Only the declaration header is emitted; function bodies never appear in the map.
+- **Whitespace is collapsed.** Signatures are collapsed to one line; trailing `{`, `;`, and `:` are stripped.
+- **Line numbers are 1-based** and point at the start of the declaration (for JS/TS `export` wrappers, the `export` statement line).
+- **Names are optional.** `name` is captured when the grammar exposes a `name` field (functions, methods, classes, structs, etc.). Imports and `impl` blocks omit `name`.
+- **JS/TS `export` wrappers keep their prefix.** `export function run()` keeps `export function run()` and its `line` is the `export` statement line. `export { x } from "./x"` is emitted as an `import`.
+- **Java records** map to `class`. Java constructors map to `method`.
+- **Not emitted:** local variables, statements, expressions, enum variants, closures, comments, and arbitrary nested symbols without a recognized declaration node. The map is an outline, not a full symbol table.
+
+## Hard skips & safety
+
+- `map` does not follow symlinks (no `--follow` flag).
+- Binary files (NUL bytes), invalid UTF-8 files, and files larger than `--max-filesize` (default `2M`) are skipped.
+- Hidden entries and ignored paths follow `ignore` defaults; `.git`, `target`, `node_modules`, `build`, `.gradle` are always skipped below the walk root.
+
+## Warnings, error cases & exit codes
+
+- Exit `0`: map completed (including zero symbols).
+- Exit `2`: missing path, or `--max-filesize`/other invalid value.
+
+## When to use this vs...
+
+| Task | Use | Why |
+| --- | --- | --- |
+| Structure overview of a repo | `map` | Imports, types, signatures; no bodies. |
+| One exact symbol definition | `sym <NAME>` | Exact span, signature + body (or signature only). |
+| Line-leading definition candidates | `search --outline` | Regex filter on definition lines; see <a href="/docs/commands/search/">search</a>. |
+| Enclosing-symbol framing on matches | `search --shape` | `[in <kind> <name>]` attribution; see <a href="/docs/commands/search/">search</a>. |
+| Blast radius for changing a symbol | `impact <SYMBOL>` | Requires `.ripseek/index.bin`; see <a href="/docs/commands/index/">index, impact & pack</a>. |
+
+
+`map` and `sym` are exposed over MCP as the `map` and `sym` tools.
+
+## Related pages
+
+- [search](/docs/commands/search/) — content search with `--outline`, `--shape`, `--dedup`
+- [read](/docs/commands/read/) — batch line-addressed reads
+- [index, impact & pack](/docs/commands/index/) — call-graph index, blast radius, context packing
+- [Supported Languages & Symbol Maps](/docs/languages/) — all 22 search presets and grammar variants
+- [JSON Output & Tooling Schemas](/docs/json-schemas/) — full JSONL field definitions

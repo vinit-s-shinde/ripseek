@@ -49,7 +49,7 @@ export default defineConfig({
 		starlight({
 			title: 'ripseek',
 			description:
-				'Multi-core Rust code search CLI and 5-in-1 AI agent toolkit: search, map, read, edit, and err.',
+				'Multi-core Rust code search CLI and warm stdio MCP server: search, map, sym, index, impact, pack, read, edit, undo, memory, diff, blame, err, report, and setup.',
 			logo: {
 				dark: './src/assets/ripseek-white-full.svg',
 				light: './src/assets/ripseek-black-full.svg',
@@ -87,6 +87,19 @@ export default defineConfig({
 					],
 				},
 				{
+					label: 'Commands',
+					items: [
+						{ label: 'search', slug: 'docs/commands/search' },
+						{ label: 'map & sym', slug: 'docs/commands/map' },
+						{ label: 'read', slug: 'docs/commands/read' },
+						{ label: 'edit & undo', slug: 'docs/commands/edit' },
+						{ label: 'index, impact & pack', slug: 'docs/commands' },
+						{ label: 'err, diff & blame', slug: 'docs/commands/err-and-git' },
+						{ label: 'memory, setup & report', slug: 'docs/commands/memory-setup-report' },
+						{ label: 'serve --mcp', slug: 'docs/commands/mcp' },
+					],
+				},
+				{
 					label: 'Guides',
 					items: [
 						{ label: 'Recipes & Workflows', slug: 'docs/recipes' },
@@ -98,7 +111,8 @@ export default defineConfig({
 				{
 					label: 'Reference',
 					items: [
-						{ label: 'CLI Reference', slug: 'docs/cli-reference' },
+						{ label: 'CLI Reference (Cheat Sheet)', slug: 'docs/cli-reference' },
+						{ label: 'Workspace State (.ripseek/)', slug: 'docs/workspace-state' },
 						{ label: 'Supported Languages & Symbol Maps', slug: 'docs/languages' },
 						{ label: 'JSON Output & Tooling Schemas', slug: 'docs/json-schemas' },
 						{ label: 'Benchmarks', link: '/benchmarks/' },

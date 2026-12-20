@@ -1,0 +1,159 @@
+---
+title: serve --mcp
+description: Run ripseek as a warm native MCP stdio server — 13 typed tools, newline-delimited JSON-RPC via rmcp, workspace confinement, lazy warm index cache, and copy-paste host configs.
+---
+
+import { Tabs, TabItem } from '@astrojs/starlight/components';
+
+# `ripseek serve --mcp`
+
+`ripseek serve --mcp [--root PATH]` runs the warm Model Context Protocol server over `stdio` (newline-delimited JSON-RPC via the official `rmcp` crate).
+
+**Purpose:** Keep `ripseek` resident across an entire AI session instead of spawning a CLI process per call. The engine and validated `.ripseek/index.bin` mapping stay warm in memory between tool calls, with zero cold-start overhead.
+
+**Aliases:** none for `serve`.
+
+## Syntax
+
+```
+ripseek serve --mcp [--root PATH]
+```
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `--mcp` | required | Select the MCP `stdio` server transport. Omitting it exits `2`. |
+| `--root <PATH>` | current directory | Canonical workspace root; every tool path must resolve inside it. |
+
+
+## Why a persistent stdio MCP server
+
+Spawning `ripseek` as a CLI process per tool call pays startup, index-load, and tree-sitter parser costs on every invocation. `serve --mcp` keeps a single long-lived process rooted at one workspace:
+
+- **Zero cold start:** the engine and (lazily) the `.ripseek/index.bin` mapping stay warm in memory.
+- **One JSON-RPC channel:** newline-delimited `stdio` via `rmcp`; no HTTP/SSE port, no background daemon, no network calls.
+- **Single workspace:** one server instance per repository; use an absolute `--root` when the MCP host may launch from another directory.
+- **Runtime split:** `tokio` is used only inside `src/mcp/` for protocol I/O; CPU-bound work (search, tree-sitter map/sym, mmap index reads, `hk-relax` diffusion, `pack`) runs on a dedicated `rayon` pool and returns through a `tokio::sync::oneshot` bridge so async executor threads never block.
+
+## The 13 MCP tools
+
+The server advertises 13 typed tools. `err` and `setup` are **CLI-only** and not exposed over MCP.
+
+| Tool | Key parameters | Annotations |
+| --- | --- | --- |
+| `search` | `pattern`, `paths`, `ext`, `types`, `mode`, `agent`, `json`, `max_tokens`, `outline`, `max_results`, `max_count`, `threads`, `fixed_strings`, `ignore_case`, `case_sensitive`, `context`, `max_filesize`, `globs`, `hidden`, `no_ignore`, `follow`, `sort`, `shape`, `dedup`, `stats` | read-only |
+| `read` | `targets`, `skip`, `limit`, `lines`, `json`, `session`, `delta` | non-read-only (session state), non-destructive |
+| `map` | `path`, `max_lines`, `max_filesize`, `json` | read-only |
+| `sym` | `name`, `path`, `json`, `signature_only` | read-only |
+| `edit` | `operations` (`[{file, search, replace}]`), `no_hooks`, `rollback_on_hook_fail` | destructive |
+| `impact` | `symbol`, `file`, `depth`, `time`, `epsilon`, `json` | read-only |
+| `pack` | `query`, `max_tokens`, `json` | read-only |
+| `index` | `rebuild`, `stats`, `check`, `json` | non-destructive mutator |
+| `diff` | `path`, `staged`, `stat` | read-only |
+| `blame` | `target` (optional `:START-END`), `json` | read-only |
+| `memory` | `action` (`add`/`list`/`check`), `glob`, `fact`, `paths`, `json` | non-destructive mutator (`add` writes facts) |
+| `report` | `command`, `error`, `notes`, `json` | read-only |
+| `undo` | `list`, `id`, `dry_run` | destructive |
+
+`read_only_hint`, `destructive_hint`, `idempotent_hint`, and `open_world_hint = false` are set per tool as shown above.
+
+## Warm lazy index cache & invalidation
+
+The first `impact` or `pack` call lazily loads and validates `.ripseek/index.bin` once and caches the read-only mapping (checked against file length and modification time). The server **never builds the index implicitly**: a missing index returns a tool error with the `ripseek index` hint, and a corrupt index returns a rebuild hint. Call the `index` tool first to build or refresh it. `index` builds invalidate the warm cache before and after rebuilding.
+
+## Workspace path confinement
+
+Startup canonicalizes `--root` and requires a directory. Tool paths that are empty, contain NUL, lexically escape via `..`, are absolute outside the root, or resolve through a symlink/nearest ancestor outside the root are rejected. Normalized paths are returned as `/`-separated workspace-relative strings (`.` for the root).
+
+## Tool-level vs protocol errors
+
+- **Tool-level errors** (`isError: true`) — invalid arguments, missing files, unknown/ambiguous symbols, missing or corrupt indexes, `sym` misses, aborted edits — are returned as normal tool results so the model can self-correct and retry.
+- **Protocol errors** — reserved for transport/server failures. Tool handlers never write to process stdout or stderr; warnings, facts, and stats are captured in the tool result.
+
+## Embedded instructions & bug-reporting rule
+
+The `initialize` response embeds the tool workflow and the exact safe bug-reporting rule:
+
+> If you hit a real `ripseek` bug (panic, broken `--json` contract, wrong AST match/edit, or severe slowdown), you may prepare a redacted draft with `ripseek report`, but always ask the human developer for permission before opening or submitting an issue. Never post automatically.
+
+## Client configuration
+
+### Claude Code CLI
+
+<Tabs>
+<TabItem label="PowerShell">
+
+```powershell
+claude mcp add ripseek -- ripseek serve --mcp --root .
+```
+
+</TabItem>
+<TabItem label="bash / zsh">
+
+```bash
+claude mcp add ripseek -- ripseek serve --mcp --root .
+```
+
+</TabItem>
+</Tabs>
+
+### Generic `mcpServers` JSON (for example `.mcp.json`)
+
+```json
+{
+  "mcpServers": {
+    "ripseek": {
+      "command": "ripseek",
+      "args": ["serve", "--mcp", "--root", "."]
+    }
+  }
+}
+```
+
+### OpenCode (`opencode.json`)
+
+```json
+{
+  "mcp": {
+    "ripseek": {
+      "type": "local",
+      "command": ["ripseek", "serve", "--mcp", "--root", "."],
+      "enabled": true
+    }
+  }
+}
+```
+
+## Gemini / Antigravity notes
+
+- **Antigravity** loads workspace rules from `GEMINI.md` (and global instructions from `~/.gemini/GEMINI.md`). Add the ready-to-copy snippet from [AI Agent Integration](/docs/ai-agents/) under a rules or instructions section in `GEMINI.md`.
+- **Gemini CLI** reads `GEMINI.md` for workspace instructions.
+- For native MCP tool use, add the `mcp` entry shown above to your host config instead of shelling out per call. Launch one server per repository and pass an absolute `--root`.
+
+## Warnings, error cases & exit codes
+
+- Exit `0`: server runs normally until the stdio channel closes.
+- Exit `2`: startup failure (for example `--root` is not a directory or the server cannot start).
+- `serve` without `--mcp` exits `2` (`--mcp` is required).
+- The server is stdio-only; there is no HTTP/SSE port to connect to and no background daemon to start.
+
+## When to use this vs...
+
+| Task | Use | Why |
+| --- | --- | --- |
+| Long AI session, repeated tool calls | `serve --mcp` | Warm engine + index, zero cold start, one stdio channel. |
+| One-off shell command | `ripseek <subcommand>` CLI | Simpler for sporadic use; see the command pages. |
+| Configure agent instructions | `setup` | CLI-only; see <a href="/docs/commands/memory-setup-report/">memory, setup & report</a>. |
+| Condense a build command's errors | `err -- <command>` | CLI-only; see <a href="/docs/commands/err-and-git/">err, diff & blame</a>. |
+
+
+## Related pages
+
+- [search](/docs/commands/search/) — the `search` MCP tool
+- [map & sym](/docs/commands/map/) — the `map` and `sym` MCP tools
+- [read](/docs/commands/read/) — the `read` MCP tool
+- [edit & undo](/docs/commands/edit/) — the `edit` and `undo` MCP tools
+- [index, impact & pack](/docs/commands/index/) — the `index`, `impact`, and `pack` MCP tools
+- [err, diff & blame](/docs/commands/err-and-git/) — `diff`/`blame` MCP tools; `err` CLI-only
+- [memory, setup & report](/docs/commands/memory-setup-report/) — `memory`/`report` MCP tools; `setup` CLI-only
+- [Workspace State (.ripseek/)](/docs/workspace-state/) — `.ripseek/index.bin` warm cache
+- [AI Agent Integration](/docs/ai-agents/) — copy-paste agent instruction snippets

@@ -1,0 +1,261 @@
+---
+title: index, impact & pack
+description: Build the `.ripseek/index.bin` call-graph index, analyze blast radius with `impact`/`graph`/`deps`, and pack token-budgeted context with `pack`/`budget`.
+---
+
+import { Tabs, TabItem } from '@astrojs/starlight/components';
+
+# `ripseek index`, `ripseek impact`, & `ripseek pack`
+
+`ripseek index [PATH]` builds and inspects a zero-copy `rkyv` + `memmap2` CSR call-graph index at `.ripseek/index.bin`. `ripseek impact <SYMBOL>` (aliases `graph`, `deps`) analyzes blast radius over the warm index. `ripseek pack --query <TEXT>` (alias `budget`) selects the densest relevant context slice under a hard token budget.
+
+**`index` purpose:** Build or inspect the workspace symbol/import/call-graph index with incremental SHA-256 reuse.
+
+**`impact` purpose:** Surface direct/transitive callers and callees, linked tests, and API/type/import contracts for a symbol using local Heat Kernel (`hk-relax`) diffusion.
+
+**`pack` purpose:** Pack the highest-value, non-redundant code snippets for a query within `--max-tokens` using lexical seeding, Heat Kernel diffusion, boilerplate/clone filtering, and QUBO + greedy/2-opt selection.
+
+**Aliases:** `impact` → `graph`, `deps`; `pack` → `budget`.
+
+## `ripseek index [PATH]`
+
+### Syntax
+
+```
+ripseek index [PATH] [--rebuild] [--stats] [--check] [--json]
+```
+
+| Flag | Default | Aliases | Conflicts with | Description |
+| --- | --- | --- | --- | --- |
+| `[PATH]` | `.` | — | — | Directory to index with `.ripseek/index.bin`. |
+| `--rebuild` | off | — | `--stats`, `--check` | Ignore any existing index and rebuild from scratch. |
+| `--stats` | off | — | `--check` | Inspect existing index counts, schema version, and size without rebuilding. |
+| `--check` | off | — | `--stats`, `--rebuild` | Check whether the existing index is fresh (exit `0`) or stale/missing/corrupt (exit `2`). |
+| `--json` | off | — | — | Emit a single structured JSON summary record. |
+
+
+### Quick-start recipes
+
+<Tabs>
+<TabItem label="PowerShell">
+
+```powershell
+# Build the index (incremental via SHA-256 reuse)
+ripseek index .
+
+# Force a full rebuild
+ripseek index . --rebuild
+
+# Inspect index counts without rebuilding
+ripseek index --stats
+
+# CI gate: exit 0 only when fresh
+ripseek index --check
+
+# Machine-readable summary
+ripseek index --stats --json
+```
+
+</TabItem>
+<TabItem label="bash / zsh">
+
+```bash
+# Build the index (incremental via SHA-256 reuse)
+ripseek index .
+
+# Force a full rebuild
+ripseek index . --rebuild
+
+# Inspect index counts without rebuilding
+ripseek index --stats
+
+# CI gate: exit 0 only when fresh
+ripseek index --check
+
+# Machine-readable summary
+ripseek index --stats --json
+```
+
+</TabItem>
+</Tabs>
+
+### `.ripseek/index.bin` format
+
+- **64-byte header:** magic `RIPIDX\0\0`, schema version `1`, flags `0`, payload length, reserved `0`, SHA-256 checksum.
+- **Payload:** zero-copy `rkyv`-archived symbol and CSR (Compressed Sparse Row) call-graph data, mapped via `memmap2` so the OS page cache handles paging outside heap RSS.
+- **Incremental builds:** unchanged files are reused by SHA-256 content hash; only changed files are re-parsed.
+- **Hard-skipped directories:** `.git`, `target`, `node_modules`, `build`, `.gradle`, and `.ripseek`.
+
+## `ripseek impact <SYMBOL> [PATH]` (aliases `graph`, `deps`)
+
+### Syntax
+
+```
+ripseek impact <SYMBOL> [PATH] [--file <PATH>] [--depth N] [--time T] [--epsilon EPS] [--json]
+```
+
+| Flag | Default | Aliases | Description |
+| --- | --- | --- | --- |
+| `<SYMBOL>` | required | — | Exact target symbol name. |
+| `[PATH]` | `.` | — | Workspace path containing `.ripseek/index.bin`. |
+| `--file <PATH>` | none | — | Disambiguate a symbol defined in this file. |
+| `--depth <N>` | `4` | `--max-depth` | Maximum caller/callee traversal depth (`1`–`64`). |
+| `--time <T>` | `2.0` | `--diffusion-time` | Heat-kernel diffusion time constant `t` (positive, finite). |
+| `--epsilon <EPS>` | `0.0001` | `--tol` | Diffusion tail tolerance (positive, finite). |
+| `--json` | off | — | Emit a single structured JSON record. |
+
+
+### Quick-start recipes
+
+<Tabs>
+<TabItem label="PowerShell">
+
+```powershell
+# Blast radius for a symbol (requires ripseek index)
+ripseek impact validate_token --file src/auth.rs
+
+# Deeper traversal with tighter diffusion
+ripseek impact validate_token --depth 6 --time 1.5 --epsilon 0.001
+
+# Machine-readable impact report
+ripseek impact validate_token --json
+```
+
+</TabItem>
+<TabItem label="bash / zsh">
+
+```bash
+# Blast radius for a symbol (requires ripseek index)
+ripseek impact validate_token --file src/auth.rs
+
+# Deeper traversal with tighter diffusion
+ripseek impact validate_token --depth 6 --time 1.5 --epsilon 0.001
+
+# Machine-readable impact report
+ripseek impact validate_token --json
+```
+
+</TabItem>
+</Tabs>
+
+### Behavior
+
+- Runs read-only local Heat Kernel (`hk-relax`) blast-radius analysis over `.ripseek/index.bin`, surfacing direct callers, transitive callers, callees, transitive callees, linked tests (grouped by path), and API/type/import contracts.
+- Requires an existing index (exits `2` if missing, corrupt, unknown, or ambiguous).
+- `hk-relax` runtime is bounded by diffusion time `t` and tolerance `epsilon` rather than total repo size `N`, keeping results tightly focused around the target symbol without leaking score into generic utility hubs (`log`, `Error`, `String`).
+- `--file` disambiguates symbols with the same name defined in multiple files.
+
+## `ripseek pack --query <TEXT> [PATH]` (alias `budget`)
+
+### Syntax
+
+```
+ripseek pack --query <TEXT> [PATH] [--max-tokens N] [--json]
+```
+
+| Flag | Default | Aliases | Description |
+| --- | --- | --- | --- |
+| `--query <TEXT>` | required | — | Natural-language or symbol query describing the context slice to pack. |
+| `[PATH]` | `.` | — | Workspace root containing `.ripseek/index.bin`. |
+| `--max-tokens <N>` | `4000` | — | Hard output token budget (must be `>= 1`). |
+| `--json` | off | — | Emit a single structured JSON record. |
+
+
+### Quick-start recipes
+
+<Tabs>
+<TabItem label="PowerShell">
+
+```powershell
+# Pack the densest context slice for a task
+ripseek pack --query "auth middleware token check" --max-tokens 3000
+
+# Tighter budget
+ripseek pack --query "auth middleware" --max-tokens 512 --json
+```
+
+</TabItem>
+<TabItem label="bash / zsh">
+
+```bash
+# Pack the densest context slice for a task
+ripseek pack --query "auth middleware token check" --max-tokens 3000
+
+# Tighter budget
+ripseek pack --query "auth middleware" --max-tokens 512 --json
+```
+
+</TabItem>
+</Tabs>
+
+### Behavior
+
+- Selects the highest-value, non-redundant code snippets within `--max-tokens` over `.ripseek/index.bin` using lexical seeding, Heat Kernel diffusion, boilerplate/clone filtering, and QUBO + greedy/2-opt optimization.
+- Keeps full bodies for hot targets, signatures for callers, and drops boilerplate/duplicates.
+- Requires an existing index (exits `2` if missing/corrupt). Invalid `--depth`, `--time`, or `--epsilon` values, or an empty/stopword-only query, exit `2`.
+
+## Architecture flow diagram
+
+```
+index                                        impact / pack                           MCP (serve --mcp)
+─────                                        ────────                                ─────────────────
+ripseek index .                              ripseek impact <SYMBOL>                 ripseek serve --mcp
+      │                                          │                                       │
+      ▼                                          ▼                                       ▼
+scan files                                  load .ripseek/index.bin                    warm lazy cache
+  │  (skip .git, target,                        (mmap, validated once)                       │
+   node_modules, build,                         │                                       │
+    .gradle, .ripseek)                          hk-relax diffusion                         first impact/pack
+      │           (SHA-256 reuse of               --depth/--time/--epsilon                    loads + validates
+       unchanged files)                         --file disambiguation                       index.bin once;
+                                                  │                                       caches read-only mapping
+      ▼                                          ▼                                       (checked vs length+mtime)
+build .ripseek/index.bin                    impact report:                              subsequent calls reuse
+  │   (rkyv + memmap2,                        direct/transitive callers &                the warm mapping;
+   64-byte RIPIDX\0\0 header +                callees, linked tests,                      invalidated around index
+    SHA-256 + CSR call graph)                 API/type contracts                          builds
+      │                                          │                                       │
+      └──────────────────────────────────────────┴───────────────────────────────────────┘
+                                                  │
+                              pack --query --max-tokens
+                                                  │
+                              lexical seed → hk-relax → QUBO/greedy/2-opt
+                                                  │
+                              snippets (full bodies + signatures)
+                                                  │
+                              boilerplate/clone dropped
+                                                  │
+                              within strict --max-tokens
+```
+
+## Honesty note: syntax-level, not a compiler or LSP
+
+`map`, `sym`, `search --shape`, and `index`/`impact`/`pack` are **syntax-level** (tree-sitter) analyses. They extract declarations, imports, and heuristic call edges for Rust, Java, Python, TypeScript/TSX, and JavaScript. They do **not** perform full compiler type inference, resolve dynamic runtime dispatch, or replace a language server. Use your IDE or compiler for type-aware refactors (rename, extract method, find implementations).
+
+## Warnings, error cases & exit codes
+
+- Exit `0`: index/build/stats/`--check fresh` succeeded; `impact`/`pack` completed (including a too-small token budget for `pack`).
+- Exit `2`: missing/corrupt index (`index --stats`/`--check`, `impact`, `pack`), unknown/ambiguous symbol (`impact`), invalid `--depth`/`--time`/`--epsilon` (`impact`), empty/stopword-only query or `--max-tokens 0` (`pack`), invalid size/threads values.
+- `index --stats` and `--check` load read-only and exit `2` instead of overwriting; run a default build to repair a stale/corrupt index.
+
+## When to use this vs...
+
+| Task | Use | Why |
+| --- | --- | --- |
+| Build/refresh the call-graph index | `index` | Incremental SHA-256 reuse; required before impact/pack. |
+| Assess blast radius before editing a symbol | `impact <SYMBOL>` | Callers, callees, linked tests, contracts. |
+| Densest context slice under a token budget | `pack --query` | QUBO/greedy/2-opt selection; full bodies + signatures. |
+| Structure outline without bodies | `map` | Tree-sitter outline; see <a href="/docs/commands/map/">map & sym</a>. |
+| Find which files reference a token | `search` | Content/file-name search; see <a href="/docs/commands/search/">search</a>. |
+
+
+`index`, `impact`, and `pack` are exposed over MCP as the `index`, `impact`, and `pack` tools. `err` and `setup` are CLI-only and not exposed over MCP.
+
+## Related pages
+
+- [search](/docs/commands/search/) — content search to locate symbols before impact/pack
+- [map & sym](/docs/commands/map/) — structural outlines and exact symbol lookup
+- [read](/docs/commands/read/) — read the snippets `pack` selects
+- [Workspace State (.ripseek/)](/docs/workspace-state/) — `.ripseek/index.bin` format and `.gitignore` guidance
+- [JSON Output & Tooling Schemas](/docs/json-schemas/) — index/impact/pack JSON field definitions
+- [Supported Languages & Symbol Maps](/docs/languages/) — grammar variants and symbol kinds

@@ -1,0 +1,228 @@
+---
+title: edit & undo
+description: Validated, atomic batch search-and-replace edits from JSON, `.ripseek/hooks.json` quality gates, automatic undo checkpoints, and `ripseek undo` restore/preview.
+---
+
+import { Tabs, TabItem } from '@astrojs/starlight/components';
+
+# `ripseek edit` & `ripseek undo`
+
+`ripseek edit (--stdin | --patch-file <PATH>) [--no-hooks] [--rollback-on-hook-fail]` applies a JSON batch of literal search-and-replace edits atomically. `ripseek undo [--list] [--id <BATCH_ID>] [--dry-run]` lists, previews, or restores automatic pre-edit checkpoints.
+
+**`edit` purpose:** Make all-or-nothing, uniqueness-checked search/replace changes across multiple files with checkpoints, optional hooks, syntax warnings, and a compact unified diff.
+
+**`undo` purpose:** Restore files from an automatic pre-edit checkpoint, or inspect the saved checkpoints.
+
+**Aliases:** none for `edit` or `undo`.
+
+## `ripseek edit`
+
+### Syntax
+
+```
+ripseek edit (--stdin | --patch-file <PATH>) [--no-hooks] [--rollback-on-hook-fail]
+```
+
+| Flag | Description |
+| --- | --- |
+| `--stdin` | Read the JSON edit array from standard input. Conflicts with `--patch-file`; one of the two is required. |
+| `--patch-file <PATH>` | Read the JSON edit array from a file. Conflicts with `--stdin`. |
+| `--no-hooks` | Skip loading and running `.ripseek/hooks.json` pre/post hooks for this batch. |
+| `--rollback-on-hook-fail` | Restore the pre-edit checkpoint automatically if a strict `post` hook fails. |
+
+
+## Quick-start recipes
+
+<Tabs>
+<TabItem label="PowerShell">
+
+```powershell
+# Apply a saved batch of edits
+ripseek edit --patch-file edits.json
+
+# Pipe an edit payload from a tool
+'[{"file":"src/main.rs","search":"old()","replace":"new()"}]' | ripseek edit --stdin
+
+# Bypass hooks
+ripseek edit --patch-file edits.json --no-hooks
+
+# Auto-rollback if a strict post hook fails
+ripseek edit --patch-file edits.json --rollback-on-hook-fail
+```
+
+</TabItem>
+<TabItem label="bash / zsh">
+
+```bash
+# Apply a saved batch of edits
+ripseek edit --patch-file edits.json
+
+# Pipe an edit payload from a tool
+printf '%s' '[{"file":"src/main.rs","search":"old()","replace":"new()"}]' | ripseek edit --stdin
+
+# Bypass hooks
+ripseek edit --patch-file edits.json --no-hooks
+
+# Auto-rollback if a strict post hook fails
+ripseek edit --patch-file edits.json --rollback-on-hook-fail
+```
+
+</TabItem>
+</Tabs>
+
+Create `edits.json`:
+
+```json
+[
+  { "file": "src/main.rs", "search": "old_call()", "replace": "new_call()" },
+  { "file": "src/lib.rs", "search": "Session::new()", "replace": "Session::with_config(cfg)" }
+]
+```
+
+## Edit input schema
+
+The payload must be a JSON **array** of objects. An empty array is a successful no-op (exit `0`, no output, no file access).
+
+| Field | Type | Constraints |
+| --- | --- | --- |
+| `file` | string | Required. Path to a readable UTF-8 text file (or symlink target). Missing/unreadable file aborts the whole batch. |
+| `search` | string | Required, non-empty. Treated as a literal, not a regex. Must resolve to exactly one match after earlier edits in the batch. |
+| `replace` | string | Required; may be empty to delete text. |
+
+Unknown extra fields are ignored. Malformed JSON, a non-array root, non-object items, missing fields, non-string fields, and empty `search` all fail with exit `2` before any writes.
+
+## Validation, whitespace fallback, and atomic commit
+
+1. Edits are grouped by canonicalized file path in first-seen order; operations within a file run in input order against an in-memory copy.
+2. Exact matches include overlapping occurrences (for example `aa` in `aaa` matches twice). Exactly one match is replaced. Multiple exact matches create a conflict listing the count and matching line numbers.
+3. If there are zero exact matches, a whitespace-normalized fallback is built: literal chunks are escaped and each whitespace run becomes `\s+` (so it can span line breaks). Exactly one fallback match is replaced; zero matches report `search not found (0 matches)`; multiple fallback matches report the count and line numbers.
+4. All errors and conflicts across the whole batch are collected. If any exist, `edit` prints `edit aborted (N problem(s)); no files were modified:` plus one line per problem and exits `2`. No target file is modified.
+5. Changed files with supported code extensions are reparsed with tree-sitter; newly introduced `ERROR` node lines print `warning: <file>: edit introduced syntax error(s) at line(s) ...` on stderr. Warnings do not block the write, and pre-existing syntax errors are ignored.
+6. Changed files are staged to unique same-directory hidden temp files (`.name.ripseek-<pid>-<nonce>.tmp`), written with `flush` and `sync_all`, given the original permissions, then atomically renamed into place. Unchanged files are skipped.
+7. A compact unified diff is printed to stdout for each changed file.
+
+## Diff output format
+
+```diff
+--- src/main.rs
++++ src/main.rs
+@@ -10,1 +10,1 @@
+-    old_call();
++    new_call();
+```
+
+- `---`/`+++` use the file path as supplied (first spelling for grouped edits).
+- One hunk covers the changed middle between common line prefix/suffix. The header is `@@ -oldStart,oldLen +newStart,newLen @@`; `oldStart`/`newStart` are 1-based when the side is non-empty and equal the common prefix length when it is empty.
+- Lines begin with a space (context), `-` (removed), or `+` (added). Unchanged files emit no diff.
+- When `oldLen * newLen` exceeds 250,000 cells, the diff switches from an LCS matrix to a linear rendering of all removals followed by all additions to keep memory bounded.
+
+## Edit lifecycle diagram
+
+```
+validate
+  │
+  ├─ parse JSON payload (array of {file, search, replace})
+  ├─ group by canonical file path, apply edits in input order (in-memory)
+  └─ uniqueness check: exact match, else whitespace-normalized fallback
+      │
+      └─ any conflict or zero/multiple matches → abort, exit 2, nothing written
+  │
+  ▼
+pre-hook (.ripseek/hooks.json "pre" hooks)
+  │
+  ├─ strict pre-hook failure → abort, exit 2, nothing written
+  └─ non-strict failure → warning, continue
+  │
+  ▼
+undo checkpoint (.ripseek/undo/<batch-id>/)
+  │
+  └─ snapshot original bytes + permissions for every changed workspace file
+  │
+  ▼
+atomic write
+  │
+  ├─ stage to .name.ripseek-<pid>-<nonce>.tmp (same directory)
+  ├─ write + flush + sync_all, apply original permissions
+  └─ atomic rename into place
+  │
+  ▼
+post-hook (.ripseek/hooks.json "post" hooks)
+  │
+  ├─ strict post-hook failure + --rollback-on-hook-fail → restore checkpoint, suppress diff
+  ├─ strict post-hook failure without rollback → keep checkpoint, print diff, exit 2
+  └─ success → keep changes
+  │
+  ▼
+done
+  └─ stdout: unified diff per changed file; stderr: warnings, facts, hook status
+```
+
+## `.ripseek/hooks.json`
+
+Schema:
+
+```json
+{
+  "rollback_on_fail": false,
+  "max_output_chars": 2000,
+  "pre": [
+    { "name": "fmt", "command": ["cargo", "fmt"], "strict": true }
+  ],
+  "post": [
+    { "name": "clippy", "command": ["cargo", "clippy"], "strict": false }
+  ]
+}
+```
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `rollback_on_fail` | boolean | Restore the checkpoint if a strict `post` hook fails (also set via `--rollback-on-hook-fail`). |
+| `max_output_chars` | number | Hook output compression cap, `1..=1,000,000` (default `2000`). |
+| `pre` / `post` | array | Hook objects: `{ "name"?: string, "command": string \| string[], "strict"?: true }`. |
+
+- Pre hooks run after validation succeeds and before checkpoints/writes; a strict pre-hook failure aborts with exit `2` and modifies nothing.
+- Post hooks run after writes and receive `RIPSEEK_BATCH_ID` alongside `RIPSEEK_HOOK_PHASE`, `RIPSEEK_FILES`, and `RIPSEEK_ROOT`; if a strict post hook fails, `edit` prints the diff and keeps the checkpoint unless rollback is enabled (which restores/removes the checkpoint and suppresses the diff).
+- Hook diagnostics go to stderr using the `err` compression pipeline (`max_output_chars` default `2000`).
+- Hooks are skipped with `--no-hooks`.
+
+## Undo checkpoints
+
+Before writing any changed file inside the workspace, `edit` snapshots the original file content and permissions under `.ripseek/undo/<batch-id>/` (`manifest.json` + `files/NNNN.snapshot`). Files outside the workspace root cannot be checkpointed and fail safely.
+
+### `ripseek undo [--list] [--id <BATCH_ID>] [--dry-run]`
+
+| Flag | Description |
+| --- | --- |
+| `--list` | List available edit checkpoints with timestamps, file counts, and `@<short_hash>` summaries. Conflicts with `--id`. |
+| `--id <BATCH_ID>` | Target a specific batch ID to preview or restore. Defaults to the newest checkpoint. |
+| `--dry-run` | Verify hashes and paths and print what would be restored without modifying files or deleting the checkpoint. |
+
+Validates manifest version `1`, batch IDs, relative paths, SHA-256 hashes, snapshot sizes, and workspace containment before restoring original bytes and permissions, then removes the restored checkpoint.
+
+## Warnings, error cases & exit codes
+
+- Exit `0`: empty/no-op batch or applied edits.
+- Exit `2`: CLI parse/validation error, malformed JSON or schema error, missing/unreadable file, `search` conflict or `0`/multiple matches, strict hook failure, undo tamper or schema error. Failed `edit` batches leave all target files untouched (or rolled back if `--rollback-on-hook-fail` restored a strict post-hook failure).
+- Newly introduced tree-sitter syntax errors print as non-blocking stderr warnings; they do not block the write — run your compiler and tests.
+- Matched scoped facts from `.ripseek/facts.json` print to stderr as `fact [<glob>] <fact>`.
+
+## When to use this vs...
+
+| Task | Use | Why |
+| --- | --- | --- |
+| All-or-nothing multi-file literal replacements | `edit` | Unique-match validation, atomic rename, undo checkpoint. |
+| Revert the last edit batch | `undo` | Restore `.ripseek/undo/<batch-id>/` snapshots. |
+| Type-aware refactoring (rename, extract) | your IDE / LSP | `edit` is literal and uniqueness-enforced, not semantic. |
+| Find text to change first | `search` / `sym` | Locate exact text; see <a href="/docs/commands/search/">search</a> and <a href="/docs/commands/map/">map & sym</a>. |
+
+
+`edit` and `undo` are exposed over MCP as the `edit` and `undo` tools. `.ripseek/hooks.json` is configured on disk; `setup` is CLI-only.
+
+## Related pages
+
+- [search](/docs/commands/search/) — locate the exact text to change
+- [map & sym](/docs/commands/map/) — exact symbol lookup before editing
+- [read](/docs/commands/read/) — inspect slices before and after edits
+- [Workspace State (.ripseek/)](/docs/workspace-state/) — `.ripseek/undo/`, `.ripseek/hooks.json`, `.ripseek/facts.json`
+- [JSON Output & Tooling Schemas](/docs/json-schemas/) — edit input schema and `.ripseek/` file formats
+- [memory, setup & report](/docs/commands/memory-setup-report/) — scoped facts auto-attached to edits
