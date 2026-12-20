@@ -146,9 +146,9 @@ jobs:
                               if path not in {"src/tools/err.rs", "src/tools/git.rs", "src/tools/hooks.rs"}:
                                   FAILURES.append(f"Unexpected Command::new outside src/tools/err.rs, src/tools/git.rs, and src/tools/hooks.rs at {path}:{lineno}")
                           if unsafe_re.search(line):
-                              # Allow MmapOptions::map in search/searcher.rs, tools/read.rs, and OUTLINE_PATTERN regex literal
+                              # Allow MmapOptions::map in search/searcher.rs, tools/read.rs, index/store.rs, and OUTLINE_PATTERN regex literal
                               allowed = (
-                                  ("MmapOptions::new().map" in line and path in {"src/search/searcher.rs", "src/tools/read.rs"})
+                                  ("MmapOptions::new().map" in line and path in {"src/search/searcher.rs", "src/tools/read.rs", "src/index/store.rs"})
                                   or (path == "src/search/matcher.rs" and "OUTLINE_PATTERN" in line)
                                   or line.lstrip().startswith("//")
                               )

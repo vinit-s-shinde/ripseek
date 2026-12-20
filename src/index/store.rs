@@ -1,0 +1,514 @@
+//! Memory-mapped binary index store with a 64-byte validated header.
+//!
+//! Layout of `.ripseek/index.bin`:
+//!
+//! | Offset | Size | Field |
+//! | --- | --- | --- |
+//! | 0 | 8 | Magic `RIPIDX\0\0` |
+//! | 8 | 4 | Schema version (`u32` little-endian) |
+//! | 12 | 4 | Flags (must be zero) |
+//! | 16 | 8 | Payload length (`u64` little-endian) |
+//! | 24 | 8 | Reserved (must be zero) |
+//! | 32 | 32 | SHA-256 digest of the payload |
+//! | 64 | ... | `rkyv` payload |
+
+use crate::index::schema::{self, ArchivedIndex, Index, SCHEMA_VERSION};
+use crate::tools::hash;
+use memmap2::MmapOptions;
+use rkyv::rancor::Error as RkyvError;
+use std::fmt;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Directory that stores local ripseek state.
+pub const STATE_DIR: &str = ".ripseek";
+/// Binary index file name inside [`STATE_DIR`].
+pub const INDEX_FILE: &str = "index.bin";
+/// Fixed header length in bytes.
+pub const HEADER_LEN: usize = 64;
+/// Header magic bytes (8 bytes).
+pub const MAGIC: [u8; 8] = *b"RIPIDX\0\0";
+
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Errors returned while loading, validating, encoding, or saving the index.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StoreError {
+    /// No index exists at the requested path.
+    Missing(String),
+    /// Filesystem failure while reading or writing the index.
+    Io(String),
+    /// Header magic bytes did not match [`MAGIC`].
+    BadMagic,
+    /// Header schema version differs from [`SCHEMA_VERSION`].
+    UnsupportedVersion { found: u32, expected: u32 },
+    /// File length is shorter than the header or declared payload.
+    Truncated { actual: u64, expected: u64 },
+    /// Header flags, reserved bytes, or length fields were invalid.
+    InvalidHeader(String),
+    /// Payload digest did not match the SHA-256 digest in the header.
+    ChecksumMismatch,
+    /// Archived payload failed validation or table validation.
+    InvalidPayload(String),
+}
+
+impl fmt::Display for StoreError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Missing(path) => write!(formatter, "index not found: {path}"),
+            Self::Io(message) => write!(formatter, "{message}"),
+            Self::BadMagic => write!(formatter, "invalid index magic header"),
+            Self::UnsupportedVersion { found, expected } => write!(
+                formatter,
+                "unsupported index schema version {found} (expected {expected})"
+            ),
+            Self::Truncated { actual, expected } => write!(
+                formatter,
+                "index is truncated: got {actual} bytes, expected {expected}"
+            ),
+            Self::InvalidHeader(message) => write!(formatter, "invalid index header: {message}"),
+            Self::ChecksumMismatch => write!(formatter, "index payload SHA-256 checksum mismatch"),
+            Self::InvalidPayload(message) => write!(formatter, "invalid index payload: {message}"),
+        }
+    }
+}
+
+impl std::error::Error for StoreError {}
+
+impl StoreError {
+    /// True when the index file does not exist.
+    pub fn is_missing(&self) -> bool {
+        matches!(self, Self::Missing(_))
+    }
+}
+
+/// Parsed 64-byte header.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndexHeader {
+    pub schema_version: u32,
+    pub payload_len: u64,
+    pub digest: [u8; 32],
+}
+
+/// A validated memory mapping of `.ripseek/index.bin`.
+#[derive(Debug)]
+pub struct MappedIndex {
+    mmap: memmap2::Mmap,
+    header: IndexHeader,
+}
+
+impl MappedIndex {
+    /// Schema version from the header.
+    pub fn schema_version(&self) -> u32 {
+        self.header.schema_version
+    }
+
+    /// Declared payload length in bytes.
+    pub fn payload_len(&self) -> usize {
+        self.header.payload_len as usize
+    }
+
+    /// Total file size on disk in bytes (header plus payload).
+    pub fn disk_size(&self) -> u64 {
+        self.mmap.len() as u64
+    }
+
+    /// SHA-256 digest of the payload recorded in the header.
+    pub fn digest(&self) -> &[u8; 32] {
+        &self.header.digest
+    }
+
+    /// Raw archived payload bytes.
+    pub fn payload(&self) -> &[u8] {
+        &self.mmap[HEADER_LEN..]
+    }
+
+    /// Access the archived index through safe `bytecheck` validation and
+    /// semantic table validation.
+    pub fn archived(&self) -> Result<&ArchivedIndex, StoreError> {
+        let archived = rkyv::access::<ArchivedIndex, RkyvError>(self.payload())
+            .map_err(|err| StoreError::InvalidPayload(err.to_string()))?;
+        schema::validate_archived(archived).map_err(StoreError::InvalidPayload)?;
+        Ok(archived)
+    }
+
+    /// Deserialize a validated archived index into an owned [`Index`] for
+    /// incremental builds.
+    pub fn to_owned_index(&self) -> Result<Index, StoreError> {
+        rkyv::from_bytes::<Index, RkyvError>(self.payload())
+            .map_err(|err| StoreError::InvalidPayload(err.to_string()))
+    }
+}
+
+/// Path of `.ripseek/index.bin` under an indexed root.
+pub fn index_path(root: &Path) -> PathBuf {
+    root.join(STATE_DIR).join(INDEX_FILE)
+}
+
+/// Load and validate the binary index at `path` using a read-only mapping.
+pub fn load_index(path: &Path) -> Result<MappedIndex, StoreError> {
+    let file = File::open(path).map_err(|err| match err.kind() {
+        io::ErrorKind::NotFound => StoreError::Missing(path.display().to_string()),
+        _ => StoreError::Io(format!("failed to open {}: {err}", path.display())),
+    })?;
+    let file_len = file
+        .metadata()
+        .map_err(|err| StoreError::Io(format!("failed to inspect {}: {err}", path.display())))?
+        .len();
+    if file_len < HEADER_LEN as u64 {
+        return Err(StoreError::Truncated {
+            actual: file_len,
+            expected: HEADER_LEN as u64,
+        });
+    }
+
+    // Safety: the mapping is read-only and the file is not modified while mapped.
+    let mmap = match unsafe { MmapOptions::new().map(&file) } {
+        Ok(mapped) => mapped,
+        Err(err) => {
+            return Err(StoreError::Io(format!(
+                "failed to map {}: {err}",
+                path.display()
+            )))
+        }
+    };
+
+    let header = parse_header(&mmap[..HEADER_LEN])?;
+    if header.payload_len != (file_len - HEADER_LEN as u64) {
+        let expected = HEADER_LEN as u64 + header.payload_len;
+        return Err(if file_len < expected {
+            StoreError::Truncated {
+                actual: file_len,
+                expected,
+            }
+        } else {
+            StoreError::InvalidHeader(format!(
+                "payload length {} does not match file size {file_len}",
+                header.payload_len
+            ))
+        });
+    }
+
+    let payload = &mmap[HEADER_LEN..];
+    let digest = sha256(payload);
+    if digest != header.digest {
+        return Err(StoreError::ChecksumMismatch);
+    }
+
+    let mapped = MappedIndex { mmap, header };
+    mapped.archived()?;
+    Ok(mapped)
+}
+
+fn parse_header(bytes: &[u8]) -> Result<IndexHeader, StoreError> {
+    if bytes.len() < HEADER_LEN {
+        return Err(StoreError::Truncated {
+            actual: bytes.len() as u64,
+            expected: HEADER_LEN as u64,
+        });
+    }
+    if bytes[..8] != MAGIC {
+        return Err(StoreError::BadMagic);
+    }
+    let schema_version = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+    if schema_version != SCHEMA_VERSION {
+        return Err(StoreError::UnsupportedVersion {
+            found: schema_version,
+            expected: SCHEMA_VERSION,
+        });
+    }
+    let flags = u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]);
+    if flags != 0 {
+        return Err(StoreError::InvalidHeader(format!(
+            "unexpected flags value {flags}"
+        )));
+    }
+    let payload_len = u64::from_le_bytes([
+        bytes[16], bytes[17], bytes[18], bytes[19], bytes[20], bytes[21], bytes[22], bytes[23],
+    ]);
+    let reserved = u64::from_le_bytes([
+        bytes[24], bytes[25], bytes[26], bytes[27], bytes[28], bytes[29], bytes[30], bytes[31],
+    ]);
+    if reserved != 0 {
+        return Err(StoreError::InvalidHeader(
+            "reserved header bytes must be zero".to_string(),
+        ));
+    }
+    let mut digest = [0u8; 32];
+    digest.copy_from_slice(&bytes[32..64]);
+    Ok(IndexHeader {
+        schema_version,
+        payload_len,
+        digest,
+    })
+}
+
+/// Serialize a validated [`Index`] into the complete on-disk byte format.
+pub fn encode_index(index: &Index) -> Result<Vec<u8>, StoreError> {
+    index.validate().map_err(StoreError::InvalidPayload)?;
+    let payload = rkyv::to_bytes::<RkyvError>(index)
+        .map_err(|err| StoreError::InvalidPayload(format!("failed to serialize index: {err}")))?;
+    let payload = payload.as_slice();
+    let payload_len = u64::try_from(payload.len())
+        .map_err(|_| StoreError::InvalidPayload("payload is too large".to_string()))?;
+    let digest = sha256(payload);
+
+    let mut bytes = Vec::with_capacity(HEADER_LEN + payload.len());
+    bytes.extend_from_slice(&MAGIC);
+    bytes.extend_from_slice(&SCHEMA_VERSION.to_le_bytes());
+    bytes.extend_from_slice(&0u32.to_le_bytes());
+    bytes.extend_from_slice(&payload_len.to_le_bytes());
+    bytes.extend_from_slice(&0u64.to_le_bytes());
+    bytes.extend_from_slice(&digest);
+    bytes.extend_from_slice(payload);
+    Ok(bytes)
+}
+
+/// Encode and atomically save the index under `.ripseek/index.bin`.
+///
+/// The file is written to a unique temp file in `.ripseek/`, flushed, synced,
+/// and renamed over the target path. Returns the number of bytes written.
+pub fn save_index(root: &Path, index: &Index) -> Result<u64, StoreError> {
+    let bytes = encode_index(index)?;
+    let dir = root.join(STATE_DIR);
+    fs::create_dir_all(&dir)
+        .map_err(|err| StoreError::Io(format!("failed to create {}: {err}", dir.display())))?;
+    let target = dir.join(INDEX_FILE);
+    let mut last_error = None;
+    for _ in 0..100 {
+        let nonce = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let temp = dir.join(format!(
+            ".{INDEX_FILE}.ripseek-{}-{nonce}.tmp",
+            std::process::id()
+        ));
+        match OpenOptions::new().write(true).create_new(true).open(&temp) {
+            Ok(mut handle) => {
+                let result = (|| -> io::Result<()> {
+                    handle.write_all(&bytes)?;
+                    handle.flush()?;
+                    handle.sync_all()?;
+                    Ok(())
+                })();
+                if let Err(err) = result {
+                    let _ = fs::remove_file(&temp);
+                    return Err(StoreError::Io(format!(
+                        "failed to write {}: {err}",
+                        target.display()
+                    )));
+                }
+                drop(handle);
+                if let Err(err) = fs::rename(&temp, &target) {
+                    let _ = fs::remove_file(&temp);
+                    return Err(StoreError::Io(format!(
+                        "failed to replace {}: {err}",
+                        target.display()
+                    )));
+                }
+                return Ok(bytes.len() as u64);
+            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                last_error = Some(err);
+            }
+            Err(err) => {
+                return Err(StoreError::Io(format!(
+                    "failed to write {}: {err}",
+                    target.display()
+                )))
+            }
+        }
+    }
+    Err(StoreError::Io(format!(
+        "failed to create a unique temp file for {}: {}",
+        target.display(),
+        last_error.map(|err| err.to_string()).unwrap_or_default()
+    )))
+}
+
+fn sha256(bytes: &[u8]) -> [u8; 32] {
+    let mut hasher = hash::Sha256::new();
+    hasher.update(bytes);
+    hasher.finalize()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::index::schema::{FileEntry, SymbolEntry};
+    use std::sync::atomic::AtomicUsize;
+
+    static TEST_COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+    fn temp_root() -> PathBuf {
+        let id = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path =
+            std::env::temp_dir().join(format!("ripseek-index-store-{}-{id}", std::process::id()));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).unwrap();
+        path
+    }
+
+    fn sample_index() -> Index {
+        let files = vec![FileEntry {
+            path: "src/lib.rs".to_string(),
+            language: "rust".to_string(),
+            line_count: 12,
+            hash: "a".repeat(64),
+        }];
+        let symbols = vec![
+            SymbolEntry {
+                id: 0,
+                file_id: 0,
+                kind: "function".to_string(),
+                name: "helper".to_string(),
+                signature: "fn helper()".to_string(),
+                start_line: 1,
+                end_line: 2,
+            },
+            SymbolEntry {
+                id: 1,
+                file_id: 0,
+                kind: "function".to_string(),
+                name: "main".to_string(),
+                signature: "fn main()".to_string(),
+                start_line: 4,
+                end_line: 6,
+            },
+        ];
+        let imports = Vec::new();
+        let mut index = Index::new(
+            files,
+            symbols,
+            imports,
+            vec![0, 0, 2],
+            vec!["helper".to_string(), "missing".to_string()],
+        );
+        index.rebuild_edges().unwrap();
+        index
+    }
+
+    #[test]
+    fn saves_loads_and_deserializes_roundtrip() {
+        let root = temp_root();
+        let index = sample_index();
+        let size = save_index(&root, &index).unwrap();
+        let path = index_path(&root);
+        assert_eq!(fs::metadata(&path).unwrap().len(), size);
+
+        let mapped = load_index(&path).unwrap();
+        assert_eq!(mapped.schema_version(), SCHEMA_VERSION);
+        assert_eq!(mapped.disk_size(), size);
+        assert_eq!(
+            mapped.payload_len(),
+            (size as usize).saturating_sub(HEADER_LEN)
+        );
+        let archived = mapped.archived().unwrap();
+        assert_eq!(archived.file_count(), 1);
+        assert_eq!(archived.symbol_count(), 2);
+        assert_eq!(archived.edge_count(), 1);
+        assert_eq!(archived.callees(1), Some(vec![0]));
+        assert_eq!(archived.callers(0), Some(vec![1]));
+        assert_eq!(mapped.to_owned_index().unwrap(), index);
+
+        let entries: Vec<_> = fs::read_dir(root.join(STATE_DIR))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(
+            entries.len(),
+            1,
+            "temp files must be cleaned up: {entries:?}"
+        );
+        assert_eq!(entries[0], INDEX_FILE);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rejects_missing_bad_magic_and_old_schema() {
+        let root = temp_root();
+        let path = index_path(&root);
+        assert!(matches!(load_index(&path), Err(StoreError::Missing(_))));
+
+        save_index(&root, &sample_index()).unwrap();
+        let original = fs::read(&path).unwrap();
+        let mut bad_magic = original.clone();
+        bad_magic[0] ^= 0xff;
+        fs::write(&path, bad_magic).unwrap();
+        assert!(matches!(load_index(&path), Err(StoreError::BadMagic)));
+
+        let mut old_schema = original.clone();
+        old_schema[8..12].copy_from_slice(&0u32.to_le_bytes());
+        fs::write(&path, old_schema).unwrap();
+        assert!(matches!(
+            load_index(&path),
+            Err(StoreError::UnsupportedVersion {
+                found: 0,
+                expected: 1
+            })
+        ));
+
+        let mut new_schema = original;
+        new_schema[8..12].copy_from_slice(&2u32.to_le_bytes());
+        fs::write(&path, new_schema).unwrap();
+        assert!(matches!(
+            load_index(&path),
+            Err(StoreError::UnsupportedVersion { found: 2, .. })
+        ));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rejects_truncated_and_checksum_corruption() {
+        let root = temp_root();
+        let path = index_path(&root);
+        save_index(&root, &sample_index()).unwrap();
+        let original = fs::read(&path).unwrap();
+
+        fs::write(&path, &original[..original.len() - 1]).unwrap();
+        let error = load_index(&path).unwrap_err();
+        assert!(matches!(error, StoreError::Truncated { .. }), "{error}");
+
+        fs::write(&path, &original[..HEADER_LEN - 1]).unwrap();
+        let error = load_index(&path).unwrap_err();
+        assert!(matches!(error, StoreError::Truncated { .. }), "{error}");
+
+        let mut corrupted = original;
+        let last = corrupted.len() - 1;
+        corrupted[last] ^= 0x5a;
+        fs::write(&path, corrupted).unwrap();
+        let error = load_index(&path).unwrap_err();
+        assert_eq!(error, StoreError::ChecksumMismatch);
+        assert!(error.to_string().contains("checksum"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rejects_nonzero_flags_and_reserved_header_fields() {
+        let root = temp_root();
+        let path = index_path(&root);
+        save_index(&root, &sample_index()).unwrap();
+        let original = fs::read(&path).unwrap();
+
+        let mut bad_flags = original.clone();
+        bad_flags[12..16].copy_from_slice(&1u32.to_le_bytes());
+        fs::write(&path, bad_flags).unwrap();
+        assert!(matches!(
+            load_index(&path),
+            Err(StoreError::InvalidHeader(_))
+        ));
+
+        let mut bad_reserved = original;
+        bad_reserved[24..32].copy_from_slice(&1u64.to_le_bytes());
+        fs::write(&path, bad_reserved).unwrap();
+        assert!(matches!(
+            load_index(&path),
+            Err(StoreError::InvalidHeader(_))
+        ));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+}

@@ -1,0 +1,314 @@
+//! `ripseek index`: memory-mapped binary stub and call-graph index.
+//!
+//! The index lives at `.ripseek/index.bin` and stores file metadata plus
+//! SHA-256 hashes, declaration stubs, imports, raw call/reference identifiers,
+//! and forward/reverse CSR call-graph arrays.
+
+pub mod build;
+pub mod extract;
+pub mod schema;
+pub mod store;
+
+use crate::cli::IndexArgs;
+use serde_json::{json, Value};
+use std::io::{self, BufWriter, Write};
+use std::path::Path;
+
+pub use build::{
+    build_index, check_index, stats_index, BuildSummary, CheckStatus, CheckSummary, StatsSummary,
+    MAX_INDEX_FILE_BYTES,
+};
+pub use schema::{
+    FileEntry, ImportEntry, Index, SymbolEntry, SCHEMA_VERSION, SUPPORTED_SYMBOL_KINDS,
+};
+pub use store::{IndexHeader, MappedIndex, StoreError, HEADER_LEN, INDEX_FILE, MAGIC, STATE_DIR};
+
+/// Entry point for `ripseek index [PATH]`.
+pub fn run(args: IndexArgs) -> Result<i32, String> {
+    let stdout = io::stdout();
+    let mut out = BufWriter::new(stdout.lock());
+    let exit = run_at(
+        &args.path,
+        args.rebuild,
+        args.stats,
+        args.check,
+        args.json,
+        &mut out,
+    )?;
+    out.flush()
+        .map_err(|err| format!("failed to write output: {err}"))?;
+    Ok(exit)
+}
+
+fn run_at<W: Write>(
+    root: &Path,
+    rebuild: bool,
+    stats: bool,
+    check: bool,
+    json: bool,
+    out: &mut W,
+) -> Result<i32, String> {
+    build::validate_root(root)?;
+    if stats {
+        let summary = build::stats_index(root)?;
+        render_stats(out, json, &summary)?;
+        return Ok(0);
+    }
+    if check {
+        let summary = build::check_index(root)?;
+        render_check(out, json, &summary)?;
+        return Ok(summary.status.exit_code());
+    }
+    let summary = build::build_index(root, rebuild)?;
+    render_build(out, json, &summary)?;
+    Ok(0)
+}
+
+fn write_line<W: Write>(out: &mut W, line: &str) -> Result<(), String> {
+    writeln!(out, "{line}").map_err(|err| format!("failed to write output: {err}"))
+}
+
+fn render_build<W: Write>(
+    out: &mut W,
+    json_output: bool,
+    summary: &BuildSummary,
+) -> Result<(), String> {
+    if json_output {
+        let elapsed_ms = (summary.elapsed_ms * 100.0).round() / 100.0;
+        let record = json!({
+            "type": "index",
+            "files_indexed": summary.files_indexed,
+            "files_reused": summary.files_reused,
+            "files_removed": summary.files_removed,
+            "files_total": summary.files_total,
+            "files_added": summary.files_added,
+            "files_modified": summary.files_modified,
+            "symbols": summary.symbols,
+            "imports": summary.imports,
+            "edges": summary.edges,
+            "index_size": summary.index_size,
+            "elapsed_ms": elapsed_ms,
+            "schema_version": summary.schema_version,
+            "rebuilt": summary.rebuilt,
+            "full_rebuild": summary.rebuilt,
+        });
+        return write_line(out, &record.to_string());
+    }
+    let line = format!(
+        "index: files indexed {}, reused {}, removed {}, symbols {}, edges {}, size {} bytes, elapsed {:.2} ms",
+        summary.files_indexed,
+        summary.files_reused,
+        summary.files_removed,
+        summary.symbols,
+        summary.edges,
+        summary.index_size,
+        summary.elapsed_ms,
+    );
+    write_line(out, &line)
+}
+
+fn render_stats<W: Write>(
+    out: &mut W,
+    json_output: bool,
+    summary: &StatsSummary,
+) -> Result<(), String> {
+    if json_output {
+        let record = json!({
+            "type": "index_stats",
+            "files": summary.files,
+            "symbols": summary.symbols,
+            "imports": summary.imports,
+            "raw_calls": summary.raw_calls,
+            "edges": summary.edges,
+            "schema_version": summary.schema_version,
+            "index_size": summary.index_size,
+        });
+        return write_line(out, &record.to_string());
+    }
+    let line = format!(
+        "index: files {}, symbols {}, imports {}, edges {}, schema version {}, size {} bytes",
+        summary.files,
+        summary.symbols,
+        summary.imports,
+        summary.edges,
+        summary.schema_version,
+        summary.index_size,
+    );
+    write_line(out, &line)
+}
+
+fn render_check<W: Write>(
+    out: &mut W,
+    json_output: bool,
+    summary: &CheckSummary,
+) -> Result<(), String> {
+    if json_output {
+        let schema_version = summary
+            .schema_version
+            .map(Value::from)
+            .unwrap_or(Value::Null);
+        let message = summary
+            .message
+            .as_deref()
+            .map(Value::from)
+            .unwrap_or(Value::Null);
+        let record = json!({
+            "type": "index_check",
+            "status": summary.status.as_str(),
+            "added": summary.added,
+            "modified": summary.modified,
+            "removed": summary.removed,
+            "files_total": summary.files_total,
+            "schema_version": schema_version,
+            "index_size": summary.index_size,
+            "message": message,
+        });
+        return write_line(out, &record.to_string());
+    }
+    let line = match summary.status {
+        CheckStatus::Fresh => format!(
+            "index: fresh (files {}, schema version {})",
+            summary.files_total,
+            summary
+                .schema_version
+                .map(|version| version.to_string())
+                .unwrap_or_else(|| "unknown".to_string()),
+        ),
+        CheckStatus::Stale => format!(
+            "index: stale (added {}, modified {}, removed {})",
+            summary.added, summary.modified, summary.removed,
+        ),
+        CheckStatus::Missing => "index: missing (run 'ripseek index' to build)".to_string(),
+        CheckStatus::Corrupt => format!(
+            "index: corrupt ({})",
+            summary.message.as_deref().unwrap_or("invalid index")
+        ),
+    };
+    write_line(out, &line)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tools::hash;
+    use std::fs;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static TEST_COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+    fn temp_root() -> std::path::PathBuf {
+        let id = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path =
+            std::env::temp_dir().join(format!("ripseek-index-mod-{}-{id}", std::process::id()));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).unwrap();
+        path
+    }
+
+    #[test]
+    fn skips_ignored_hard_skipped_binary_large_and_unsupported_files() {
+        let root = temp_root();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::create_dir_all(root.join("target")).unwrap();
+        fs::create_dir_all(root.join("node_modules")).unwrap();
+        fs::create_dir_all(root.join("build")).unwrap();
+        fs::create_dir_all(root.join(".gradle")).unwrap();
+        fs::create_dir_all(root.join(".ripseek")).unwrap();
+        fs::create_dir_all(root.join(".git")).unwrap();
+
+        fs::write(root.join(".gitignore"), "ignored.rs\n").unwrap();
+        fs::write(
+            root.join("src/main.rs"),
+            "fn main() { helper(); }\nfn helper() {}\n",
+        )
+        .unwrap();
+        fs::write(root.join("ignored.rs"), "fn ignored() {}\n").unwrap();
+
+        let mut binary = vec![0u8; 16];
+        binary[0] = b'f';
+        fs::write(root.join("src/binary.rs"), binary).unwrap();
+        fs::write(root.join("src/invalid_utf8.rs"), [0xff, 0xfe, 0xfd]).unwrap();
+        fs::write(root.join("src/notes.txt"), "not a supported language\n").unwrap();
+        fs::write(
+            root.join("src/huge.rs"),
+            vec![b'a'; MAX_INDEX_FILE_BYTES as usize + 1],
+        )
+        .unwrap();
+        fs::write(root.join("target/skipped.rs"), "fn skipped() {}\n").unwrap();
+        fs::write(root.join("node_modules/skipped.rs"), "fn skipped() {}\n").unwrap();
+        fs::write(root.join("build/skipped.rs"), "fn skipped() {}\n").unwrap();
+        fs::write(root.join(".gradle/skipped.rs"), "fn skipped() {}\n").unwrap();
+        fs::write(root.join(".ripseek/skipped.rs"), "fn skipped() {}\n").unwrap();
+        fs::write(root.join(".git/skipped.rs"), "fn skipped() {}\n").unwrap();
+
+        let summary = build_index(&root, false).unwrap();
+        assert_eq!(summary.files_total, 1, "{summary:?}");
+        assert_eq!(summary.files_indexed, 1);
+        assert_eq!(summary.symbols, 2);
+        assert_eq!(summary.edges, 1);
+
+        let mapped = store::load_index(&store::index_path(&root)).unwrap();
+        let archived = mapped.archived().unwrap();
+        let files = archived.files.as_slice();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].path.as_str(), "src/main.rs");
+        assert_eq!(files[0].language.as_str(), "rust");
+        assert_eq!(files[0].line_count.to_native(), 2);
+        assert_eq!(
+            files[0].hash.as_str(),
+            hash::hash_bytes(b"fn main() { helper(); }\nfn helper() {}\n")
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rebuild_reports_all_files_indexed_and_removes_stale_cache() {
+        let root = temp_root();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("src/lib.rs"), "fn a() {}\nfn b() { a(); }\n").unwrap();
+        let first = build_index(&root, false).unwrap();
+        assert!(first.rebuilt);
+        assert_eq!(first.files_indexed, 1);
+
+        fs::write(root.join("src/lib.rs"), "fn a() {}\n").unwrap();
+        let rebuilt = build_index(&root, true).unwrap();
+        assert!(rebuilt.rebuilt);
+        assert_eq!(rebuilt.files_indexed, 1);
+        assert_eq!(rebuilt.files_reused, 0);
+        assert_eq!(rebuilt.files_removed, 0);
+        assert_eq!(rebuilt.symbols, 1);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn renders_single_line_json_for_build_stats_and_check() {
+        let root = temp_root();
+        fs::write(root.join("lib.rs"), "fn main() {}\n").unwrap();
+        let mut out = Vec::new();
+        let code = run_at(&root, false, false, false, true, &mut out).unwrap();
+        assert_eq!(code, 0);
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(text.lines().count(), 1);
+        let record: Value = serde_json::from_str(text.trim()).unwrap();
+        assert_eq!(record["type"], "index");
+        assert_eq!(record["files_indexed"], 1);
+
+        let mut out = Vec::new();
+        let code = run_at(&root, false, true, false, true, &mut out).unwrap();
+        assert_eq!(code, 0);
+        let record: Value = serde_json::from_str(String::from_utf8(out).unwrap().trim()).unwrap();
+        assert_eq!(record["type"], "index_stats");
+        assert_eq!(record["schema_version"], 1);
+
+        let mut out = Vec::new();
+        let code = run_at(&root, false, false, true, true, &mut out).unwrap();
+        assert_eq!(code, 0);
+        let record: Value = serde_json::from_str(String::from_utf8(out).unwrap().trim()).unwrap();
+        assert_eq!(record["type"], "index_check");
+        assert_eq!(record["status"], "fresh");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+}

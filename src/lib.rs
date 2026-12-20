@@ -1,5 +1,6 @@
 pub mod ast;
 pub mod cli;
+pub mod index;
 pub mod search;
 pub mod tools;
 
@@ -64,6 +65,7 @@ pub fn execute(mut cli: Cli) -> Result<i32, String> {
                 memory::run(args)?;
                 Ok(0)
             }
+            Commands::Index(args) => index::run(args),
         }
     } else {
         run_search(&cli)?;
