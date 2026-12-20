@@ -183,6 +183,36 @@ pub fn is_generated_path(path: &Path) -> bool {
         .any(|marker| file_name.contains(marker))
 }
 
+/// True for test and spec paths (directories or file-name markers).
+pub fn is_test_path(path: &Path) -> bool {
+    let (parts, file_name) = lower_parts(path);
+    if parts.iter().any(|part| {
+        matches!(
+            part.as_str(),
+            "test" | "tests" | "__tests__" | "spec" | "specs"
+        )
+    }) {
+        return true;
+    }
+    if file_name.starts_with("test_") {
+        return true;
+    }
+    const TEST_MARKERS: &[&str] = &[".test.", ".spec.", "_test.", "_spec.", "-test.", "-spec."];
+    if TEST_MARKERS.iter().any(|marker| file_name.contains(marker)) {
+        return true;
+    }
+    [
+        "test.java",
+        "tests.java",
+        "test.kt",
+        "tests.kt",
+        "test.cs",
+        "tests.cs",
+    ]
+    .iter()
+    .any(|suffix| file_name.ends_with(suffix))
+}
+
 /// True for test, mock, fixture, snapshot, and generated paths.
 pub fn is_noisy_path(path: &Path) -> bool {
     if is_generated_path(path) {
@@ -259,6 +289,36 @@ mod tests {
             assert!(
                 !is_noisy_path(Path::new(normal)),
                 "expected source: {normal}"
+            );
+        }
+    }
+
+    #[test]
+    fn classifies_test_paths_separately_from_mocks_and_generated_files() {
+        for test_path in [
+            "tests/app.rs",
+            "src/__tests__/app.ts",
+            "spec/client_spec.rb",
+            "src/app_test.rs",
+            "src/app.test.ts",
+            "test_helpers.py",
+        ] {
+            assert!(
+                is_test_path(Path::new(test_path)),
+                "expected test: {test_path}"
+            );
+        }
+        for non_test in [
+            "src/app.rs",
+            "src/contest.rs",
+            "src/mocks/client.rs",
+            "fixtures/data.json",
+            "generated/client.rs",
+            "src/api.g.dart",
+        ] {
+            assert!(
+                !is_test_path(Path::new(non_test)),
+                "expected non-test: {non_test}"
             );
         }
     }

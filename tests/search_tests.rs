@@ -475,3 +475,65 @@ fn count_and_list_modes_scan_non_utf8_text() {
         stdout(&content)
     );
 }
+
+#[test]
+fn root_search_accepts_multiple_files_and_directories() {
+    let dir = TestDir::new();
+    dir.write("src/cli.rs", "pub fn parse() {}\nlet needle = 1;\n");
+    dir.write("src/lib.rs", "pub fn execute() {}\nlet needle = 2;\n");
+    dir.write("src/ignored.rs", "let needle = 3;\n");
+    dir.write("extra/module.rs", "let needle = 4;\n");
+
+    let multi_file = ripseek(
+        dir.path(),
+        &["-a", "-F", "--sort", "needle", "src/cli.rs", "src/lib.rs"],
+    );
+    assert!(multi_file.status.success(), "{}", stderr(&multi_file));
+    let out = stdout(&multi_file).replace('\\', "/");
+    assert!(out.contains("src/cli.rs:2:let needle = 1;"), "{out}");
+    assert!(out.contains("src/lib.rs:2:let needle = 2;"), "{out}");
+    assert!(!out.contains("src/ignored.rs"), "{out}");
+    assert!(!out.contains("matches found"), "{out}");
+
+    let mixed = ripseek(
+        dir.path(),
+        &["-a", "-F", "--sort", "needle", "src/cli.rs", "extra"],
+    );
+    assert!(mixed.status.success(), "{}", stderr(&mixed));
+    let mixed_out = stdout(&mixed).replace('\\', "/");
+    assert!(
+        mixed_out.contains("src/cli.rs:2:let needle = 1;"),
+        "{mixed_out}"
+    );
+    assert!(
+        mixed_out.contains("extra/module.rs:1:let needle = 4;"),
+        "{mixed_out}"
+    );
+    assert!(!mixed_out.contains("src/lib.rs"), "{mixed_out}");
+    assert!(!mixed_out.contains("src/ignored.rs"), "{mixed_out}");
+
+    let single = ripseek(dir.path(), &["-a", "-F", "--sort", "needle", "src/lib.rs"]);
+    assert!(single.status.success(), "{}", stderr(&single));
+    let single_out = stdout(&single).replace('\\', "/");
+    assert!(
+        single_out.contains("src/lib.rs:2:let needle = 2;"),
+        "{single_out}"
+    );
+    assert!(!single_out.contains("src/cli.rs"), "{single_out}");
+
+    let outlined = ripseek(
+        dir.path(),
+        &["-a", "--outline", "--sort", "src/cli.rs", "src/lib.rs"],
+    );
+    assert!(outlined.status.success(), "{}", stderr(&outlined));
+    let outlined_out = stdout(&outlined).replace('\\', "/");
+    assert!(
+        outlined_out.contains("src/cli.rs:1:pub fn parse() {}"),
+        "{outlined_out}"
+    );
+    assert!(
+        outlined_out.contains("src/lib.rs:1:pub fn execute() {}"),
+        "{outlined_out}"
+    );
+    assert!(!outlined_out.contains("ignored.rs"), "{outlined_out}");
+}

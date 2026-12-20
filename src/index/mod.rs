@@ -6,6 +6,10 @@
 
 pub mod build;
 pub mod extract;
+pub mod graph;
+pub mod hk;
+pub mod impact;
+pub mod pack;
 pub mod schema;
 pub mod store;
 
@@ -17,6 +21,10 @@ use std::path::Path;
 pub use build::{
     build_index, check_index, stats_index, BuildSummary, CheckStatus, CheckSummary, StatsSummary,
     MAX_INDEX_FILE_BYTES,
+};
+pub use impact::{
+    analyze_impact_id, analyze_impact_named, DiffusionStats, ImpactContract, ImpactCounts,
+    ImpactNode, ImpactOptions, ImpactReport, ImpactTarget, LinkedTest, LinkedTestSymbol,
 };
 pub use schema::{
     FileEntry, ImportEntry, Index, SymbolEntry, SCHEMA_VERSION, SUPPORTED_SYMBOL_KINDS,

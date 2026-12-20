@@ -118,6 +118,94 @@ fn read_handles_empty_single_line_crlf_and_invalid_utf8() {
 }
 
 #[test]
+fn read_supports_skip_limit_lines_and_inline_windows_with_total_metadata() {
+    let dir = TestDir::new();
+    let contents: String = (1..=1000).map(|n| format!("alpha line {n}\n")).collect();
+    dir.write("big.txt", contents);
+
+    let skip_limit = ripseek(
+        dir.path(),
+        &["read", "big.txt", "--skip", "500", "--limit", "60"],
+    );
+    assert!(skip_limit.status.success(), "{}", stderr(&skip_limit));
+    let expected = stdout(&skip_limit);
+    assert!(expected.contains("== big.txt =="), "{expected}");
+    assert!(expected.contains("501 | alpha line 501"), "{expected}");
+    assert!(expected.contains("560 | alpha line 560"), "{expected}");
+    assert!(!expected.contains("500 | alpha line 500"), "{expected}");
+    assert!(!expected.contains("561 | alpha line 561"), "{expected}");
+    assert!(
+        expected.contains("-- lines 501-560 of 1000 --"),
+        "{expected}"
+    );
+
+    let aliases = ripseek(
+        dir.path(),
+        &["read", "big.txt", "--offset", "500", "--first", "60"],
+    );
+    assert!(aliases.status.success(), "{}", stderr(&aliases));
+    assert_eq!(stdout(&aliases), expected);
+
+    let lines_dash = ripseek(dir.path(), &["read", "big.txt", "--lines", "501-560"]);
+    assert!(lines_dash.status.success(), "{}", stderr(&lines_dash));
+    assert_eq!(stdout(&lines_dash), expected);
+
+    let lines_dots = ripseek(dir.path(), &["read", "big.txt", "--lines", "501..560"]);
+    assert!(lines_dots.status.success(), "{}", stderr(&lines_dots));
+    assert_eq!(stdout(&lines_dots), expected);
+
+    let inline = ripseek(dir.path(), &["read", "big.txt:501-560"]);
+    assert!(inline.status.success(), "{}", stderr(&inline));
+    let inline_out = stdout(&inline);
+    assert!(
+        inline_out.contains("== big.txt:501-560 ==\n501 | alpha line 501"),
+        "{inline_out}"
+    );
+    assert!(inline_out.contains("560 | alpha line 560"), "{inline_out}");
+    assert!(
+        inline_out.contains("-- lines 501-560 of 1000 --"),
+        "{inline_out}"
+    );
+    assert!(!inline_out.contains("500 | alpha line 500"), "{inline_out}");
+    assert!(!inline_out.contains("561 | alpha line 561"), "{inline_out}");
+
+    let inline_dots = ripseek(dir.path(), &["read", "big.txt:501..560"]);
+    assert!(inline_dots.status.success(), "{}", stderr(&inline_dots));
+    assert!(
+        stdout(&inline_dots).contains("== big.txt:501..560 ==\n501 | alpha line 501"),
+        "{}",
+        stdout(&inline_dots)
+    );
+
+    let json = ripseek(
+        dir.path(),
+        &["read", "--json", "big.txt", "--skip", "500", "--limit", "2"],
+    );
+    assert!(json.status.success(), "{}", stderr(&json));
+    let records = json_lines(&json);
+    assert_eq!(records.len(), 2, "{records:?}");
+    assert_eq!(records[0]["line"], 501);
+    assert_eq!(records[0]["total_lines"], 1000);
+    assert_eq!(records[1]["line"], 502);
+
+    let beyond = ripseek(
+        dir.path(),
+        &["read", "big.txt", "--skip", "2000", "--limit", "10"],
+    );
+    assert!(beyond.status.success(), "{}", stderr(&beyond));
+    assert!(
+        stdout(&beyond).contains("-- lines 0 of 1000 --"),
+        "{}",
+        stdout(&beyond)
+    );
+    assert!(stderr(&beyond).contains("beyond end of file"));
+
+    let invalid = ripseek(dir.path(), &["read", "big.txt", "--lines", "5-2"]);
+    assert_eq!(invalid.status.code(), Some(2));
+    assert!(stderr(&invalid).contains("invalid line range"));
+}
+
+#[test]
 fn read_continues_after_invalid_targets_and_directories() {
     let dir = TestDir::new();
     dir.write("good.txt", "one\ntwo\n");

@@ -83,6 +83,10 @@ fn setup_global_detects_installed_agents_and_is_idempotent() {
     let claude = fs::read_to_string(home.path().join(".claude/CLAUDE.md")).unwrap();
     assert!(claude.starts_with(START), "{claude}");
     assert!(claude.contains("## Code & File Search (ripseek)"));
+    assert!(claude.contains("ripseek -a \"<pattern>\" <file1> <file2>"));
+    assert!(claude.contains("ripseek read <file> --skip <N> --limit <N>"));
+    assert!(claude.contains("Get-Content <file> | Select-Object"));
+    assert!(!claude.contains("Pass one `PATH`"));
     assert!(claude.trim_end().ends_with(END), "{claude}");
 
     let opencode = fs::read_to_string(home.path().join(".config/opencode/AGENTS.md")).unwrap();
