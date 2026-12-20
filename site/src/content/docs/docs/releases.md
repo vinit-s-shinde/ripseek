@@ -1,6 +1,6 @@
 ---
 title: Releases & Changelog
-description: ripseek v1.0.1, v1.0.0, and v0.1.0 tagged releases plus unreleased main-branch (1.1.0) progress, how tagged releases are built and published, and how to upgrade safely.
+description: ripseek v1.1.0, v1.0.1, v1.0.0, and v0.1.0 release notes, how tagged releases are built and published, and how to upgrade safely.
 ---
 
 `ripseek` uses semantic-style version numbers. Release metadata is maintained in `site/src/data/releases.ts`, which drives the [releases overview](/releases/) and per-release pages. This page summarizes those releases and explains how a version is shipped.

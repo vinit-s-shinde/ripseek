@@ -3,9 +3,7 @@ title: Project Status & Roadmap
 description: Current ripseek status — verified features including the warm MCP server, test and security posture, measured Windows benchmarks, pending macOS/Linux CI rows, known limitations, and roadmap.
 ---
 
-**Latest published release:** v1.0.1 (2026-12-17) — AI agent auto-setup & zero-build installers.
-
-**Main branch:** `v1.1.0` in `Cargo.toml` — adds the incremental call-graph index, blast-radius and context packing, symbol/git helpers, undo checkpoints, scoped facts, hooks, safe bug-report drafts, and the warm native MCP server (`serve --mcp`).
+**Latest published release:** v1.1.0 (2026-12-20) — Warm MCP server, call-graph index, blast-radius/context packing, symbol/git helpers, undo checkpoints, hooks, scoped facts, and safe bug-report drafts.
 
 **Status page updated:** 2026-12-20.
 

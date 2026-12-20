@@ -1,9 +1,7 @@
 ---
 title: serve --mcp
-description: Run ripseek as a warm native MCP stdio server — 13 typed tools, newline-delimited JSON-RPC via rmcp, workspace confinement, lazy warm index cache, and copy-paste host configs.
+description: Run ripseek as a warm native MCP stdio server — 13 typed tools, newline-delimited JSON-RPC via rmcp, workspace confinement, and lazy warm index cache.
 ---
-
-import { Tabs, TabItem } from '@astrojs/starlight/components';
 
 # `ripseek serve --mcp`
 
@@ -74,60 +72,6 @@ Startup canonicalizes `--root` and requires a directory. Tool paths that are emp
 The `initialize` response embeds the tool workflow and the exact safe bug-reporting rule:
 
 > If you hit a real `ripseek` bug (panic, broken `--json` contract, wrong AST match/edit, or severe slowdown), you may prepare a redacted draft with `ripseek report`, but always ask the human developer for permission before opening or submitting an issue. Never post automatically.
-
-## Client configuration
-
-### Claude Code CLI
-
-<Tabs>
-<TabItem label="PowerShell">
-
-```powershell
-claude mcp add ripseek -- ripseek serve --mcp --root .
-```
-
-</TabItem>
-<TabItem label="bash / zsh">
-
-```bash
-claude mcp add ripseek -- ripseek serve --mcp --root .
-```
-
-</TabItem>
-</Tabs>
-
-### Generic `mcpServers` JSON (for example `.mcp.json`)
-
-```json
-{
-  "mcpServers": {
-    "ripseek": {
-      "command": "ripseek",
-      "args": ["serve", "--mcp", "--root", "."]
-    }
-  }
-}
-```
-
-### OpenCode (`opencode.json`)
-
-```json
-{
-  "mcp": {
-    "ripseek": {
-      "type": "local",
-      "command": ["ripseek", "serve", "--mcp", "--root", "."],
-      "enabled": true
-    }
-  }
-}
-```
-
-## Gemini / Antigravity notes
-
-- **Antigravity** loads workspace rules from `GEMINI.md` (and global instructions from `~/.gemini/GEMINI.md`). Add the ready-to-copy snippet from [AI Agent Integration](/docs/ai-agents/) under a rules or instructions section in `GEMINI.md`.
-- **Gemini CLI** reads `GEMINI.md` for workspace instructions.
-- For native MCP tool use, add the `mcp` entry shown above to your host config instead of shelling out per call. Launch one server per repository and pass an absolute `--root`.
 
 ## Warnings, error cases & exit codes
 
