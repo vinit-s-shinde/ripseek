@@ -178,6 +178,10 @@ pub enum Commands {
     Diff(DiffArgs),
     /// Show compact line ownership from git blame
     Blame(BlameArgs),
+    /// Restore files from an automatic pre-edit checkpoint
+    Undo(UndoArgs),
+    /// Manage scoped repository facts attached to matching reads and edits
+    Memory(MemoryArgs),
 }
 
 /// Arguments for `ripseek map [PATH]`.
@@ -216,6 +220,14 @@ pub struct ReadArgs {
     /// Emit newline-delimited JSON line records
     #[arg(long = "json")]
     pub json: bool,
+
+    /// Track file hashes in .ripseek/sessions/<ID>.json and stub unchanged reads
+    #[arg(long = "session", value_name = "ID")]
+    pub session: Option<String>,
+
+    /// Shorthand for delta stubs using the default session ID
+    #[arg(long = "delta")]
+    pub delta: bool,
 }
 
 /// Arguments for `ripseek edit`.
@@ -232,6 +244,14 @@ pub struct EditArgs {
     /// Read the JSON edit array from a file
     #[arg(long = "patch-file", value_name = "PATH")]
     pub patch_file: Option<PathBuf>,
+
+    /// Skip configured pre/post hooks in .ripseek/hooks.json
+    #[arg(long = "no-hooks")]
+    pub no_hooks: bool,
+
+    /// Restore the pre-edit checkpoint if a strict post-edit hook fails
+    #[arg(long = "rollback-on-hook-fail")]
+    pub rollback_on_hook_fail: bool,
 }
 
 /// Arguments for `ripseek setup`.
@@ -845,5 +865,121 @@ mod tests {
             other => panic!("expected blame command, got {other:?}"),
         }
         assert!(Cli::try_parse_from(["ripseek", "blame"]).is_err());
+    }
+
+    #[test]
+    fn phase_two_flags_and_subcommands_parse() {
+        let read = Cli::try_parse_from([
+            "ripseek",
+            "read",
+            "--session",
+            "agent-1",
+            "--delta",
+            "src/main.rs",
+        ])
+        .expect("read session args");
+        match read.command {
+            Some(Commands::Read(args)) => {
+                assert_eq!(args.session.as_deref(), Some("agent-1"));
+                assert!(args.delta);
+            }
+            other => panic!("expected read command, got {other:?}"),
+        }
+        let default_read = Cli::try_parse_from(["ripseek", "read", "--delta", "a.rs"]).unwrap();
+        match default_read.command {
+            Some(Commands::Read(args)) => {
+                assert!(args.session.is_none());
+                assert!(args.delta);
+            }
+            other => panic!("expected read command, got {other:?}"),
+        }
+
+        let edit = Cli::try_parse_from([
+            "ripseek",
+            "edit",
+            "--stdin",
+            "--no-hooks",
+            "--rollback-on-hook-fail",
+        ])
+        .expect("edit phase two flags");
+        match edit.command {
+            Some(Commands::Edit(args)) => {
+                assert!(args.no_hooks);
+                assert!(args.rollback_on_hook_fail);
+            }
+            other => panic!("expected edit command, got {other:?}"),
+        }
+
+        let undo = Cli::try_parse_from(["ripseek", "undo"]).expect("undo default");
+        match undo.command {
+            Some(Commands::Undo(args)) => {
+                assert!(!args.list);
+                assert!(args.id.is_none());
+                assert!(!args.dry_run);
+            }
+            other => panic!("expected undo command, got {other:?}"),
+        }
+        let undo_list = Cli::try_parse_from(["ripseek", "undo", "--list"]).unwrap();
+        assert!(matches!(
+            undo_list.command,
+            Some(Commands::Undo(args)) if args.list
+        ));
+        let undo_id =
+            Cli::try_parse_from(["ripseek", "undo", "--id", "batch-1", "--dry-run"]).unwrap();
+        match undo_id.command {
+            Some(Commands::Undo(args)) => {
+                assert_eq!(args.id.as_deref(), Some("batch-1"));
+                assert!(args.dry_run);
+            }
+            other => panic!("expected undo command, got {other:?}"),
+        }
+        assert!(Cli::try_parse_from(["ripseek", "undo", "--list", "--id", "x"]).is_err());
+
+        let default_memory = Cli::try_parse_from(["ripseek", "memory"]).expect("memory default");
+        assert!(matches!(
+            default_memory.command,
+            Some(Commands::Memory(args)) if args.action.is_none()
+        ));
+        let memory_add = Cli::try_parse_from([
+            "ripseek",
+            "memory",
+            "add",
+            "src/auth/**",
+            "auth tokens use UTC seconds",
+        ])
+        .expect("memory add");
+        match memory_add.command {
+            Some(Commands::Memory(args)) => match args.action {
+                Some(MemoryAction::Add(add)) => {
+                    assert_eq!(add.glob, "src/auth/**");
+                    assert_eq!(add.fact, "auth tokens use UTC seconds");
+                }
+                other => panic!("expected memory add, got {other:?}"),
+            },
+            other => panic!("expected memory command, got {other:?}"),
+        }
+        let memory_list =
+            Cli::try_parse_from(["ripseek", "memory", "list", "--json"]).expect("memory list");
+        match memory_list.command {
+            Some(Commands::Memory(args)) => match args.action {
+                Some(MemoryAction::List(list)) => assert!(list.json),
+                other => panic!("expected memory list, got {other:?}"),
+            },
+            other => panic!("expected memory command, got {other:?}"),
+        }
+        let memory_check =
+            Cli::try_parse_from(["ripseek", "memory", "check", "src/auth/token.rs", "--json"])
+                .expect("memory check");
+        match memory_check.command {
+            Some(Commands::Memory(args)) => match args.action {
+                Some(MemoryAction::Check(check)) => {
+                    assert_eq!(check.paths, vec!["src/auth/token.rs"]);
+                    assert!(check.json);
+                }
+                other => panic!("expected memory check, got {other:?}"),
+            },
+            other => panic!("expected memory command, got {other:?}"),
+        }
+        assert!(Cli::try_parse_from(["ripseek", "memory", "add"]).is_err());
     }
 }

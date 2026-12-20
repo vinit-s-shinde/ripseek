@@ -6,7 +6,7 @@
 
 **`rip` + `seek`**: `rip` stands for `ripgrep`-class multi-core Rust speed; `seek` stands for precision file, symbol, and Tree-sitter AST node lookup and structural editing.
 
-`ripseek` is a fast, ignore-aware CLI searcher and 5-in-1 coding toolkit (`search`, `map`, `read`, `edit`, `err`) written in Rust. It pairs parallel directory traversal with agent-first output — compact trimmed lines, file lists, per-file counts, and JSONL — plus the flags developers and AI agents actually reach for: token budgets, minified-line truncation, symbol outlines, language presets, globs, context, hidden-file overrides, deterministic sorting, per-file match limits, and scan statistics. Four subcommands (`map`, `read`, `edit`, `err`) add parallel Tree-sitter structure outlines, batch line-addressed reads, validated atomic edits, and condensed build/compiler errors, and `ripseek setup` safely wires the instructions into installed AI coding agents.
+`ripseek` is a fast, ignore-aware CLI searcher and coding toolkit (`search`, `map`, `read`, `edit`, `undo`, `memory`, `err`, `sym`, `report`, `diff`, `blame`) written in Rust. It pairs parallel directory traversal with agent-first output — compact trimmed lines, file lists, per-file counts, and JSONL — plus the flags developers and AI agents actually reach for: token budgets, minified-line truncation, symbol outlines, optional enclosing-symbol shaping and near-duplicate collapsing, language presets, globs, context, hidden-file overrides, deterministic sorting, per-file match limits, and scan statistics. Subcommands (`map`, `read`, `edit`, `undo`, `memory`, `err`, `sym`, `report`, `diff`, `blame`) add parallel Tree-sitter structure outlines, batch line-addressed reads with hash-based delta stubs, validated atomic edits with automatic undo checkpoints and opt-in quality hooks, scoped repository facts, condensed build/compiler errors, exact symbol extraction, redacted bug-report drafts, and compact git diff/blame context, and `ripseek setup` safely wires the instructions into installed AI coding agents.
 
 Under the hood it scans bytes, reuses per-worker buffers, memory-maps large files, and streams results through a bounded queue so a full-drive search does not balloon memory.
 
@@ -14,7 +14,7 @@ Under the hood it scans bytes, reuses per-worker buffers, memory-maps large file
 ripseek -a "fn main" .
 ```
 
-One binary (`ripseek`). No config files. Predictable output.
+One binary (`ripseek`). No required config; optional hooks and facts live in `.ripseek/`. Predictable output.
 
 ---
 
@@ -44,7 +44,16 @@ Windows developers usually choose between built-in tools that are convenient but
 | Tree-sitter code map | No | No | No | **`map`** |
 | Batch file/range reader | Partial | `sed` / `head` | `-A`/`-B` | **`read`** |
 | Validated atomic edits | No | No | `--replace` | **`edit`** |
+| Automatic pre-edit undo checkpoints | No | No | No | **`edit` + `undo`** |
+| Opt-in pre/post quality hooks | No | No | No | **`.ripseek/hooks.json`** |
+| Delta-aware repeated reads | No | No | No | **`read --session` / `--delta`** |
+| Glob-scoped repo facts on read/edit | No | No | No | **`memory`** |
 | Deduplicated error filtering | No | No | `--message-format` | **`err`** |
+| Enclosing-symbol result shaping | No | No | No | **`--shape`** |
+| Near-duplicate result collapsing | No | No | No | **`--dedup`** |
+| Exact symbol definition extraction | No | No | No | **`sym`** |
+| Safe redacted bug-report draft | No | No | No | **`report`** |
+| Compact git diff and blame | No | No | Compose flags | **`diff` / `blame`** |
 
 Ripgrep remains the benchmark for general-purpose search and is an excellent tool. `ripseek` focuses on the agent loop: the few operations that dominate AI-assisted coding are first-class flags and subcommands, with a compact agent result cap enabled by default and an optional output token budget. See [BENCHMARKS.md](BENCHMARKS.md) for the measured mixed-corpus Windows results, pending macOS/Linux rows, methodology, and clearly labeled historical 100,000-file results.
 
@@ -54,9 +63,13 @@ Ripgrep remains the benchmark for general-purpose search and is an excellent too
 - `-a` also shortens lines longer than 200 characters to a match-centered `...snippet...` window, so one minified bundle cannot consume the whole context window.
 - `--max-tokens` estimates output at roughly four characters per token and stops after the last complete record that fits. The human summary is suppressed so the budget is not quietly exceeded.
 - `--outline` keeps only common definition lines (`fn`, `function`, `class`, `struct`, `interface`, `def`, `export`, `enum`, `trait`) for a quick map of an unfamiliar repository.
+- `--shape` attaches the enclosing function/class/type signature and line span to each match and moves predictable test/mock/generated path hits into a summary group.
+- `--dedup` collapses near-duplicate snippets into one canonical hit with the other locations, and down-ranks repetitive or generated lines.
 - `-l` answers *which files contain this symbol?* in one path per file.
 - `-c` answers *how many hits per file?* without dumping every matching line.
 - `--json` emits one self-contained record per line, ready for a tool call or a pipe.
+- `read --session <ID>` / `--delta` replaces unchanged file content (or already-covered line ranges) with a compact `unchanged @<short-hash>` stub.
+- `memory` attaches only the scoped facts whose globs match the files touched by `read` or `edit`.
 - `--max-count` bounds output per file, not just globally.
 - `--stats` reports files scanned, files matched, matching lines, bytes searched, and elapsed time on stderr.
 
@@ -65,6 +78,8 @@ Ripgrep remains the benchmark for general-purpose search and is an excellent too
 - Binary files are detected by NUL bytes before their results are committed. Content mode also rejects invalid UTF-8 per file; count and list modes scan bytes directly and can search non-UTF-8 text.
 - `--sort` produces a deterministic path/line order, which makes snapshots and diffs stable.
 - Smart-case behaves the way developers expect: lowercase searches ignore case; a pattern with uppercase letters becomes case-sensitive.
+- Every `edit` batch saves a validated pre-edit checkpoint under `.ripseek/undo/`; `undo` checks paths, snapshot sizes, and SHA-256 hashes before atomically restoring files and permissions.
+- Quality hooks are opt-in in `.ripseek/hooks.json`, bypassable with `--no-hooks`, and strict post-hook failures can roll back the edit transactionally with `--rollback-on-hook-fail` or `rollback_on_fail`.
 - Invalid regexes, globs, types, sizes, and thread counts fail fast with exit code `2`.
 
 ---
@@ -251,6 +266,33 @@ ripseek -a --outline -F "Session" src
 
 `--outline` recognizes line-leading definitions such as `fn main`, `pub async fn`, `public class Widget`, `private struct Config`, `interface User`, `def run`, `export const`, `enum`, and `trait`. The filter is anchored to the start of the line, so mentions in comments, strings, or ordinary expressions are ignored. When no pattern is supplied, every definition line is shown. A lone argument that names an existing file or directory is treated as the search root, so `ripseek -a --outline src` maps `src`. A supplied pattern is combined with the outline filter using AND; pass an explicit path (for example `ripseek -a --outline class .`) when the first argument is a pattern.
 
+### Shape results with enclosing symbols (`--shape`)
+
+```powershell
+# Agent output: each supported-language match gets an enclosing symbol line
+ripseek -a --shape --sort "fn main" src
+
+# Human and JSONL output carry the same annotations
+ripseek --shape "Session" src
+ripseek --json --shape "Session" src
+```
+
+`--shape` is opt-in and leaves default, `-a`, and `--json` output unchanged when omitted. For matched files in the tree-sitter languages (Rust, Java, Python, TypeScript/TSX, JavaScript/JSX, up to 2 MiB), it attaches the enclosing function, method, class, struct, interface, or type name, normalized signature, and exact 1-indexed `start_line`..`end_line` span. In text output the annotation appears on an indented line such as `  in function main L12-20: fn main()`. Plain text and unsupported-language hits still appear normally without symbol metadata.
+
+Hits under obviously noisy paths — tests, mocks, fixtures, snapshots, generated/vendored output, and minified or generated-file markers — are moved after source hits behind a `tests / mocks / generated: N hits in M files` summary (or a `group_summary` JSONL record). `--shape` applies only to content searches and conflicts with `-f`, `-l`, `-c`, and `--files-without-match`.
+
+### Collapse near-duplicates (`--dedup`)
+
+```powershell
+# Show each distinct match once, with similar locations attached
+ripseek -a --dedup --sort "make_user" src
+
+# Deterministic machine-readable deduplication
+ripseek --json --dedup --sort "make_user" src
+```
+
+`--dedup` is opt-in and applies only to content searches. It tokenizes matched snippets (splitting camelCase/snake_case and dropping language keywords, single characters, and digits), computes Jaccard similarity, and collapses matches at or above `0.6` similarity into one canonical hit plus a `similar_count` / `similar` location list. In text output the canonical line is followed by `  + N similar: path:line, ...` (up to 12 locations, with an overflow count). Low-signal hits — generated paths or lines detected as low-entropy/repetitive boilerplate — are marked `low_signal` / `(low-signal: ...)` and moved after the normal hits while preserving deterministic path/line order under `--sort`. `--dedup` and `--shape` can be combined; `--shape` adds symbol/group metadata and `--dedup` collapses the hits.
+
 ### Control threads, symlinks, and diagnostics
 
 ```powershell
@@ -303,30 +345,112 @@ By default, hidden entries and files matched by `.ignore` / `.gitignore` are ski
 
 ### AI-agent subcommands
 
-In addition to flat `ripseek <PATTERN> [PATH]` searches, four subcommands cover the rest of the agent loop. Subcommands cannot be combined with flat search flags; use `--` when searching for a literal subcommand word such as `map`.
+In addition to flat `ripseek <PATTERN> [PATH]` searches, eleven subcommands cover the rest of the agent loop (`setup` is documented separately below). Subcommands cannot be combined with flat search flags; use `--` when searching for a literal subcommand word such as `map`.
 
 ```powershell
 # 1. Structural code map with tree-sitter (parallel walk; respects .gitignore; skips .git, target, node_modules, build, .gradle, binaries)
 ripseek map src --max-lines 120
 ripseek map . --json --max-filesize 2M
 
-# 2. Batch file and inclusive line-range reader (1-indexed)
+# 2. Batch file and inclusive line-range reader (1-indexed), with optional delta stubs
 ripseek read src/main.rs:1-40 Cargo.toml
 ripseek read --json src/main.rs:8-20 src/lib.rs:1
+ripseek read --session agent-1 src/main.rs:1-40
+ripseek read --delta src/main.rs:1-40
 
-# 3. Validated atomic batch edits from JSON (- or --patch-file)
+# 3. Validated atomic batch edits from JSON (- or --patch-file), with automatic checkpoints and opt-in hooks
 ripseek edit --patch-file edits.json
+ripseek edit --patch-file edits.json --no-hooks
+ripseek edit --patch-file edits.json --rollback-on-hook-fail
 '[{"file":"src/main.rs","search":"old()","replace":"new()"}]' | ripseek edit --stdin
 
-# 4. Run a command and show deduplicated actionable errors with 2 lines of context
+# 4. Inspect or restore automatic pre-edit checkpoints
+ripseek undo --list
+ripseek undo --dry-run
+ripseek undo
+ripseek undo --id batch-2026...
+
+# 5. Manage glob-scoped facts attached to matching reads and edits
+ripseek memory add "src/auth/**" "auth tokens use UTC seconds"
+ripseek memory list
+ripseek memory check src/auth/token.rs
+
+# 6. Run a command and show deduplicated actionable errors with 2 lines of context
 ripseek err -- cargo check --all-targets
 ripseek err --warnings -- npm run build
+
+# 7. Find a symbol definition by exact name (signature + body, or signature only)
+ripseek sym SearchConfig src
+ripseek sym SearchConfig . --signature-only --json
+
+# 8. Prepare a safe, redacted bug report draft and prefilled issue URL (stdout only; never posts)
+ripseek report --command "ripseek --json needle ." --error "broken JSON" --notes "seen with -C 2"
+ripseek report --command "ripseek needle ." --error "panic" --json
+ripseek feedback --error "broken JSON"
+
+# 9. Compact uncommitted git changes and line ownership
+ripseek diff
+ripseek diff --staged --stat
+ripseek blame src/lib.rs:10-20 --json
 ```
 
 - **`map [PATH]`** walks in parallel, reusing one tree-sitter parser per worker, and extracts imports, classes, interfaces, structs, enums, traits, `impl` blocks, and function/method signatures (with bodies stripped) for Rust, Java, Python, TypeScript, and JavaScript. Unsupported text/config files (`.toml`, `.json`, `.md`, `.astro`) report only path and line count. Files larger than `--max-filesize SIZE` (default `2M`, alias `--max-file-size`) are skipped before reading. Files are prioritized by symbol count, then recency; `--max-lines N` (default `300`) limits output, and `--json` emits one JSON object per file with `symbols`.
-- **`read <TARGETS>...`** memory-maps non-empty files (with a buffered fallback) and scans lines lazily with `memchr`, printing `== target ==` headers plus `LINE | CONTENT`. Ranges stop scanning once `END` is reached unless its length must be checked, and only selected lines are decoded as lossy UTF-8. `--json` emits `{"type":"line","path", "line", "text"}` records. Missing files are reported on stderr while remaining targets are still read (exit code `2`); out-of-range slices are clamped with a warning without panicking.
-- **`edit`** validates every edit across all target files before writing anything. `search` must match exactly once; if there is no exact match, a whitespace-normalized fallback is tried. Zero or multiple matches abort all writes and report the conflicting line numbers. Successful edits are written atomically via a temp file in the same directory and a rename, checked with tree-sitter for newly introduced syntax errors (warnings only), and shown as a compact unified diff on stdout. Large diffs fall back to a linear `-/+` rendering instead of allocating a huge LCS matrix.
+- **`read <TARGETS>... [--json] [--session <ID>] [--delta]`** memory-maps non-empty files (with a buffered fallback) and scans lines lazily with `memchr`, printing `== target ==` headers plus `LINE | CONTENT`. Ranges stop scanning once `END` is reached unless its length must be checked, and only selected lines are decoded as lossy UTF-8. `--json` emits `{"type":"line","path", "line", "text"}` records. Missing files are reported on stderr while remaining targets are still read (exit code `2`); out-of-range slices are clamped with a warning without panicking. With `--session <ID>` (or `--delta`, which uses the `default` session), full-file SHA-256 hashes and covered line ranges are saved under `.ripseek/sessions/<ID>.json`; unchanged content and already-covered requests print `== target ==\nunchanged @<12-hex>` (JSON `{"type":"unchanged","path","hash","short_hash","text"}`) instead of repeating lines. Matching facts from `.ripseek/facts.json` are appended to stdout after the content (`== facts ==` or JSON `fact` records).
+- **`edit`** validates every edit across all target files before writing anything. `search` must match exactly once; if there is no exact match, a whitespace-normalized fallback is tried. Zero or multiple matches abort all writes and report the conflicting line numbers. Changed files are checked with tree-sitter for newly introduced syntax errors (warnings only). After validation, configured pre hooks from `.ripseek/hooks.json` run before any checkpoint or write (unless `--no-hooks` is passed); a strict pre failure aborts with no files modified. A changed batch then creates an automatic checkpoint under `.ripseek/undo/<batch-id>/`, writes atomically via a temp file in the same directory and a rename, and runs configured post hooks. Kept edits are shown as a compact unified diff on stdout. Strict post-hook failures exit `2` with changes and the checkpoint kept unless `.ripseek/hooks.json` sets `rollback_on_fail` or `--rollback-on-hook-fail` is passed, in which case the checkpoint restores the original files, is removed, and no diff is printed. Matching facts are printed to stderr as `fact [glob] fact`. Large diffs fall back to a linear `-/+` rendering instead of allocating a huge LCS matrix.
+- **`undo [--list] [--id <BATCH_ID>] [--dry-run]`** lists automatic edit checkpoints or restores original file bytes and permissions. Each checkpoint manifest records relative paths, SHA-256 hashes, sizes, timestamps, and permissions alongside `files/NNNN.snapshot` copies. Restore defaults to the newest checkpoint, is atomic, validates workspace containment, relative paths, snapshot sizes, and snapshot hashes, refuses symlink/directory targets, and removes the checkpoint after success; `--dry-run` validates and previews without changing files or deleting the checkpoint. Edits targeting files outside the workspace root are rejected before any write because they cannot be checkpointed safely.
+- **`memory [add <GLOB> <FACT> | list [--json] | check [PATHS]... [--json]]`** maintains git-trackable `.ripseek/facts.json` (omitting the action defaults to `list`). Globs support `*`, `?`, and `**` path components; patterns without `/` match a basename at any depth. `add` reports when an identical glob/fact pair already exists, `check` validates the store or prints facts matching the given paths, and `read`/`edit` automatically attach matching facts to touched files. Malformed facts are non-fatal warnings for `read`/`edit` but fail `memory` commands with exit code `2`.
 - **`err -- <COMMAND>...`** combines stdout and stderr, strips ANSI escape sequences by scanning bytes with `memchr` (borrowing clean output without allocating and copying only when escapes are removed), progress bars, download/build noise, and repetitive warning blocks unless `--warnings` is passed. Actionable lines (`error[E...]`, `ERROR`, `TS####`, `Exception`, and `file:line:col`) are grouped with two lines of context, deduplicated, and printed to stdout. The wrapped command's exit code is preserved.
+- **`sym <NAME> [PATH]`** walks files respecting ignore rules (skipping `.git`, `target`, `node_modules`, `build`, `.gradle`, binaries, and files over 2 MiB), parses supported languages with tree-sitter, and returns definitions whose name matches exactly. Human output prints `== path:START-END (kind name) ==` followed by the full declaration body; `--signature-only` prints just the normalized signature. `--json` emits `{"type":"symbol","path","name","kind","signature","start_line","end_line","body"}` with `body` omitted under `--signature-only`. Spans are exact, inclusive, and 1-indexed; a direct file path is accepted. No matches is a successful empty result; missing paths or an empty name exit with code `2`.
+- **`report`** (alias `feedback`) builds a safe Markdown bug-report draft and a prefilled `https://github.com/vinit-s-shinde/ripseek/issues/new?title=...&body=...` URL on stdout; it never posts or accesses the network. Inputs are `--command`, `--error`, `--notes`, and `--json`. It records the crate version, OS, architecture, and redacts GitHub/AWS/Google tokens, private keys, `Bearer` headers, secret assignments/flags/query parameters, and home-directory paths, then truncates command (500 chars), error (4000), and notes (2000). The Markdown output clearly states it is a draft only; `--json` emits one `type: "report"` record with `title`, `body`, `url`, `version`, `os`, and `arch`. Review the draft with the human developer before submitting through `.github/ISSUE_TEMPLATE/ai-agent-bug.yml`.
+- **`diff [PATH] [--staged] [--stat]`** runs `git diff --no-color --no-ext-diff --no-textconv` (adding `--cached` for `--staged` and `-- <PATH>` for a path filter) and prints a compact per-file summary plus changed lines (`path (+A -D)` with `@@` hunk headers and `-`/`+` lines only, context and `diff --git`/`index`/`---`/`+++` noise removed). `--stat` prints `path +A -D` rows and a total `N files changed, +A -D`. Binary files are labeled `(binary)`.
+- **`blame <PATH>[:START-END] [--json]`** parses `git blame --line-porcelain` and prints compact line ownership as `SHORT_SHA YYYY-MM-DD Author path:line: text`, optionally limited by a 1-indexed inclusive `:START-END` range or `:LINE`. `--json` emits `{"type":"blame","path","line","sha","author","date","text"}` records. Both git subcommands are read-only, require `git` on `PATH` and an active repository, and exit with code `2` when git is missing or the directory is not a repository; `blame` also exits `2` for invalid ranges or missing files.
+
+### Safe edits, hooks, and project memory
+
+Phase 2 state is repo-local under `.ripseek/` and only used by the relevant workflows:
+
+| Path | Purpose | Suggested git handling |
+| --- | --- | --- |
+| `.ripseek/undo/` | Automatic pre-edit checkpoints (`<batch-id>/manifest.json` + `files/NNNN.snapshot`) | Local/transient; ignore |
+| `.ripseek/sessions/` | Per-session content hashes and covered line ranges for delta reads | Agent-local; ignore |
+| `.ripseek/hooks.json` | Opt-in pre/post edit hooks | Commit only when the repo intentionally shares trusted hook commands |
+| `.ripseek/facts.json` | Glob-scoped repository facts attached to matching reads/edits | Commit to share facts with teammates and agents |
+
+**Hooks (`.ripseek/hooks.json`)** never run unless the config file exists, and `--no-hooks` bypasses both loading and execution (useful when a config is broken). `command` may be an argv array executed directly or a string run through `cmd /C` on Windows and `sh -c` elsewhere. `strict` defaults to `true`, `rollback_on_fail` to `false`, and `max_output_chars` to `2000`.
+
+```json
+{
+  "pre": [
+    { "name": "fmt-check", "command": ["cargo", "fmt", "--check"], "strict": true }
+  ],
+  "post": [
+    { "name": "lint", "command": "cargo check", "strict": true }
+  ],
+  "rollback_on_fail": true,
+  "max_output_chars": 2000
+}
+```
+
+- Pre hooks run after patch validation but before the checkpoint and any file writes; a strict pre failure aborts with no files modified.
+- Post hooks run after writes and receive the checkpoint batch ID; a strict post failure prints the diff and exits `2` with changes and the checkpoint kept, unless `rollback_on_fail` or `--rollback-on-hook-fail` restores the original files and removes the checkpoint (rollback prints no diff).
+- Hooks run sequentially from the workspace root with stdin closed and receive `RIPSEEK_HOOK_PHASE` (`pre`/`post`), `RIPSEEK_FILES` (newline-separated changed workspace-relative paths), `RIPSEEK_ROOT`, and (post only) `RIPSEEK_BATCH_ID`.
+- Diagnostics go to stderr as `hook[<phase>:<name>] PASS` or `hook[<phase>:<name>] FAIL (exit=<n>, strict=<bool>)`, with compressed indented output (ANSI/progress noise stripped using the `err` pipeline, warnings included) capped by `max_output_chars` with a `... (N char(s) truncated)` marker.
+
+**Read sessions (`read --session <ID>` / `--delta`)** store per-file `{hash, full, ranges}` JSON under `.ripseek/sessions/<ID>.json`; `--delta` uses the session ID `default`. Full-file SHA-256 hashes determine whether content changed, and requested ranges are merged when adjacent/overlapping. A read is replaced by `unchanged @<short-hash>` only when the hash matches and the whole file (or requested range) was already covered; new content clears coverage and prints normally. Malformed session JSON and invalid session IDs fail with exit code `2`.
+
+**Scoped facts (`.ripseek/facts.json`)** are managed with `ripseek memory`:
+
+```json
+{
+  "version": 1,
+  "facts": [
+    { "glob": "src/auth/**", "fact": "auth tokens use UTC seconds" },
+    { "glob": "*.md", "fact": "docs use ASCII arrows" }
+  ]
+}
+```
+
+`memory add <GLOB> <FACT>` appends a fact (exact duplicates are reported without rewriting), `memory list [--json]` prints facts in file order, and `memory check [PATHS]... [--json]` validates the store or shows matching facts per path. Facts must be single-line; malformed or unsupported-version facts files warn non-fatally on `read`/`edit` but fail `memory` with exit code `2`.
 
 ### Configure AI coding agents (`ripseek setup`)
 
@@ -355,7 +479,7 @@ Global mode detects and updates only agents whose config directory already exist
 | Gemini CLI / Antigravity | `~/.gemini` | `GEMINI.md` |
 | Codex CLI | `~/.codex` | `AGENTS.md` |
 
-Project mode targets `./AGENTS.md`, creating it if missing or updating it if present. Managed instructions are wrapped in `<!-- ripseek:start -->` and `<!-- ripseek:end -->` markers. Re-running setup replaces only the text between those markers, preserving surrounding user content and line endings. Files without markers get the block appended after a blank line, and malformed or duplicated markers are refused with exit code `2` before anything is written. `--yes` / `-y` skips the confirmation prompt; `--dry-run` prints the planned changes and modifies nothing.
+Project mode targets `./AGENTS.md`, creating it if missing or updating it if present. Managed instructions are wrapped in `<!-- ripseek:start -->` and `<!-- ripseek:end -->` markers. Re-running setup replaces only the text between those markers, preserving surrounding user content and line endings. Files without markers get the block appended after a blank line, and malformed or duplicated markers are refused with exit code `2` before anything is written. `--yes` / `-y` skips the confirmation prompt; `--dry-run` prints the planned changes and modifies nothing. The managed instructions also tell agents that `ripseek report` only prepares a redacted draft and that they must ask the human developer for permission before opening or submitting an issue.
 
 ### Structured output for tooling
 
@@ -395,10 +519,16 @@ ripseek -a -j 8 "needle" .
 ```text
 ripseek [OPTIONS] [PATTERN] [PATH]
 ripseek map [PATH] [--max-lines N] [--max-filesize SIZE] [--json]
-ripseek read <TARGETS>... [--json]
-ripseek edit (--stdin | --patch-file <PATH>)
+ripseek read <TARGETS>... [--json] [--session <ID>] [--delta]
+ripseek edit (--stdin | --patch-file <PATH>) [--no-hooks] [--rollback-on-hook-fail]
+ripseek undo [--list] [--id <BATCH_ID>] [--dry-run]
+ripseek memory [add <GLOB> <FACT> | list [--json] | check [PATHS]... [--json]]
 ripseek err [--warnings] -- <COMMAND>...
 ripseek setup [--global | --project] [--dry-run] [--yes]
+ripseek report [--command <COMMAND>] [--error <TEXT>] [--notes <TEXT>] [--json]
+ripseek sym <NAME> [PATH] [--json] [--signature-only]
+ripseek diff [PATH] [--staged] [--stat]
+ripseek blame <PATH>[:START-END] [--json]
 ```
 
 | Flag | Default | Description |
@@ -414,6 +544,8 @@ ripseek setup [--global | --project] [--dry-run] [--yes]
 | `-a, --agent` | off | Compact `path:line:trimmed_text` output, no summary, default cap of 100. Lines over 200 characters are truncated around the match. |
 | `--max-tokens <N>` | none | Approximate token budget (~4 chars/token). Emits complete records only, stops workers when reached, and suppresses the human summary. |
 | `--outline` | off | Show only line-leading symbol definitions. Pattern is optional; a supplied pattern is AND-ed with the outline filter. Conflicts with `-f`. |
+| `--shape` | off | Attach enclosing symbol name/signature/line span and group noisy test/mock/generated path hits. Content mode only; conflicts with `-f`, `-l`, `-c`, `--files-without-match`. |
+| `--dedup` | off | Collapse near-duplicate snippets (Jaccard similarity ≥ `0.6`) into one canonical hit plus similar locations, and down-rank low-signal/generated hits. Content mode only; conflicts with `-f`, `-l`, `-c`, `--files-without-match`. |
 | `-m, --max-results <N>` | unlimited (100 with `-a`) | Global result cap. Content mode counts matches; file modes count file records. |
 | `--max-count <N>` | none | Stop scanning each file after `N` matching lines. Applies to content and count modes. |
 | `-j, --threads <N>` | logical CPUs | Worker-thread count. Must be at least 1. Ignored by `--sort`. |
@@ -432,17 +564,17 @@ ripseek setup [--global | --project] [--dry-run] [--yes]
 | `-h, --help` | | Print help. |
 | `-V, --version` | | Print version. |
 
-Subcommand flags: `map` accepts `--max-lines <N>` (default `300`), `--max-filesize <SIZE>` (default `2M`, alias `--max-file-size`), and `--json`; `read` accepts `--json`; `edit` requires one of `--stdin` or `--patch-file <PATH>`; `err` accepts `--warnings` before `-- <COMMAND>...`; `setup` accepts `--global`, `--project`, `--dry-run`, and `-y` / `--yes` (defaults to `--global`).
+Subcommand flags: `map` accepts `--max-lines <N>` (default `300`), `--max-filesize <SIZE>` (default `2M`, alias `--max-file-size`), and `--json`; `read` accepts `--json`, `--session <ID>` (track hashes and emit `unchanged @hash` stubs), and `--delta` (default-session shorthand); `edit` requires one of `--stdin` or `--patch-file <PATH>` and accepts `--no-hooks` and `--rollback-on-hook-fail`; `undo` accepts `--list`, `--id <BATCH_ID>`, and `--dry-run` (`--list` conflicts with `--id`); `memory` defaults to `list` and accepts `add <GLOB> <FACT>`, `list [--json]`, and `check [PATHS]... [--json]`; `err` accepts `--warnings` before `-- <COMMAND>...`; `setup` accepts `--global`, `--project`, `--dry-run`, and `-y` / `--yes` (defaults to `--global`); `report` (alias `feedback`) accepts `--command <COMMAND>`, `--error <TEXT>`, `--notes <TEXT>`, and `--json`; `sym` accepts `--json` and `--signature-only`; `diff` accepts `--staged` and `--stat`; `blame` accepts `--json`.
 
 ### Exit codes
 
 | Code | Meaning |
 | --- | --- |
 | `0` | Search completed (including zero matches), or the subcommand succeeded. |
-| `2` | Invalid arguments, regex, glob, language type, or size; a fatal output/edit/setup error (including malformed markers); or `read` encountered a missing file. |
+| `2` | Invalid arguments, regex, glob, language preset, size, session ID, checkpoint ID, or fact; a fatal output/edit/setup/undo/memory/hooks error (including malformed markers, hook config, facts store, or tampered checkpoints); `read` encountered a missing file; `sym` received a missing path or empty name; or `diff`/`blame` could not run (git missing, not a repository, invalid blame range, or missing file). |
 | child code | `err` exits with the wrapped command's exit code. |
 
-Unlike `grep`, no matches is still a successful run. Scripts should inspect stdout or JSON records rather than relying on exit code `1`. `edit` conflicts and validation failures exit with code `2` and leave all target files untouched.
+Unlike `grep`, no matches is still a successful run. Scripts should inspect stdout or JSON records rather than relying on exit code `1`. `edit` conflicts and validation failures exit with code `2` and leave all target files untouched. A strict pre-hook failure aborts before the checkpoint and writes. A strict post-hook failure exits `2` after printing the diff and keeping changes and the checkpoint, unless `rollback_on_fail` or `--rollback-on-hook-fail` restores the checkpoint and removes it (rollback prints no diff). `undo` exits `2` for missing, invalid, tampered, or unsafe checkpoints without changing files.
 
 ---
 
@@ -485,12 +617,21 @@ Whitespace around the matched text is trimmed, there is no footer, and results a
 
 | `type` | Fields | Emitted by |
 | --- | --- | --- |
-| `match` | `path`, `line`, `text` | Content search |
-| `context` | `path`, `line`, `text` | Content search with `-C` |
+| `match` | `path`, `line`, `text`; with `--shape`/`--dedup`: `group`, optional `symbol` (`kind`, `name`, `signature`, `start_line`, `end_line`), optional `similar_count` + `similar` (`path`, `line`), optional `low_signal` | Content search |
+| `context` | `path`, `line`, `text` | Content search with `-C` (plain content searches only; `--shape`/`--dedup` omit context lines) |
+| `group_summary` | `group` (`test_or_generated`), `hits`, `files` | `--shape` when noisy path hits are grouped |
 | `file` | `path` | `-f` file-name search, `-l` files-with-matches, `--files-without-match` |
 | `count` | `path`, `count` | `-c` count mode |
+| `line` | `path`, `line`, `text` | `read --json` |
+| `unchanged` | `path`, `hash`, `short_hash`, `text` | `read --session` / `--delta` stub |
+| `fact` | `glob`, `fact` | `read` with matching facts, `memory list --json` |
+| `fact_match` | `path`, `glob`, `fact` (`null` when no match) | `memory check <PATHS>... --json` |
+| `check` | `valid`, `facts` | `memory check --json` (validation mode) |
+| `symbol` | `path`, `name`, `kind`, `signature`, `start_line`, `end_line`; `body` unless `--signature-only` | `sym` |
+| `report` | `title`, `body`, `url`, `version`, `os`, `arch` | `report` / `feedback` with `--json` |
+| `blame` | `path`, `line`, `sha`, `author`, `date`, `text` | `blame --json` |
 
-`text` preserves the source line after newline/CRLF trimming. Agent mode additionally trims leading and trailing whitespace for display.
+`text` preserves the source line after newline/CRLF trimming. Agent mode additionally trims leading and trailing whitespace for display. Default `--json` output is unchanged unless `--shape`/`--dedup` is supplied; shaped/grouped records keep the same `type: "match"` for hits so existing consumers still see match lines. In human mode, `read` appends matching facts after an `== facts ==` header, `edit` prints `fact [glob] fact` lines to stderr, and `read --session` combines the unchanged stub with JSON's full hash and 12-character `short_hash`.
 
 ---
 
@@ -548,32 +689,47 @@ Unknown types fail with exit code `2` and print the list of supported names.
 
 ```mermaid
 flowchart LR
-    CLI["cli.rs<br/>flags · parsing · subcommands · type presets"] --> MATCH["matcher.rs<br/>bytes regex · memchr · smart-case"]
-    CLI --> WALK["walker.rs<br/>ignore traversal · globs · threads · symlinks"]
-    CLI --> AGENT["map.rs · read.rs · edit.rs · err.rs · setup.rs<br/>AI-agent subcommands"]
-    SYNTAX["syntax.rs<br/>tree-sitter grammars · error checks"] --> AGENT
-    MATCH --> SEARCH["searcher.rs<br/>mmap · reusable buffers · byte scans"]
+    CLI["cli.rs<br/>flags · parsing · subcommands · type presets"] --> MATCH["search/matcher.rs<br/>bytes regex · memchr · smart-case"]
+    CLI --> WALK["search/walker.rs<br/>ignore traversal · globs · threads · symlinks"]
+    CLI --> AGENT["ast/ · tools/<br/>map · sym · read · edit · undo · memory · hooks · err · report · git · setup"]
+    AGENT --> STATE["tools/hash.rs · undo.rs · hooks.rs · memory.rs<br/>SHA-256 · checkpoints · hooks · session/fact state"]
+    SYNTAX["ast/syntax.rs<br/>tree-sitter grammars · shared symbols · error checks"] --> AGENT
+    SYNTAX --> SHAPE["search/shape.rs · search/dedup.rs<br/>enclosing symbols · grouping · Jaccard collapse"]
+    MATCH --> SEARCH["search/searcher.rs<br/>mmap · reusable buffers · byte scans"]
     WALK --> SEARCH
     SEARCH --> QUEUE["bounded per-file queue"]
-    QUEUE --> OUT["output.rs<br/>human · agent · JSONL · stats"]
+    QUEUE --> OUT["search/output.rs<br/>human · agent · JSONL · stats"]
+    SEARCH -. "--shape / --dedup" .-> SHAPE
+    SHAPE --> OUT
 ```
+
+Source is organized into `src/search/`, `src/ast/`, and `src/tools/` submodules; `src/lib.rs` exposes those modules and re-exports the original flat module paths (`ripseek::matcher`, `ripseek::searcher`, `ripseek::map`, etc.) for backward compatibility.
 
 | File | Responsibility |
 | --- | --- |
 | `src/main.rs` | Thin entrypoint: parse arguments, call `ripseek::execute`, exit with its status or map errors to exit code `2`. |
-| `src/lib.rs` | Public API and orchestration: subcommand dispatch, matcher construction, outline/path inference, mode selection, thread/queue/stop setup, rendering, stats. |
-| `src/cli.rs` | Clap `Cli` struct, subcommands (`map`, `read`, `edit`, `err`, `setup`), size/thread parsers, language preset lookup. |
-| `src/matcher.rs` | `regex::bytes` regexes, `memchr`/`memmem` literal matching, match offsets, outline pattern, Unicode case fallback, smart-case detection. |
-| `src/walker.rs` | `WalkBuilder` + `OverrideBuilder`, parallel/sorted traversal, hidden/ignore handling, symlink following. |
-| `src/searcher.rs` | Byte-level scanning, mmap fast path, reusable per-worker buffers, outline filtering, binary/UTF-8 checks, context, caps, stats. |
-| `src/output.rs` | Human, `--agent`, and `--json` formatters, token budgets, agent truncation, human summary, stderr stats. |
-| `src/syntax.rs` | Shared tree-sitter grammar registry, parsing, signature normalization, error-line detection. |
-| `src/map.rs` | Parallel ignore-aware structural walker with per-worker parser reuse, `--max-filesize` read cap, symbol extraction, `--max-lines` prioritization, text/JSON map renderers. |
-| `src/read.rs` | Batch target/range parser, `memmap2`/buffered reader, lazy `memchr` line scanner with range early exit, human/JSONL output. |
-| `src/edit.rs` | Edit JSON parsing, unique/whitespace-fallback validation, conflict reporting, tree-sitter warning check, atomic temp-file writes, guarded-LCS/linear-fallback unified diff. |
-| `src/err.rs` | Child-process capture, byte-based `memchr` ANSI stripping, noise/warning filtering, actionable-error anchoring, context grouping/deduplication, exit-code passthrough. |
-| `src/setup.rs` | Safe installed-agent detection, marker-wrapped instruction block insertion/replacement with preserved line endings, dry-run planning, confirmation prompt, staged atomic writes. |
-| `tests/` | End-to-end binary suites: shared helpers in `common/mod.rs`, plus `search_tests`, `agent_tests`, `map_tests`, `read_tests`, `edit_tests`, `err_tests`, and `setup_tests`. |
+| `src/lib.rs` | Public API and orchestration: grouped module declarations, backward-compatible re-exports, subcommand dispatch (including `undo` and `memory`), matcher construction, outline/path inference, mode selection, thread/queue/stop setup, `--shape`/`--dedup` post-processing pipeline, rendering, stats; wires `read`/`edit` to sessions, checkpoints, hooks, and facts. |
+| `src/cli.rs` | Clap `Cli` struct, subcommands (`map`, `read`, `edit`, `undo`, `memory`, `err`, `setup`, `report`/`feedback`, `sym`, `diff`, `blame`), size/thread parsers, language preset lookup. |
+| `src/search/matcher.rs` | `regex::bytes` regexes, `memchr`/`memmem` literal matching, match offsets, outline pattern, Unicode case fallback, smart-case detection. |
+| `src/search/walker.rs` | `WalkBuilder` + `OverrideBuilder`, parallel/sorted traversal, hidden/ignore handling, symlink following. |
+| `src/search/searcher.rs` | Byte-level scanning, mmap fast path, reusable per-worker buffers, outline filtering, binary/UTF-8 checks, context, caps, stats; shaped/grouped hit variants and group labels. |
+| `src/search/output.rs` | Human, `--agent`, and `--json` formatters, token budgets, agent truncation, shaped annotations/similar locations/group summaries, human summary, stderr stats. |
+| `src/ast/syntax.rs` | Shared tree-sitter grammar registry, parsing, `LineSpan`/`Signature`/`Symbol` helpers, cross-language symbol extraction, enclosing-symbol lookup, exact-name symbol search, signature normalization, error-line detection. |
+| `src/search/shape.rs` | Opt-in `--shape` pass: tree-sitter enclosing-symbol attachment for supported matched files, noisy test/mock/generated path classification, source-first grouping with `GroupSummary`. |
+| `src/search/dedup.rs` | Opt-in `--dedup` pass: identifier tokenization, Jaccard near-duplicate collapsing (`0.6` threshold), low-entropy/generated down-ranking, deterministic output. |
+| `src/ast/map.rs` | Parallel ignore-aware structural walker with per-worker parser reuse, `--max-filesize` read cap, symbol extraction, `--max-lines` prioritization, text/JSON map renderers. |
+| `src/tools/read.rs` | Batch target/range parser, `memmap2`/buffered reader, lazy `memchr` line scanner with range early exit, human/JSONL output, session hash/range tracking with `unchanged @hash` stubs, fact attachment. |
+| `src/tools/edit.rs` | Edit JSON parsing, unique/whitespace-fallback validation, conflict reporting, tree-sitter warning check, checkpoint/hook/rollback transaction flow, atomic temp-file writes, guarded-LCS/linear-fallback unified diff, fact attachment. |
+| `src/tools/hash.rs` | Pure-Rust SHA-256 (one-shot and streaming updates, no extra crates), full/short hex hashes, and `unchanged @<short>` stub formatting shared by undo manifests and read sessions. |
+| `src/tools/undo.rs` | Pre-edit checkpoint creation under `.ripseek/undo/<batch-id>/` with JSON manifests, listing/newest ordering, workspace containment and relative-path validation, snapshot size/hash checks, atomic restore with permissions, checkpoint removal, dry-run previews. |
+| `src/tools/hooks.rs` | Opt-in `.ripseek/hooks.json` parsing/validation, sequential pre/post hook execution from the workspace root with context environment variables, strict/advisory failure handling, compressed and character-budgeted diagnostics. |
+| `src/tools/memory.rs` | Session state (`.ripseek/sessions/<ID>.json`), merged line-range coverage, workspace-relative path keys, glob matcher, git-trackable `.ripseek/facts.json` store, `memory add/list/check` rendering, matching-fact attachment. |
+| `src/tools/err.rs` | Child-process capture, byte-based `memchr` ANSI stripping, noise/warning filtering, actionable-error anchoring, context grouping/deduplication, exit-code passthrough, and shared output compression reused by hooks. |
+| `src/ast/sym.rs` | Exact-name symbol definition lookup across supported languages, ignore-aware walker, signature-only/full-body rendering, JSONL `symbol` records, exact line spans. |
+| `src/tools/report.rs` | Safe bug-report draft builder: regex redaction of tokens/keys/credentials/private keys/home paths, truncation limits, Markdown + prefilled GitHub issue URL + single-record JSON output; never touches the network. |
+| `src/tools/git.rs` | Read-only `diff`/`blame` wrappers around an allowlisted `Command::new("git")` call site, repository check, compact diff-stat/hunk parser, whitespace/context stripping, blame porcelain parser with short SHA/author/date, JSONL blame output. |
+| `src/tools/setup.rs` | Safe installed-agent detection, marker-wrapped instruction block insertion/replacement (including report-draft permission guidance) with preserved line endings, dry-run planning, confirmation prompt, staged atomic writes. |
+| `tests/` | End-to-end binary suites: shared helpers in `common/mod.rs`, plus `search_tests`, `agent_tests` (including `--shape`/`--dedup`), `map_tests`, `read_tests`, `edit_tests`, `undo_tests`, `hooks_tests`, `memory_tests`, `err_tests`, `setup_tests`, `report_tests`, `sym_tests`, and `git_tests`. |
 | `benches/search.rs` | Literal vs regex, count vs content, mmap vs buffered. |
 | `benches/search_bench.rs` | Synthetic-repo walk and CLI count benchmarks. |
 
@@ -588,11 +744,15 @@ flowchart LR
 - **Agent-first defaults.** `-a` trims text, drops the summary footer, caps results at 100 unless `-m` is given, and shortens lines over 200 characters to a match-centered window.
 - **Bounded subcommand memory.** `map` walks in parallel with one reused tree-sitter parser per worker, skips files above `--max-filesize` before reading, and caps in-flight reads at the limit. `edit`'s unified diff falls back from an LCS matrix to linear `-/+` blocks when `old_len * new_len` exceeds 250,000 cells.
 - **Output-aware stopping.** `--max-tokens` is enforced by the renderer on complete records and feeds a shared stop flag back to workers, so a token-capped run does not scan the rest of the tree after the budget is exhausted.
+- **Opt-in result shaping.** Default, `-a`, and `--json` search output is unchanged unless `--shape` or `--dedup` is passed. Both flags force result collection (and stable sorting when `--sort` is set), parse only matched supported-language files up to 2 MiB, and never alter search matching, caps, or exit codes.
+- **Safe-by-default reporting, git context, and hooks.** `report` only writes a redacted draft to stdout and never posts or uses the network; `diff` and `blame` are read-only wrappers around the local `git` CLI. Hook commands run only when `.ripseek/hooks.json` is configured and are bypassable with `--no-hooks`. Subprocess spawning is confined to the allowlisted `src/tools/err.rs`, `src/tools/git.rs`, and `src/tools/hooks.rs` sites enforced by the security workflow.
+- **Transactional edits with verified checkpoints.** Every changed `edit` batch snapshots target files under `.ripseek/undo/<batch-id>/` before writing, recording relative paths, SHA-256 hashes, sizes, timestamps, and permissions. `undo` validates workspace containment, relative paths, sizes, and hashes before atomically restoring files and permissions, refuses symlink/directory targets, and removes the checkpoint on success. Pre hooks run before the checkpoint and any writes; strict post-hook failures keep changes by default and roll back transactionally only when configured.
+- **Hash-backed project state.** Pure-Rust SHA-256 in `src/tools/hash.rs` drives both undo manifests and read sessions. Read sessions store content hashes and merged line ranges under `.ripseek/sessions/<ID>.json`; facts live in git-trackable `.ripseek/facts.json` with glob validation. Malformed facts warn non-fatally on `read`/`edit` but fail `memory` with exit code `2`.
 - **Two-dimensional filtering.** `--outline` adds an independent, line-anchored definition matcher. The user pattern selects the text to highlight; the outline matcher selects the lines that are eligible.
 - **Ignore-aware traversal.** `.gitignore`, `.ignore`, global git excludes, and parent ignore files are respected by default; `--hidden`, `--no-ignore`, and `--follow` opt out independently.
-- **Zero configuration.** Behavior is entirely determined by flags and the files on disk.
+- **Zero required configuration.** Behavior is determined by flags and the files on disk. Optional `.ripseek/hooks.json` and `.ripseek/facts.json` are opt-in, and `.ripseek/undo/` plus `.ripseek/sessions/` are only created by the workflows that use them.
 
-The crate is also a library: `ripseek::run(Cli)` executes a parsed invocation, `ripseek::execute(Cli)` returns the process exit code (preserving wrapped-command status for `err`), and the modules are public for integration or reuse.
+The crate is also a library: `ripseek::run(Cli)` executes a parsed invocation, `ripseek::execute(Cli)` returns the process exit code (preserving wrapped-command status for `err`), and the grouped `search`, `ast`, and `tools` modules are public for integration or reuse. Backwards-compatible top-level module re-exports (`ripseek::matcher`, `ripseek::searcher`, `ripseek::map`, etc.) keep existing callers working.
 
 ---
 
@@ -676,17 +836,17 @@ The project is expected to stay warning-free and fully tested:
 
 ```powershell
 cargo fmt --check
-cargo clippy --all-targets -- -D warnings
-cargo test
+cargo clippy --all-targets --all-features -- -D warnings
+cargo test --all-features
 cargo bench --no-run
 ```
 
 At the time of writing:
 
-- **72 unit tests** cover size/thread parsing, language presets, subcommand parsing, smart-case, literal matching (ASCII, Unicode, invalid UTF-8), match offsets, the outline definition pattern, byte regex matching, extension/type filters, per-file caps, files-without-match, binary/UTF-8 scan behavior, token estimates, agent truncation, byte formatting, tree-sitter parsing/error detection, symbol extraction across Rust/Java/Python/TypeScript/JavaScript, map hard-skip/prioritization, read range parsing/clamping/raw line scanning/CRLF lossy decoding, edit validation/conflict/whitespace fallback/diff/large-diff fallback/syntax warnings, error filtering/grouping/CRLF/disjoint groups/empty-command rejection/byte-based ANSI stripping, and setup block creation/append/marker replacement/CRLF preservation/malformed-marker refusal/agent-directory detection.
-- **66 integration tests** exercise the compiled binary against temporary directories: fixed strings, context grouping, JSONL schemas, binary and non-UTF-8 files, CRLF handling, globs, size limits, max-result early exit, parallel output contiguity, sorted determinism, hidden/ignored overrides, file lists, counts, language presets, `--max-count`, `--files-without-match`, `--stats`, `-j`, `--follow`, the large-file mmap path, `--max-tokens` (including parallel worker shutdown), match-centered agent truncation, patternless/patterned `--outline`, plus `map` extraction/skips/JSON/limits/size caps/parallel determinism/empty-single-missing paths/case-insensitive hard skips, `read` batching/clamping/missing files/JSON/empty-single-line/CRLF/invalid UTF-8/malformed targets/JSON escaping, `edit` atomic success/conflict abort/whitespace fallback/stdin/syntax warnings/sequential path spellings/ambiguous whitespace/missing files/empty-noop/preexisting syntax errors/invalid schema/non-UTF-8 abort, `err` filtering/deduplication/warnings/exit-code preservation/spawn failure/noise-only output/quiet failures/merged-split groups/stdout+stderr/ANSI-TS-file-line anchors, and `setup` global agent detection/idempotency/CRLF marker replacement/project create-update/default-global/dry-run/confirmation prompt/malformed-marker refusal/no-agent no-op.
+- **115 unit tests** cover size/thread parsing, language presets, subcommand parsing (including Phase 2 flags/subcommands), smart-case, literal matching (ASCII, Unicode, invalid UTF-8), match offsets, the outline definition pattern, byte regex matching, extension/type filters, per-file caps, files-without-match, binary/UTF-8 scan behavior, token estimates, agent truncation, byte formatting, tree-sitter parsing/error detection, shared `LineSpan`/`Signature`/`Symbol` extraction across Rust/Java/Python/TypeScript/JavaScript, enclosing-symbol lookup, exact-name symbol lookup, map hard-skip/prioritization, read range parsing/clamping/raw line scanning/CRLF lossy decoding, edit validation/conflict/whitespace fallback/diff/large-diff fallback/syntax warnings, pure-Rust SHA-256 vectors/streaming updates/file hashing and stubs, undo UTC timestamps/manifest path and ID validation/checkpoint create-list-restore/tamper and traversal rejection/Unix permission bits, hooks config defaults/invalid configs/diagnostic compression and truncation/execution, memory session IDs/session roundtrips/range merging/glob matching/workspace-relative key normalization/facts persistence and matching, error filtering/grouping/CRLF/disjoint groups/empty-command rejection/byte-based ANSI stripping, setup block creation/append/marker replacement/CRLF preservation/malformed-marker refusal/agent-directory detection, `--shape` noisy-path classification and source-first grouping, `--dedup` tokenization/Jaccard collapsing/low-entropy and generated down-ranking/empty-token handling, `report` redaction/truncation/percent-encoding, `sym` cross-language/signature-only/ignore handling, and `git` diff parsing/header-like changes/quoted paths/blame porcelain/date-timezone conversion/blame range parsing.
+- **104 integration tests** exercise the compiled binary against temporary directories: fixed strings, context grouping, JSONL schemas, binary and non-UTF-8 files, CRLF handling, globs, size limits, max-result early exit, parallel output contiguity, sorted determinism, hidden/ignored overrides, file lists, counts, language presets, `--max-count`, `--files-without-match`, `--stats`, `-j`, `--follow`, the large-file mmap path, `--max-tokens` (including parallel worker shutdown), match-centered agent truncation, patternless/patterned `--outline`, `--shape` symbol attachment/grouping/default-output stability, `--dedup` collapse/down-ranking/determinism/combined `--shape --dedup`, plus `map` extraction/skips/JSON/limits/size caps/parallel determinism/empty-single-missing paths/case-insensitive hard skips; `read` batching/clamping/missing files/JSON/empty-single-line/CRLF/invalid UTF-8/malformed targets/JSON escaping/session hashes and unchanged stubs/`--delta` default session/merged partial-range coverage/invalid session IDs/malformed-facts warnings; `edit` atomic success/conflict abort/whitespace fallback/stdin/syntax warnings/sequential path spellings/ambiguous whitespace/missing files/empty-noop/preexisting syntax errors/invalid schema/non-UTF-8 abort/automatic checkpoints/outside-workspace rejection/malformed-facts warnings; `undo` manifest contents and hashes/list ordering/dry-run/stacked latest-then-previous restores/selective `--id` restores/invalid and missing IDs/tampered-snapshot rejection/manifest traversal rejection/workspace-boundary rejection/Unix permission restore; `hooks` no-config no-op/malformed-config blocking and `--no-hooks` bypass/strict pre-hook abort/advisory pre-hook continuation/post-hook compressed diagnostics/output truncation/config and CLI rollback/phase-files-root-and-batch environment; `memory` fact add/list/check and JSON/duplicate detection/glob-scoped attachment on read and edit/malformed and wrong-version facts handling/invalid glob and fact rejection; `err` filtering/deduplication/warnings/exit-code preservation/spawn failure/noise-only output/quiet failures/merged-split groups/stdout+stderr/ANSI-TS-file-line anchors; `setup` global agent detection/idempotency/CRLF marker replacement/project create-update/default-global/dry-run/confirmation prompt/malformed-marker refusal/no-agent no-op; `report` safe Markdown draft/prefilled URL/redaction/truncation/JSON schema/`feedback` alias; `sym` cross-language exact spans/body vs `--signature-only`/direct file paths/JSON/no-match/missing path/bad args; and `git` diff unstaged/staged/stat/path-filter/non-repo/clean-repo plus blame multi-author/line ranges/JSON/invalid ranges/missing files.
 
-GitHub Actions runs the test suite on `windows-latest`, `macos-latest`, and `ubuntu-latest` and creates a GitHub Release with platform binaries when a `v*` tag is pushed (`.github/workflows/release.yml`). The cross-platform benchmark matrix runs manually on `windows-latest`, `macos-latest`, and `ubuntu-latest` one OS at a time (`.github/workflows/benchmark.yml`), then auto-commits the merged report and site data. `.github/workflows/security.yml` runs weekly `cargo audit`, strict Clippy, and a static scan for unexpected build scripts, network APIs, secret patterns, unsafe sprawl, and Trojan Source characters. Site-only and benchmark-data-only pushes are ignored by `release.yml` and `security.yml` so updating docs or benchmark output does not re-run Rust builds or scans.
+GitHub Actions runs the test suite on `windows-latest`, `macos-latest`, and `ubuntu-latest` and creates a GitHub Release with platform binaries when a `v*` tag is pushed (`.github/workflows/release.yml`). The cross-platform benchmark matrix runs manually on `windows-latest`, `macos-latest`, and `ubuntu-latest` one OS at a time (`.github/workflows/benchmark.yml`), then auto-commits the merged report and site data. `.github/workflows/security.yml` runs weekly `cargo audit`, strict Clippy with `--all-features`, and a static scan for unexpected build scripts, network APIs, secret patterns, unsafe sprawl, Trojan Source characters, and non-allowlisted `Command::new` sites (`src/tools/err.rs`, `src/tools/git.rs`, `src/tools/hooks.rs`). Site-only and benchmark-data-only pushes are ignored by `release.yml` and `security.yml` so updating docs or benchmark output does not re-run Rust builds or scans.
 
 ---
 
@@ -722,24 +882,41 @@ ripseek/
 ├── LICENSE
 ├── netlify.toml               # Netlify build config for the Astro docs site
 ├── .github/
+│   ├── ISSUE_TEMPLATE/
+│   │   └── ai-agent-bug.yml   # structured AI-agent bug report template
 │   └── workflows/
 │       ├── release.yml        # Windows + macOS + Linux tests, artifacts, tagged release
 │       ├── benchmark.yml      # manual 3-OS benchmark matrix + auto-commit merge job
-│       └── security.yml       # cargo audit, clippy, static security scan
+│       └── security.yml       # cargo audit, clippy, static security scan (+ tools/{err,git,hooks}.rs Command allowlist)
 ├── src/
 │   ├── main.rs                # thin CLI entrypoint
-│   ├── lib.rs                 # public API, search orchestration, subcommand dispatch
+│   ├── lib.rs                 # public API, orchestration, backwards-compatible re-exports
 │   ├── cli.rs                 # Clap flags, subcommands, sizes, threads, language presets
-│   ├── matcher.rs             # bytes regex / literal / smart-case engine
-│   ├── walker.rs              # ignore-aware traversal, threads, symlinks
-│   ├── searcher.rs            # mmap/byte scanning, buffers, context, caps
-│   ├── output.rs              # human / agent / JSONL renderers and stats
-│   ├── syntax.rs              # tree-sitter grammar registry and error checks
-│   ├── map.rs                 # parallel structural code map (symbols, size cap, limits, JSON)
-│   ├── read.rs                # batch file/range line reader
-│   ├── edit.rs                # validated atomic search/replace with guarded diff
-│   ├── err.rs                 # filtered, grouped command error output
-│   └── setup.rs               # safe AI agent instruction-file setup
+│   ├── search/
+│   │   ├── mod.rs             # search module exports
+│   │   ├── matcher.rs         # bytes regex / literal / smart-case engine
+│   │   ├── walker.rs          # ignore-aware traversal, threads, symlinks
+│   │   ├── searcher.rs        # mmap/byte scanning, buffers, context, caps, shaped hits
+│   │   ├── output.rs          # human / agent / JSONL renderers and stats
+│   │   ├── shape.rs           # --shape symbol annotations and noisy-path grouping
+│   │   └── dedup.rs           # --dedup Jaccard collapse and low-signal down-ranking
+│   ├── ast/
+│   │   ├── mod.rs             # AST module exports
+│   │   ├── syntax.rs          # tree-sitter registry, shared symbols, enclosing/exact lookup
+│   │   ├── map.rs             # parallel structural code map (symbols, size cap, limits, JSON)
+│   │   └── sym.rs             # exact-name symbol definition lookup and rendering
+│   └── tools/
+│       ├── mod.rs             # tools module exports
+│       ├── read.rs            # batch file/range line reader with delta sessions and facts
+│       ├── edit.rs            # validated atomic edits with checkpoints, hooks, rollback, facts
+│       ├── hash.rs            # pure-Rust SHA-256, short hashes, unchanged stubs
+│       ├── undo.rs            # automatic edit checkpoints, validation, atomic restore
+│       ├── hooks.rs           # opt-in pre/post hooks and compressed diagnostics
+│       ├── memory.rs          # read sessions, glob-scoped facts store and attachment
+│       ├── err.rs             # filtered, grouped command error output + shared compression
+│       ├── git.rs             # compact read-only git diff/blame wrappers
+│       ├── setup.rs           # safe AI agent instruction-file setup
+│       └── report.rs          # redacted bug-report draft + prefilled issue URL (stdout only)
 ├── benches/
 │   ├── benchmark.py           # cross-platform benchmark harness (run + merge)
 │   ├── legacy-benchmarks.json # historical 100k-file results data source
@@ -749,12 +926,18 @@ ripseek/
 │   ├── common/
 │   │   └── mod.rs             # shared TestDir and CLI test helpers
 │   ├── search_tests.rs        # core search, filters, traversal, binary handling
-│   ├── agent_tests.rs         # agent mode, context, JSON, caps, outline, counts
+│   ├── agent_tests.rs         # agent mode, context, JSON, caps, outline, shape, dedup
 │   ├── map_tests.rs           # ripseek map
 │   ├── read_tests.rs          # ripseek read
 │   ├── edit_tests.rs          # ripseek edit
+│   ├── undo_tests.rs          # ripseek undo + automatic checkpoints
+│   ├── hooks_tests.rs         # .ripseek/hooks.json opt-in pre/post hooks
+│   ├── memory_tests.rs        # read sessions + .ripseek/facts.json
 │   ├── err_tests.rs           # ripseek err
-│   └── setup_tests.rs         # ripseek setup
+│   ├── setup_tests.rs         # ripseek setup
+│   ├── report_tests.rs        # ripseek report
+│   ├── sym_tests.rs           # ripseek sym
+│   └── git_tests.rs           # ripseek diff / blame
 └── site/                      # Astro + Starlight docs site (shared benchmark JSON + pages)
 ```
 
@@ -781,9 +964,15 @@ ripseek/
 - **Token budgets are estimates.** `--max-tokens` assumes roughly four characters per token and counts complete rendered records, so actual model tokenization can differ. It never splits a line or JSON object to hit the number exactly. Sorted output is rendered after collection, so the budget cannot stop the scan early.
 - **Extension-based type presets.** `-t` does not inspect file contents or shebangs.
 - **Symlinks are not followed by default.** Use `--follow`; cycles are handled by the walker, but traversal can leave the search root.
-- **Search never edits.** Flat search and the `map`/`read`/`err` subcommands are read-only; `edit` is the only command that writes files, and it validates the entire patch before atomically replacing any target.
-- **Tree-sitter maps cover five language families.** `map` parses Rust, Java, Python, TypeScript/TSX, and JavaScript/JSX; other supported text/config files report only path and line count. Signature extraction is structural but intentionally outline-level, not a full symbol index.
-- **Edit matching is literal and uniqueness-enforced.** The exact search text must occur once; a whitespace-normalized fallback is attempted only when the exact search is absent. `edit` does not apply fuzzy or semantic refactors. Syntax warnings from tree-sitter do not block writes.
+- **Only `edit` and `undo` change source files.** Flat search and the `map`/`read`/`err`/`sym`/`report`/`diff`/`blame` subcommands never modify source files; `edit` validates the entire patch before atomically replacing any target, and `undo` restores checkpointed files. `read --session`/`--delta` writes session state under `.ripseek/sessions/`, `memory add` writes `.ripseek/facts.json`, `edit` writes `.ripseek/undo/`, and `setup` only updates agent instruction files.
+- **Tree-sitter coverage is five language families.** `map`, `sym`, and `--shape` parse Rust, Java, Python, TypeScript/TSX, and JavaScript/JSX; other supported text/config files report only path/line information in `map` and are not symbol-annotated in `sym`/`--shape`. Signature extraction is structural but outline-level, and `sym` matches exact names only (up to 2 MiB per file).
+- **`--shape` and `--dedup` are heuristic and content-mode only.** They are opt-in, omit context lines, and apply to supported matched files up to 2 MiB. Path-based noisy grouping follows common test/mock/fixture/generated directory and filename conventions, not project-specific configuration. Deduplication uses identifier-token Jaccard similarity at `0.6` plus a lightweight low-entropy heuristic, so it can occasionally miss a near-duplicate or group look-alike lines; use the reported similar locations to verify. Both conflict with `-f`, `-l`, `-c`, and `--files-without-match`.
+- **Bug-report redaction is best-effort.** `ripseek report` redacts common tokens, credentials, private-key blocks, secret flags/assignments/query parameters, and home-directory paths, and truncates long inputs, but no regex scrubber is perfect. Always review the draft with the human developer before submitting; the command itself only writes stdout and never opens an issue or accesses the network.
+- **Git context requires the local `git` CLI.** `diff` and `blame` run `git` as a subprocess, are read-only, and return exit code `2` if git is unavailable, the current directory is not inside a repository, a blame range is invalid, or a blamed file is missing.
+- **Edit matching is literal and uniqueness-enforced.** The exact search text must occur once; a whitespace-normalized fallback is attempted only when the exact search is absent. `edit` does not apply fuzzy or semantic refactors. Syntax warnings from tree-sitter do not block writes. Edits targeting files outside the workspace root are rejected before any write because they cannot be checkpointed safely.
+- **Undo checkpoints are workspace-local and not auto-pruned.** Checkpoints live under `.ripseek/undo/` until restored; old checkpoints remain until removed manually. Restore requires the original workspace layout and unmodified snapshots, refuses symlink/directory targets, and removes the checkpoint only after a successful restore. Dry-run validates without deleting the checkpoint.
+- **Hooks are trusted workspace configuration.** Once `.ripseek/hooks.json` exists, configured commands run with your user permissions from the workspace root; use `--no-hooks` to bypass them. Rollback restores only checkpointed target files, not unrelated side effects a hook may cause. Hook output is compressed and truncated to `max_output_chars`, so important details beyond the budget may need a manual rerun.
+- **Read sessions and facts are workspace-scoped.** Sessions use full-file SHA-256 hashes and merged line-range coverage; content changes clear coverage and print the requested lines again. `--session`/`--delta` only stub when the hash matches and the requested range was already covered. Facts are single-line, matched with `*`/`?`/`**` globs (patterns without `/` match basenames at any depth), and can be added, listed, or checked via `memory`; removing or rewriting facts requires editing `.ripseek/facts.json` directly, where malformed JSON fails `memory` and warns on `read`/`edit`.
 - **`err` filters output heuristically.** It recognizes common compiler/runtime error anchors and strips common build/download/progress noise; unusual command output without recognized anchors falls back to cleaned filtered output. Use `--warnings` to keep warning blocks.
 - **`--sort` is single-threaded** by design, even when `-j` is given. Use it when determinism matters more than throughput.
 - **Stats use stderr.** `--stats` never contaminates stdout or JSONL.

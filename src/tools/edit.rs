@@ -2,6 +2,7 @@
 
 use crate::ast::syntax::LanguageId;
 use crate::cli::EditArgs;
+use crate::tools::{hooks, memory, undo};
 use regex::Regex;
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
@@ -577,16 +578,133 @@ pub fn run(args: EditArgs) -> Result<(), String> {
     }
 
     let changed: Vec<&AppliedFile> = applied_files.iter().filter(|file| file.changed).collect();
+    if changed.is_empty() {
+        return Ok(());
+    }
+    let root = std::env::current_dir()
+        .map_err(|err| format!("failed to determine current directory: {err}"))?;
+    let file_keys: Vec<String> = changed
+        .iter()
+        .map(|file| memory::relative_key(&root, &file.path))
+        .collect();
+
+    let hook_config = if args.no_hooks {
+        None
+    } else {
+        hooks::load_config(&root)?
+    };
+    if let Some(config) = &hook_config {
+        if !config.pre.is_empty() {
+            let results = hooks::run_hooks(
+                &root,
+                "pre",
+                &config.pre,
+                &file_keys,
+                None,
+                config.max_output_chars,
+            );
+            emit_hook_diagnostics(&results)?;
+            if hooks::has_strict_failure(&results) {
+                return Err(
+                    "edit aborted: strict pre-edit hook failure(s); no files were modified"
+                        .to_string(),
+                );
+            }
+        }
+    }
+
+    let snapshot_entries: Vec<undo::SnapshotEntry<'_>> = changed
+        .iter()
+        .map(|file| undo::SnapshotEntry {
+            path: &file.path,
+            contents: file.original.as_bytes(),
+            permissions: &file.permissions,
+        })
+        .collect();
+    let batch_id = undo::create_checkpoint(&root, &snapshot_entries)?;
+
     commit_writes(&changed)?;
+
+    let mut strict_post_failure = false;
+    let mut rolled_back = false;
+    if let Some(config) = &hook_config {
+        if !config.post.is_empty() {
+            let results = hooks::run_hooks(
+                &root,
+                "post",
+                &config.post,
+                &file_keys,
+                Some(&batch_id),
+                config.max_output_chars,
+            );
+            emit_hook_diagnostics(&results)?;
+            strict_post_failure = hooks::has_strict_failure(&results);
+            if strict_post_failure && (args.rollback_on_hook_fail || config.rollback_on_fail) {
+                match undo::restore_checkpoint(&root, &batch_id, false) {
+                    Ok(manifest) => {
+                        rolled_back = true;
+                        eprintln!(
+                            "rollback: restored {} file(s) from checkpoint {}",
+                            manifest.files.len(),
+                            manifest.id
+                        );
+                    }
+                    Err(err) => {
+                        return Err(format!(
+                            "strict hook failed and rollback of checkpoint {batch_id} failed: {err}"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    if rolled_back {
+        return Err("edit rolled back after strict hook failure".to_string());
+    }
 
     let stdout = io::stdout();
     let mut out = BufWriter::new(stdout.lock());
-    for file in changed {
+    for file in &changed {
         render_diff(&file.original, &file.updated, &file.display, &mut out)?;
     }
     out.flush()
         .map_err(|err| format!("failed to write output: {err}"))?;
+
+    emit_facts(&root, &file_keys);
+
+    if strict_post_failure {
+        return Err(format!(
+            "edit applied but strict post-edit hook(s) failed; changes kept in checkpoint {batch_id}"
+        ));
+    }
     Ok(())
+}
+
+fn emit_hook_diagnostics(results: &[hooks::HookResult]) -> Result<(), String> {
+    let rendered = hooks::render_diagnostics(results);
+    if rendered.is_empty() {
+        return Ok(());
+    }
+    let stderr = io::stderr();
+    let mut handle = stderr.lock();
+    handle
+        .write_all(rendered.as_bytes())
+        .and_then(|_| handle.flush())
+        .map_err(|err| format!("failed to write hook diagnostics: {err}"))
+}
+
+fn emit_facts(root: &Path, file_keys: &[String]) {
+    let facts = match memory::load_facts(root) {
+        Ok(facts) => facts,
+        Err(err) => {
+            eprintln!("warning: {err}");
+            return;
+        }
+    };
+    for fact in memory::matching_facts(&facts, file_keys) {
+        eprintln!("fact [{}] {}", fact.glob, fact.fact);
+    }
 }
 
 #[cfg(test)]
