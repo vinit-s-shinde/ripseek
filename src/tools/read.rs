@@ -29,40 +29,95 @@ impl FileData {
     }
 }
 
-/// Parse trailing `:START-END` or `:LINE` suffixes while leaving drive-letter
-/// and other colon-containing paths alone when the suffix is not numeric.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RangeError {
+    Syntax,
+    TooLarge,
+    InvalidBounds,
+}
+
+fn parse_range_components(start_text: &str, end_text: &str) -> Result<(usize, usize), RangeError> {
+    if start_text.is_empty()
+        || end_text.is_empty()
+        || !start_text.bytes().all(|byte| byte.is_ascii_digit())
+        || !end_text.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return Err(RangeError::Syntax);
+    }
+    let start: usize = start_text.parse().map_err(|_| RangeError::TooLarge)?;
+    let end: usize = end_text.parse().map_err(|_| RangeError::TooLarge)?;
+    if start == 0 || end == 0 || start > end {
+        return Err(RangeError::InvalidBounds);
+    }
+    Ok((start, end))
+}
+
+/// Parse `--lines` input: `START-END`, `START..END`, or a single `LINE`.
+fn parse_line_range(raw: &str) -> Result<(usize, usize), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(format!(
+            "invalid line range '{raw}': expected 1-indexed START-END or START..END"
+        ));
+    }
+    if let Some((start_text, end_text)) =
+        trimmed.split_once("..").or_else(|| trimmed.split_once('-'))
+    {
+        return parse_range_components(start_text, end_text).map_err(|err| match err {
+            RangeError::Syntax => {
+                format!("invalid line range '{raw}': expected 1-indexed START-END or START..END")
+            }
+            RangeError::TooLarge => format!("invalid line range '{raw}': value is too large"),
+            RangeError::InvalidBounds => {
+                format!("invalid line range '{raw}': expected 1-indexed range with START <= END")
+            }
+        });
+    }
+    if !trimmed.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(format!(
+            "invalid line range '{raw}': expected 1-indexed START-END or START..END"
+        ));
+    }
+    let line: usize = trimmed
+        .parse()
+        .map_err(|_| format!("invalid line range '{raw}': value is too large"))?;
+    if line == 0 {
+        return Err(format!("invalid line range '{raw}': lines are 1-indexed"));
+    }
+    Ok((line, line))
+}
+
+/// Parse trailing `:START-END`, `:START..END`, or `:LINE` suffixes while
+/// leaving drive-letter and other colon-containing paths alone when the suffix
+/// is not numeric.
 fn parse_target(raw: &str) -> Result<ReadTarget, String> {
     if let Some(colon) = raw.rfind(':') {
         let suffix = &raw[colon + 1..];
         if !suffix.is_empty()
             && suffix
                 .bytes()
-                .all(|byte| byte.is_ascii_digit() || byte == b'-')
+                .all(|byte| byte.is_ascii_digit() || byte == b'-' || byte == b'.')
         {
             let path_part = &raw[..colon];
             if path_part.is_empty() {
                 return Err(format!("invalid read target '{raw}': missing path"));
             }
-            let range = if let Some((start_text, end_text)) = suffix.split_once('-') {
-                if start_text.is_empty()
-                    || end_text.is_empty()
-                    || !start_text.bytes().all(|byte| byte.is_ascii_digit())
-                    || !end_text.bytes().all(|byte| byte.is_ascii_digit())
-                {
-                    return Err(format!("invalid line range in '{raw}': expected START-END"));
-                }
-                let start: usize = start_text
-                    .parse()
-                    .map_err(|_| format!("invalid line range in '{raw}': value is too large"))?;
-                let end: usize = end_text
-                    .parse()
-                    .map_err(|_| format!("invalid line range in '{raw}': value is too large"))?;
-                if start == 0 || end == 0 || start > end {
-                    return Err(format!(
+            let range = if suffix.contains('-') || suffix.contains("..") {
+                let (start_text, end_text) = suffix
+                    .split_once("..")
+                    .or_else(|| suffix.split_once('-'))
+                    .expect("range suffix contains a separator");
+                parse_range_components(start_text, end_text).map_err(|err| match err {
+                    RangeError::Syntax => format!(
+                        "invalid line range in '{raw}': expected START-END or START..END"
+                    ),
+                    RangeError::TooLarge => {
+                        format!("invalid line range in '{raw}': value is too large")
+                    }
+                    RangeError::InvalidBounds => format!(
                         "invalid line range in '{raw}': expected 1-indexed START-END with START <= END"
-                    ));
-                }
-                (start, end)
+                    ),
+                })?
             } else {
                 let line: usize = suffix
                     .parse()
@@ -224,8 +279,34 @@ impl<'a> Iterator for RawLines<'a> {
     }
 }
 
+/// Count lines using the same semantics as `RawLines` / `str::lines`.
+fn count_lines(bytes: &[u8]) -> usize {
+    if bytes.is_empty() {
+        return 0;
+    }
+    let newlines = memchr::memchr_iter(b'\n', bytes).count();
+    if bytes.last() == Some(&b'\n') {
+        newlines
+    } else {
+        newlines + 1
+    }
+}
+
+/// Format human-readable line-window and total-line metadata.
+fn line_metadata(total: usize, start: usize, end: usize) -> String {
+    if start <= end {
+        format!("-- lines {start}-{end} of {total} --")
+    } else {
+        format!("-- lines 0 of {total} --")
+    }
+}
+
 /// Entry point for `ripseek read`.
 pub fn run(args: ReadArgs) -> Result<i32, String> {
+    let global_lines = match args.lines.as_deref() {
+        Some(raw) => Some(parse_line_range(raw)?),
+        None => None,
+    };
     let root = std::env::current_dir()
         .map_err(|err| format!("failed to determine current directory: {err}"))?;
     let session_id = match (&args.session, args.delta) {
@@ -267,6 +348,13 @@ pub fn run(args: ReadArgs) -> Result<i32, String> {
         };
 
         let display_path = target.path.display().to_string();
+        if target.range.is_some() && (args.skip.is_some() || args.limit.is_some()) {
+            eprintln!(
+                "error: {display_path}: cannot combine an inline line range with --skip/--limit"
+            );
+            had_error = true;
+            continue;
+        }
         if target.path.is_dir() {
             eprintln!("error: {display_path}: is a directory");
             had_error = true;
@@ -281,11 +369,27 @@ pub fn run(args: ReadArgs) -> Result<i32, String> {
             }
         };
         any_success = true;
+        let total_lines = count_lines(data.bytes());
+        let requested_range = if let Some(range) = target.range {
+            Some(range)
+        } else if let Some(range) = global_lines {
+            Some(range)
+        } else if args.skip.unwrap_or(0) == 0 && args.limit.is_none() {
+            None
+        } else {
+            let start = args.skip.unwrap_or(0).saturating_add(1);
+            let end = match args.limit {
+                Some(0) => start.saturating_sub(1),
+                Some(limit) => start.saturating_add(limit - 1),
+                None => total_lines,
+            };
+            Some((start, end))
+        };
         let file_key = memory::relative_key(&root, &target.path);
         let content_hash = hash::hash_bytes(data.bytes());
         let unchanged = match (session_state.as_mut(), session_id.is_some()) {
             (Some(state), true) => {
-                memory::classify_and_record(state, &file_key, &content_hash, target.range)
+                memory::classify_and_record(state, &file_key, &content_hash, requested_range)
             }
             _ => false,
         };
@@ -299,6 +403,8 @@ pub fn run(args: ReadArgs) -> Result<i32, String> {
                 }
                 writeln!(out, "== {} ==", target.raw).map_err(write_error)?;
                 writeln!(out, "{stub}").map_err(write_error)?;
+                let (start, end, _) = resolve_range(total_lines, requested_range);
+                writeln!(out, "{}", line_metadata(total_lines, start, end)).map_err(write_error)?;
                 human_blocks += 1;
             } else {
                 let record = serde_json::json!({
@@ -320,30 +426,30 @@ pub fn run(args: ReadArgs) -> Result<i32, String> {
             writeln!(out, "== {} ==", target.raw).map_err(write_error)?;
         }
 
-        let (select_start, select_end) = target.range.unwrap_or((1, usize::MAX));
-        let mut total = 0usize;
-        for line in RawLines::new(data.bytes()) {
-            total = line.number;
-            if line.number >= select_start && line.number <= select_end {
-                let text = line.decode();
-                if args.json {
-                    let record = serde_json::json!({
-                        "type": "line",
-                        "path": display_path,
-                        "line": line.number,
-                        "text": text.as_ref(),
-                    });
-                    writeln!(out, "{record}").map_err(write_error)?;
-                } else {
-                    writeln!(out, "{} | {}", line.number, text).map_err(write_error)?;
+        let (select_start, select_end, notes) = resolve_range(total_lines, requested_range);
+        if select_start <= select_end {
+            for line in RawLines::new(data.bytes()) {
+                if line.number > select_end {
+                    break;
                 }
-            }
-            if target.range.is_some() && line.number >= select_end {
-                break;
+                if line.number >= select_start {
+                    let text = line.decode();
+                    if args.json {
+                        let record = serde_json::json!({
+                            "type": "line",
+                            "path": display_path,
+                            "line": line.number,
+                            "text": text.as_ref(),
+                            "total_lines": total_lines,
+                        });
+                        writeln!(out, "{record}").map_err(write_error)?;
+                    } else {
+                        writeln!(out, "{} | {}", line.number, text).map_err(write_error)?;
+                    }
+                }
             }
         }
 
-        let (_, _, notes) = resolve_range(total, target.range);
         for note in notes {
             match note {
                 RangeNote::Empty => {
@@ -363,6 +469,12 @@ pub fn run(args: ReadArgs) -> Result<i32, String> {
         }
 
         if !args.json {
+            writeln!(
+                out,
+                "{}",
+                line_metadata(total_lines, select_start, select_end)
+            )
+            .map_err(write_error)?;
             human_blocks += 1;
         }
     }
@@ -464,6 +576,10 @@ mod tests {
         assert_eq!(single.path, PathBuf::from("src/main.rs"));
         assert_eq!(single.range, Some((7, 7)));
 
+        let dotted = parse_target("src/main.rs:10..20").unwrap();
+        assert_eq!(dotted.path, PathBuf::from("src/main.rs"));
+        assert_eq!(dotted.range, Some((10, 20)));
+
         let windows = parse_target(r"C:\work\app\main.rs:2-4").unwrap();
         assert_eq!(windows.path, PathBuf::from(r"C:\work\app\main.rs"));
         assert_eq!(windows.range, Some((2, 4)));
@@ -471,6 +587,30 @@ mod tests {
         let drive_only = parse_target(r"C:\work\app\main.rs").unwrap();
         assert_eq!(drive_only.path, PathBuf::from(r"C:\work\app\main.rs"));
         assert_eq!(drive_only.range, None);
+    }
+
+    #[test]
+    fn parses_lines_flag_ranges_and_rejects_bad_values() {
+        assert_eq!(parse_line_range("501-560").unwrap(), (501, 560));
+        assert_eq!(parse_line_range("501..560").unwrap(), (501, 560));
+        assert_eq!(parse_line_range("7").unwrap(), (7, 7));
+        assert!(parse_line_range("").is_err());
+        assert!(parse_line_range("0-2").is_err());
+        assert!(parse_line_range("5-2").is_err());
+        assert!(parse_line_range("1-").is_err());
+        assert!(parse_line_range("1...3").is_err());
+        assert!(parse_line_range("abc").is_err());
+    }
+
+    #[test]
+    fn counts_lines_with_raw_lines_semantics() {
+        assert_eq!(count_lines(b""), 0);
+        assert_eq!(count_lines(b"\n"), 1);
+        assert_eq!(count_lines(b"one"), 1);
+        assert_eq!(count_lines(b"one\n"), 1);
+        assert_eq!(count_lines(b"one\ntwo"), 2);
+        assert_eq!(count_lines(b"one\r\ntwo\r\n"), 2);
+        assert_eq!(count_lines(b"\n\n"), 2);
     }
 
     #[test]

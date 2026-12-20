@@ -74,6 +74,7 @@ Ripgrep remains the benchmark for general-purpose search and is an excellent too
 - `-c` answers *how many hits per file?* without dumping every matching line.
 - `--json` emits one self-contained record per line, ready for a tool call or a pipe.
 - `read --session <ID>` / `--delta` replaces unchanged file content (or already-covered line ranges) with a compact `unchanged @<short-hash>` stub.
+- `read --skip` / `--limit`, `--lines START-END` (or `START..END`), and inline `file:START-END` read exact line windows without shell slicing, with line numbers and total line count metadata.
 - `memory` attaches only the scoped facts whose globs match the files touched by `read` or `edit`.
 - `--max-count` bounds output per file, not just globally.
 - `--stats` reports files scanned, files matched, matching lines, bytes searched, and elapsed time on stderr.
@@ -351,7 +352,7 @@ By default, hidden entries and files matched by `.ignore` / `.gitignore` are ski
 
 ### AI-agent subcommands
 
-In addition to flat `ripseek <PATTERN> [PATH]` searches, fourteen subcommands cover the rest of the agent loop (`setup` is documented separately below). Subcommands cannot be combined with flat search flags; use `--` when searching for a literal subcommand word such as `map`.
+In addition to flat `ripseek <PATTERN> [PATHS]...` searches, fourteen subcommands cover the rest of the agent loop (`setup` is documented separately below). Subcommands cannot be combined with flat search flags; use `--` when searching for a literal subcommand word such as `map`.
 
 ```powershell
 # 1. Structural code map with tree-sitter (parallel walk; respects .gitignore; skips .git, target, node_modules, build, .gradle, binaries)
@@ -361,6 +362,9 @@ ripseek map . --json --max-filesize 2M
 # 2. Batch file and inclusive line-range reader (1-indexed), with optional delta stubs
 ripseek read src/main.rs:1-40 Cargo.toml
 ripseek read --json src/main.rs:8-20 src/lib.rs:1
+ripseek read src/index/hk.rs --skip 500 --limit 60
+ripseek read src/index/hk.rs --lines 501-560
+ripseek read src/index/hk.rs:501-560
 ripseek read --session agent-1 src/main.rs:1-40
 ripseek read --delta src/main.rs:1-40
 
@@ -415,7 +419,7 @@ ripseek budget --query "auth middleware" --max-tokens 4000 --json
 ```
 
 - **`map [PATH]`** walks in parallel, reusing one tree-sitter parser per worker, and extracts imports, classes, interfaces, structs, enums, traits, `impl` blocks, and function/method signatures (with bodies stripped) for Rust, Java, Python, TypeScript, and JavaScript. Unsupported text/config files (`.toml`, `.json`, `.md`, `.astro`) report only path and line count. Files larger than `--max-filesize SIZE` (default `2M`, alias `--max-file-size`) are skipped before reading. Files are prioritized by symbol count, then recency; `--max-lines N` (default `300`) limits output, and `--json` emits one JSON object per file with `symbols`.
-- **`read <TARGETS>... [--json] [--session <ID>] [--delta]`** memory-maps non-empty files (with a buffered fallback) and scans lines lazily with `memchr`, printing `== target ==` headers plus `LINE | CONTENT`. Ranges stop scanning once `END` is reached unless its length must be checked, and only selected lines are decoded as lossy UTF-8. `--json` emits `{"type":"line","path", "line", "text"}` records. Missing files are reported on stderr while remaining targets are still read (exit code `2`); out-of-range slices are clamped with a warning without panicking. With `--session <ID>` (or `--delta`, which uses the `default` session), full-file SHA-256 hashes and covered line ranges are saved under `.ripseek/sessions/<ID>.json`; unchanged content and already-covered requests print `== target ==\nunchanged @<12-hex>` (JSON `{"type":"unchanged","path","hash","short_hash","text"}`) instead of repeating lines. Matching facts from `.ripseek/facts.json` are appended to stdout after the content (`== facts ==` or JSON `fact` records).
+- **`read <TARGETS>... [--skip <N> | --lines <RANGE>] [--limit <N>] [--json] [--session <ID>] [--delta]`** memory-maps non-empty files (with a buffered fallback) and scans lines lazily with `memchr`, printing `== target ==` headers plus `LINE | CONTENT` and a `-- lines X-Y of TOTAL --` footer with the total line count. Targets may be plain paths, inline ranges (`path:START-END`, `path:START..END`, or `path:LINE`; 1-indexed inclusive), or paths combined with `--skip <N>` (alias `--offset`, 0-indexed) and `--limit <N>` (alias `--first`, max lines), or selected globally with `--lines START-END` / `--lines START..END` (1-indexed inclusive; conflicts with `--skip`/`--limit`; inline ranges take precedence). Only selected lines are decoded as lossy UTF-8. `--json` emits `{"type":"line","path","line","text","total_lines"}` records. Missing files are reported on stderr while remaining targets are still read (exit code `2`); out-of-range slices are clamped with a warning without panicking. With `--session <ID>` (or `--delta`, which uses the `default` session), full-file SHA-256 hashes and covered line ranges are saved under `.ripseek/sessions/<ID>.json`; unchanged content and already-covered requests print `== target ==\nunchanged @<12-hex>` (JSON `{"type":"unchanged","path","hash","short_hash","text"}`) instead of repeating lines. Matching facts from `.ripseek/facts.json` are appended to stdout after the content (`== facts ==` or JSON `fact` records).
 - **`edit`** validates every edit across all target files before writing anything. `search` must match exactly once; if there is no exact match, a whitespace-normalized fallback is tried. Zero or multiple matches abort all writes and report the conflicting line numbers. Changed files are checked with tree-sitter for newly introduced syntax errors (warnings only). After validation, configured pre hooks from `.ripseek/hooks.json` run before any checkpoint or write (unless `--no-hooks` is passed); a strict pre failure aborts with no files modified. A changed batch then creates an automatic checkpoint under `.ripseek/undo/<batch-id>/`, writes atomically via a temp file in the same directory and a rename, and runs configured post hooks. Kept edits are shown as a compact unified diff on stdout. Strict post-hook failures exit `2` with changes and the checkpoint kept unless `.ripseek/hooks.json` sets `rollback_on_fail` or `--rollback-on-hook-fail` is passed, in which case the checkpoint restores the original files, is removed, and no diff is printed. Matching facts are printed to stderr as `fact [glob] fact`. Large diffs fall back to a linear `-/+` rendering instead of allocating a huge LCS matrix.
 - **`undo [--list] [--id <BATCH_ID>] [--dry-run]`** lists automatic edit checkpoints or restores original file bytes and permissions. Each checkpoint manifest records relative paths, SHA-256 hashes, sizes, timestamps, and permissions alongside `files/NNNN.snapshot` copies. Restore defaults to the newest checkpoint, is atomic, validates workspace containment, relative paths, snapshot sizes, and snapshot hashes, refuses symlink/directory targets, and removes the checkpoint after success; `--dry-run` validates and previews without changing files or deleting the checkpoint. Edits targeting files outside the workspace root are rejected before any write because they cannot be checkpointed safely.
 - **`memory [add <GLOB> <FACT> | list [--json] | check [PATHS]... [--json]]`** maintains git-trackable `.ripseek/facts.json` (omitting the action defaults to `list`). Globs support `*`, `?`, and `**` path components; patterns without `/` match a basename at any depth. `add` reports when an identical glob/fact pair already exists, `check` validates the store or prints facts matching the given paths, and `read`/`edit` automatically attach matching facts to touched files. Malformed facts are non-fatal warnings for `read`/`edit` but fail `memory` commands with exit code `2`.
@@ -658,12 +662,12 @@ ripseek -a -j 8 "needle" .
 ## CLI reference
 
 ```text
-ripseek [OPTIONS] [PATTERN] [PATH]
+ripseek [OPTIONS] [PATTERN] [PATHS]...
 ripseek index [PATH] [--rebuild] [--stats] [--check] [--json]
 ripseek impact <SYMBOL> [PATH] [--file <PATH>] [--depth N] [--time T] [--epsilon EPS] [--json]
 ripseek pack --query <TEXT> [PATH] [--max-tokens N] [--json]
 ripseek map [PATH] [--max-lines N] [--max-filesize SIZE] [--json]
-ripseek read <TARGETS>... [--json] [--session <ID>] [--delta]
+ripseek read <TARGETS>... [--skip N] [--limit N] [--lines START-END] [--json] [--session <ID>] [--delta]
 ripseek edit (--stdin | --patch-file <PATH>) [--no-hooks] [--rollback-on-hook-fail]
 ripseek undo [--list] [--id <BATCH_ID>] [--dry-run]
 ripseek memory [add <GLOB> <FACT> | list [--json] | check [PATHS]... [--json]]
@@ -678,7 +682,7 @@ ripseek blame <PATH>[:START-END] [--json]
 | Flag | Default | Description |
 | --- | --- | --- |
 | `<PATTERN>` | required unless `--outline` | Regex or literal text to search for. |
-| `<PATH>` | `.` | Directory or file to search. With `--outline`, a lone existing path is inferred as the search root. |
+| `<PATHS>...` | `.` | Directories or files to search (zero, one, or multiple; files and directories can be mixed). With `--outline`, existing paths are inferred as search roots when no pattern is given. |
 | `-e, --ext <EXT>` | none | Filter by one file extension (case-insensitive; leading `.` optional). |
 | `-t, --type <TYPE>` | none | Filter by built-in language preset. Repeatable; multiple types are OR-ed. |
 | `-f, --files` | off | Search file names/paths instead of file contents. Conflicts with `-l`, `-c`, and `--files-without-match`. |
@@ -708,7 +712,7 @@ ripseek blame <PATH>[:START-END] [--json]
 | `-h, --help` | | Print help. |
 | `-V, --version` | | Print version. |
 
-Subcommand flags: `map` accepts `--max-lines <N>` (default `300`), `--max-filesize <SIZE>` (default `2M`, alias `--max-file-size`), and `--json`; `index` accepts `--rebuild`, `--stats`, `--check`, and `--json` (`--rebuild` conflicts with `--stats`/`--check`; `--stats` conflicts with `--check`; default builds or incrementally updates `.ripseek/index.bin` under `PATH`, default `.`); `impact` (aliases `graph`, `deps`) accepts `--file <PATH>`, `--depth <N>` (alias `--max-depth`, 1–64, default `4`), `--time <T>` (alias `--diffusion-time`, default `2.0`), `--epsilon <EPS>` (alias `--tol`, default `0.0001`), and `--json`; `pack` (alias `budget`) requires `--query <TEXT>` and accepts `--max-tokens <N>` (default `4000`) and `--json`; `read` accepts `--json`, `--session <ID>` (track hashes and emit `unchanged @hash` stubs), and `--delta` (default-session shorthand); `edit` requires one of `--stdin` or `--patch-file <PATH>` and accepts `--no-hooks` and `--rollback-on-hook-fail`; `undo` accepts `--list`, `--id <BATCH_ID>`, and `--dry-run` (`--list` conflicts with `--id`); `memory` defaults to `list` and accepts `add <GLOB> <FACT>`, `list [--json]`, and `check [PATHS]... [--json]`; `err` accepts `--warnings` before `-- <COMMAND>...`; `setup` accepts `--global`, `--project`, `--dry-run`, and `-y` / `--yes` (defaults to `--global`); `report` (alias `feedback`) accepts `--command <COMMAND>`, `--error <TEXT>`, `--notes <TEXT>`, and `--json`; `sym` accepts `--json` and `--signature-only`; `diff` accepts `--staged` and `--stat`; `blame` accepts `--json`.
+Subcommand flags: `map` accepts `--max-lines <N>` (default `300`), `--max-filesize <SIZE>` (default `2M`, alias `--max-file-size`), and `--json`; `index` accepts `--rebuild`, `--stats`, `--check`, and `--json` (`--rebuild` conflicts with `--stats`/`--check`; `--stats` conflicts with `--check`; default builds or incrementally updates `.ripseek/index.bin` under `PATH`, default `.`); `impact` (aliases `graph`, `deps`) accepts `--file <PATH>`, `--depth <N>` (alias `--max-depth`, 1–64, default `4`), `--time <T>` (alias `--diffusion-time`, default `2.0`), `--epsilon <EPS>` (alias `--tol`, default `0.0001`), and `--json`; `pack` (alias `budget`) requires `--query <TEXT>` and accepts `--max-tokens <N>` (default `4000`) and `--json`; `read` accepts `--skip <N>` (alias `--offset <N>`, 0-indexed), `--limit <N>` (alias `--first <N>`, max lines), `--lines <START-END>` / `--lines <START..END>` (1-indexed inclusive, conflicts with `--skip`/`--limit`), inline `file:START-END` / `file:START..END` / `file:LINE`, `--json`, `--session <ID>` (track hashes and emit `unchanged @hash` stubs), and `--delta` (default-session shorthand); `edit` requires one of `--stdin` or `--patch-file <PATH>` and accepts `--no-hooks` and `--rollback-on-hook-fail`; `undo` accepts `--list`, `--id <BATCH_ID>`, and `--dry-run` (`--list` conflicts with `--id`); `memory` defaults to `list` and accepts `add <GLOB> <FACT>`, `list [--json]`, and `check [PATHS]... [--json]`; `err` accepts `--warnings` before `-- <COMMAND>...`; `setup` accepts `--global`, `--project`, `--dry-run`, and `-y` / `--yes` (defaults to `--global`); `report` (alias `feedback`) accepts `--command <COMMAND>`, `--error <TEXT>`, `--notes <TEXT>`, and `--json`; `sym` accepts `--json` and `--signature-only`; `diff` accepts `--staged` and `--stat`; `blame` accepts `--json`.
 
 ### Exit codes
 
@@ -766,7 +770,7 @@ Whitespace around the matched text is trimmed, there is no footer, and results a
 | `group_summary` | `group` (`test_or_generated`), `hits`, `files` | `--shape` when noisy path hits are grouped |
 | `file` | `path` | `-f` file-name search, `-l` files-with-matches, `--files-without-match` |
 | `count` | `path`, `count` | `-c` count mode |
-| `line` | `path`, `line`, `text` | `read --json` |
+| `line` | `path`, `line`, `text`, `total_lines` | `read --json` |
 | `unchanged` | `path`, `hash`, `short_hash`, `text` | `read --session` / `--delta` stub |
 | `fact` | `glob`, `fact` | `read` with matching facts, `memory list --json` |
 | `fact_match` | `path`, `glob`, `fact` (`null` when no match) | `memory check <PATHS>... --json` |

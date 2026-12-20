@@ -15,10 +15,9 @@ pub struct Cli {
     #[arg(required_unless_present = "outline")]
     pub pattern: Option<String>,
 
-    /// Directory to search (an existing path is inferred from a lone
-    /// argument when --outline has no pattern)
-    #[arg(value_name = "PATH")]
-    pub path: Option<PathBuf>,
+    /// Directories or files to search (default: .)
+    #[arg(value_name = "PATHS")]
+    pub paths: Vec<PathBuf>,
 
     /// Optional file extension filter (case-insensitive, e.g., java, rs, py)
     #[arg(short = 'e', long = "ext")]
@@ -322,6 +321,28 @@ pub struct ReadArgs {
     /// Files or inclusive ranges: path/to/file or path/to/file:START-END
     #[arg(required = true, value_name = "TARGETS")]
     pub targets: Vec<String>,
+
+    /// Skip N lines before reading (0-indexed)
+    #[arg(
+        long = "skip",
+        alias = "offset",
+        value_name = "N",
+        conflicts_with = "lines"
+    )]
+    pub skip: Option<usize>,
+
+    /// Maximum number of lines to return
+    #[arg(
+        long = "limit",
+        alias = "first",
+        value_name = "N",
+        conflicts_with = "lines"
+    )]
+    pub limit: Option<usize>,
+
+    /// 1-indexed inclusive line range START-END or START..END
+    #[arg(long = "lines", value_name = "RANGE")]
+    pub lines: Option<String>,
 
     /// Emit newline-delimited JSON line records
     #[arg(long = "json")]
@@ -766,10 +787,102 @@ mod tests {
         let patternless = Cli::try_parse_from(["ripseek", "--outline"]).expect("outline alone");
         assert!(patternless.outline);
         assert!(patternless.pattern.is_none());
-        assert!(patternless.path.is_none());
+        assert!(patternless.paths.is_empty());
 
         assert!(Cli::try_parse_from(["ripseek", "--outline", "-f", "."]).is_err());
         assert!(Cli::try_parse_from(["ripseek", "--max-tokens", "many", "needle", "."]).is_err());
+    }
+
+    #[test]
+    fn root_search_accepts_multiple_paths_with_agent_flag() {
+        let cli =
+            Cli::try_parse_from(["ripseek", "-a", "-F", "pattern", "src/cli.rs", "src/lib.rs"])
+                .expect("multi-path search arguments");
+        assert!(cli.agent);
+        assert_eq!(cli.pattern.as_deref(), Some("pattern"));
+        assert_eq!(
+            cli.paths,
+            vec![PathBuf::from("src/cli.rs"), PathBuf::from("src/lib.rs")]
+        );
+
+        let default_paths =
+            Cli::try_parse_from(["ripseek", "-a", "pattern"]).expect("default path");
+        assert!(default_paths.paths.is_empty());
+
+        let mixed = Cli::try_parse_from(["ripseek", "pattern", "src", "tests", "Cargo.toml"])
+            .expect("directories and files");
+        assert_eq!(
+            mixed.paths,
+            vec![
+                PathBuf::from("src"),
+                PathBuf::from("tests"),
+                PathBuf::from("Cargo.toml")
+            ]
+        );
+    }
+
+    #[test]
+    fn read_line_window_flags_parse() {
+        let skip_limit = Cli::try_parse_from([
+            "ripseek",
+            "read",
+            "src/main.rs",
+            "--skip",
+            "500",
+            "--limit",
+            "60",
+        ])
+        .expect("skip/limit args");
+        match skip_limit.command {
+            Some(Commands::Read(args)) => {
+                assert_eq!(args.skip, Some(500));
+                assert_eq!(args.limit, Some(60));
+                assert!(args.lines.is_none());
+            }
+            other => panic!("expected read command, got {other:?}"),
+        }
+
+        let aliases = Cli::try_parse_from([
+            "ripseek",
+            "read",
+            "src/main.rs",
+            "--offset",
+            "10",
+            "--first",
+            "5",
+        ])
+        .expect("offset/first aliases");
+        match aliases.command {
+            Some(Commands::Read(args)) => {
+                assert_eq!(args.skip, Some(10));
+                assert_eq!(args.limit, Some(5));
+            }
+            other => panic!("expected read command, got {other:?}"),
+        }
+
+        for range in ["501-560", "501..560"] {
+            let parsed = Cli::try_parse_from(["ripseek", "read", "src/main.rs", "--lines", range])
+                .expect("lines args");
+            match parsed.command {
+                Some(Commands::Read(args)) => {
+                    assert_eq!(args.lines.as_deref(), Some(range));
+                    assert!(args.skip.is_none());
+                    assert!(args.limit.is_none());
+                }
+                other => panic!("expected read command, got {other:?}"),
+            }
+        }
+
+        assert!(Cli::try_parse_from([
+            "ripseek",
+            "read",
+            "src/main.rs",
+            "--lines",
+            "1-5",
+            "--skip",
+            "1"
+        ])
+        .is_err());
     }
 
     #[test]

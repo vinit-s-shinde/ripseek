@@ -1,6 +1,6 @@
 use ignore::overrides::{Override, OverrideBuilder};
 use ignore::{DirEntry, WalkBuilder, WalkState};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Build glob overrides rooted at the search directory.
 pub fn build_overrides(root: &Path, globs: &[String]) -> Result<Option<Override>, String> {
@@ -28,13 +28,18 @@ pub fn build_overrides(root: &Path, globs: &[String]) -> Result<Option<Override>
 
 /// Configure traversal: hidden/ignored files, globs, symlinks, and ignore-file handling.
 pub fn build_walker(
-    root: &Path,
+    roots: &[PathBuf],
     globs: &[String],
     hidden: bool,
     no_ignore: bool,
     follow: bool,
 ) -> Result<WalkBuilder, String> {
-    let mut builder = WalkBuilder::new(root);
+    let default_root = PathBuf::from(".");
+    let first = roots.first().unwrap_or(&default_root);
+    let mut builder = WalkBuilder::new(first);
+    for root in roots.iter().skip(1) {
+        builder.add(root);
+    }
     builder.hidden(!hidden);
     builder.follow_links(follow);
 
@@ -49,7 +54,7 @@ pub fn build_walker(
         builder.git_ignore(true);
     }
 
-    if let Some(overrides) = build_overrides(root, globs)? {
+    if let Some(overrides) = build_overrides(first, globs)? {
         builder.overrides(overrides);
     }
     Ok(builder)

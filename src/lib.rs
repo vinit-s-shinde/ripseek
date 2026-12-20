@@ -88,22 +88,22 @@ fn run_search(cli: &Cli) -> Result<(), String> {
     let start = Instant::now();
 
     // `--outline` may be used without a pattern; an empty matcher accepts
-    // every line and leaves the definition filter in charge. With no explicit
-    // path, a lone argument that names a real file or directory is treated as
-    // the search root so `ripseek --outline src` does the obvious thing.
+    // every line and leaves the definition filter in charge. An existing path
+    // given as the lone argument (or in path position) is treated as a search
+    // root so `ripseek --outline src` does the obvious thing.
     let mut pattern = cli.pattern.as_deref().unwrap_or("");
-    let mut root = cli
-        .path
-        .clone()
-        .unwrap_or_else(|| std::path::PathBuf::from("."));
-    if cli.outline && cli.path.is_none() {
+    let mut roots = cli.paths.clone();
+    if cli.outline {
         if let Some(candidate) = cli.pattern.as_deref() {
             let candidate_path = std::path::Path::new(candidate);
             if candidate_path.exists() {
-                root = candidate_path.to_path_buf();
+                roots.insert(0, candidate_path.to_path_buf());
                 pattern = "";
             }
         }
+    }
+    if roots.is_empty() {
+        roots.push(std::path::PathBuf::from("."));
     }
 
     let case_insensitive = wants_case_insensitive(
@@ -126,7 +126,7 @@ fn run_search(cli: &Cli) -> Result<(), String> {
 
     let mode = search_mode(cli);
     let type_extensions = resolve_types(&cli.types)?;
-    let builder = build_walker(&root, &cli.globs, cli.hidden, cli.no_ignore, cli.follow)?;
+    let builder = build_walker(&roots, &cli.globs, cli.hidden, cli.no_ignore, cli.follow)?;
 
     let max_results = cli
         .max_results
