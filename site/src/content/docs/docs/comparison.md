@@ -3,7 +3,7 @@ title: Comparison & When to Use ripseek
 description: How ripseek relates to ripgrep, VS Code and Cursor search, IntelliJ IDEA project indexes and PSI, agent-first IDEs like Antigravity, and IDE-based AI agents — and when each tool is the right choice.
 ---
 
-`ripseek` is not an editor, an IDE index, or a replacement for `ripgrep`. It is a standalone CLI that packages a search engine and four agent-loop subcommands (`map`, `read`, `edit`, `err`) behind one deterministic, zero-config interface. This page explains what existing tools do well, where their architectures differ, and how `ripseek` complements them.
+`ripseek` is not an editor or full language-server replacement for `ripgrep` or IntelliJ PSI. It is a standalone Rust binary that packages parallel multi-path search (`--shape`, `--dedup`), tree-sitter outlines and exact symbol lookup (`map`, `sym`), an optional zero-copy call-graph index and Heat Kernel context packer (`index`, `impact`, `pack`), delta/window `read`, checkpointed/hooked `edit` + `undo`, scoped `memory`, compact git wrappers (`diff`, `blame`), `err`, `report`, and an optional warm `stdio` MCP server (`serve --mcp`). This page explains what existing tools do well, where their architectures differ, and how `ripseek` complements them.
 
 ## Different layers, not competitors
 
@@ -21,7 +21,7 @@ These layers complement each other. You can use `ripseek` inside VS Code's or Cu
 
 `ripgrep` (`rg`) is a mature, extremely fast general-purpose recursive search tool written in Rust. It uses parallel traversal, SIMD-friendly literal/regex engines, ignore-aware walking, rich regex/multiline features, and JSON output. For classical code search, it is an excellent default and `ripseek` does **not** claim raw-search superiority over it.
 
-`ripseek` differs by integrating the surrounding agent-loop primitives (`map`, `read`, `edit`, `err`) into the same small binary and by making budget-oriented defaults first-class: agent output with a 100-result cap and match-centered truncation of lines over 200 characters, a `--max-tokens` budget that signals workers to stop, `--max-count`/`--max-results` caps, `--outline`, a tree-sitter structure map, atomic validated batch edits, and compiler-error condensing. If you only need classic grep-style search with the broadest regex feature set, `ripgrep` is a great choice; if you want one tool for the whole agent loop with compact, bounded output, `ripseek` is built for that.
+`ripseek` differs by integrating the surrounding agent-loop primitives (`map`, `sym`, `index`, `impact`, `pack`, `read`, `edit`, `undo`, `memory`, `diff`, `blame`, `err`, `report`, and `serve --mcp`) into one native binary and by making budget-oriented defaults first-class: agent output with a 100-result cap and match-centered truncation of lines over 200 characters, `--shape` and `--dedup` noise reduction, a `--max-tokens` budget that signals workers to stop, QUBO/Heat Kernel context packing, atomic checkpointed batch edits, and compiler-error condensing. If you only need classic grep-style search with the broadest regex feature set, `ripgrep` is a great choice; if you want one tool for the whole agent loop with compact, bounded output, `ripseek` is built for that.
 
 ### VS Code
 
@@ -55,15 +55,15 @@ That architecture is powerful, but the agent's search/read/edit behavior is ulti
 | --- | --- | --- | --- | --- | --- |
 | Primary form | Standalone single binary | Standalone CLI | Editor + AI layer (Cursor adds indexing) | IDE with project model | Agent-first IDE / orchestration |
 | Workspace text search | Parallel ignore-aware bytes regex/literal, smart-case | Parallel ignore-aware; very mature regex/multiline | ripgrep-backed UI search | Text search + indexed search | Editor search + agent tool calls |
-| Semantic understanding | Outline-level tree-sitter map (6 grammar variants); no reference resolution | None (text/regex only) | LSP extensions; Cursor adds AI retrieval | Deep PSI project model, stub/symbol indexes, type/reference resolution | AI retrieval/orchestration; editor language services |
-| Structured outline | `map` (imports, types, signatures; bodies stripped) | No dedicated outline command | Symbol navigation via LSP; Quick Open | Structure view, Go to Symbol, PSI | Agent summaries/editor outline via tools |
-| Bounded agent output | `-a`, `-m`, `--max-count`, `--max-tokens`, 200-char match window | Flags for max count/files, context, JSON; no token budget | UI pagination/collapsing; agent-specific truncation | UI views; agent-specific limits | Agent-specific context management |
-| JSONL for tooling | `--json` for search/map/read; schemas documented | JSON output available | Internal/API/extensions | IDE APIs, not CLI JSONL | Tool-specific schemas |
-| Batch line reads | `read` multiple files/ranges in one call | Manual via other tools | Open files/peek; agent tool calls | Editor tabs; agent tool calls | Agent read tools |
-| Validated batch edit | `edit` JSON batch: unique-match validation, atomic temp-file replace, diff, syntax warnings | No edit workflow (prints matches only) | Interactive replace; Cursor/AI apply edits | Safe semantic refactorings, inspections | Agent-applied edits with product-specific review |
-| Build/test error condensing | `err` wrapper: strip ANSI/noise, dedupe actionable anchors, preserve exit code | No | Integrated terminal/tasks; agent parses output | Build output tool window, inspections | Agent runs commands and summarizes |
-| Headless / CI / containers | Yes, no runtime or config | Yes | Editor app required for full experience | IDE/index required | Product/agent stack required |
-| Offline & config-free | Yes (flags + files on disk) | Yes | Extensions/settings sync may exist | Yes locally; index/config state | Cloud models/services typically involved |
+| Semantic understanding | Tree-sitter outlines (`map`, `sym`), `--shape` context, and an optional syntax-level CSR call-graph index (`.ripseek/index.bin` for `impact` & `pack`); no compiler type inference | None (text/regex only) | LSP extensions; Cursor adds AI retrieval | Deep PSI project model, stub/symbol indexes, type/reference resolution | AI retrieval/orchestration; editor language services |
+| Structured outline | `map`, `sym`, and `pack` (imports, types, signatures, and budgeted snippets) | No dedicated outline command | Symbol navigation via LSP; Quick Open | Structure view, Go to Symbol, PSI | Agent summaries/editor outline via tools |
+| Bounded agent output | `-a`, `-m`, `--max-count`, `--max-tokens`, `--shape`, `--dedup`, `pack`, 200-char match window | Flags for max count/files, context, JSON; no token budget | UI pagination/collapsing; agent-specific truncation | UI views; agent-specific limits | Agent-specific context management |
+| JSONL for tooling | `--json` across `search`, `map`, `sym`, `read`, `blame`, `index`, `impact`, `pack`, `memory`, `report` | JSON output available | Internal/API/extensions | IDE APIs, not CLI JSONL | Tool-specific schemas |
+| Batch & delta reads | `read` slices, `--skip`/`--limit`/`--lines`, and `--session`/`--delta` unchanged stubs | Manual via other tools | Open files/peek; agent tool calls | Editor tabs; agent tool calls | Agent read tools |
+| Validated batch edit | `edit` JSON batch: unique-match validation, `.ripseek/undo` checkpoints, `.ripseek/hooks.json` pre/post hooks, atomic rename, diff, syntax warnings | No edit workflow (prints matches only) | Interactive replace; Cursor/AI apply edits | Safe semantic refactorings, inspections | Agent-applied edits with product-specific review |
+| Build/test & git context | `err` error condenser plus compact `diff` and `blame` wrappers | No | Integrated terminal/git UI | Build output tool window, git tools | Agent shell/git tools |
+| Headless / CI / MCP | Single binary CLI + warm local `stdio` MCP (`serve --mcp`, 13 tools) | Yes (CLI) | Editor app required for full experience | IDE/index required | Product/agent stack required |
+| Offline & workspace state | 100% offline; zero-config to start, with optional `.ripseek/` index/facts/hooks/sessions/undo | Yes | Extensions/settings sync may exist | Yes locally; index/config state | Cloud models/services typically involved |
 | Semantic refactoring | No (literal, uniqueness-enforced edits) | No | Via LSP extensions | Yes (deep, type-aware) | Via agent + tools |
 | Interactive UI & debugging | No | No | Yes | Yes | Yes |
 
@@ -116,10 +116,10 @@ IDEs and their project indexes are usually absent in CI runners, containers, and
 
 ## Honest limitations
 
-- **`ripseek map` is an outline, not an index.** It extracts declarations with tree-sitter for Rust, Java, Python, TypeScript/TSX, and JavaScript, and reports text/config files without parsing. It does not resolve types, references, imports across files, inheritance, or call graphs, and it is not a language server.
-- **`ripseek edit` is a literal, uniqueness-enforced replacement workflow.** It is not a regex editor or semantic refactoring engine. Use IDE refactorings when a change requires type-awareness.
+- **`map` and `.ripseek/index.bin` are syntax-level, not a compiler or LSP.** Tree-sitter extracts declarations, imports, and heuristic call edges for Rust, Java, Python, TypeScript/TSX, and JavaScript. `index`, `impact`, and `pack` provide fast blast-radius and relevance scoring without starting an IDE, but they do not perform full compiler type inference or resolve dynamic runtime dispatch.
+- **`ripseek edit` is a literal, uniqueness-enforced replacement workflow.** It provides automatic undo checkpoints and optional hooks, not regex or semantic refactoring. Use IDE refactorings when a change requires type-awareness.
 - **`ripseek err` is heuristic.** It recognizes common compiler/runtime anchors and filters common build/download noise; unusual tool output falls back to cleaned filtered output. `--warnings` retains warning blocks.
-- **Raw-search performance:** `ripgrep` remains the benchmark for general-purpose search and has a broader feature surface; `ripseek` focuses on compact agent output, budgets, and the surrounding five-command loop. Benchmark claims on this site compare `ripseek` to OS built-ins on a defined corpus, not to `ripgrep` or IDEs.
-- **No watch mode, live index, UI, or server.** `ripseek` runs once per invocation and exits. That is what makes it composable and predictable in agent shells and CI.
+- **Raw-search performance:** `ripgrep` remains the benchmark for general-purpose search and has a broader feature surface; `ripseek` focuses on compact agent output, budgets, call-graph packing, and the surrounding coding loop. Benchmark claims on this site compare `ripseek` to OS built-ins on a defined corpus, not to `ripgrep` or IDEs.
+- **On-demand index and `stdio`-only MCP:** `ripseek` has no background file watcher, GUI, or network/HTTP server. `ripseek index` rebuilds incrementally via SHA-256 on demand, and `ripseek serve --mcp` runs strictly over local `stdio` for a single workspace root.
 
 For practical comparisons with the built-in OS tools and the measured mixed-corpus numbers, see [Benchmarks](/benchmarks/) and [BENCHMARKS.md](https://github.com/vinit-s-shinde/ripseek/blob/main/BENCHMARKS.md). For task recipes, see [Recipes & Workflows](/docs/recipes/); for architecture trade-offs, see [Design Decisions](/docs/design-decisions/).

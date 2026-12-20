@@ -1,28 +1,32 @@
 ---
 title: Project Status & Roadmap
-description: Current ripseek v1.0.0 status — verified features, test and security posture, measured Windows benchmarks, pending macOS/Linux CI rows, known limitations, and roadmap.
+description: Current ripseek status — verified features including the warm MCP server, test and security posture, measured Windows benchmarks, pending macOS/Linux CI rows, known limitations, and roadmap.
 ---
 
-**Current release:** v1.0.0 (2026-12-16) — the 5-in-1 AI coding toolkit.  
-**Status page updated:** 2026-12-17.
+**Latest published release:** v1.1.0 (2026-12-20) — Warm MCP server, call-graph index, blast-radius/context packing, symbol/git helpers, undo checkpoints, hooks, scoped facts, and safe bug-report drafts.
 
-`ripseek` is usable today on Windows, macOS, and Linux from a release binary or Cargo build. The core search engine, all four subcommands, the test suite, the security checks, and the documentation site are in place. The main open verification item is cross-platform benchmark measurement: Windows has a full mixed-corpus run, while macOS and Linux rows stay explicitly pending until the benchmark workflow runs.
+**Status page updated:** 2026-12-20.
+
+`ripseek` is usable today on Windows, macOS, and Linux from a release binary or Cargo build. The core search engine, the full subcommand set (including `index`, `impact`, `pack`, `map`, `read`, `edit`, `undo`, `memory`, `err`, `sym`, `report`, `diff`, `blame`, `setup`, and `serve --mcp`), the test suite, the security checks, and the documentation site are in place. The main open verification item is cross-platform benchmark measurement: Windows has a full mixed-corpus run, while macOS and Linux rows stay explicitly pending until the benchmark workflow runs.
 
 ## Status at a glance
 
 | Area | Status | Details |
 | --- | --- | --- |
-| Core search | Stable | Parallel ignore-aware traversal, byte regex/literal engines, smart-case, all output modes, filters, caps, JSONL, stats |
-| `ripseek map` | Stable | Tree-sitter outlines for Rust, Java, Python, TypeScript/TSX, and JavaScript/JSX; text/config reporting; `--json` |
-| `ripseek read` | Stable | Batch files/ranges, mmap + lazy line scanning, warnings/errors, JSONL |
-| `ripseek edit` | Stable | JSON batch input, unique-match validation, whitespace fallback, atomic temp-file writes, diff, syntax warnings |
-| `ripseek err` | Stable | Command wrapper, ANSI/noise filtering, error grouping, warning toggle, exit-code passthrough |
-| Tests | Passing | 125 tests (66 unit + 59 integration); `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test` clean |
+| Core search | Stable | Parallel ignore-aware traversal, byte regex/literal engines, smart-case, all output modes, filters, caps, JSONL, stats, `--outline`/`--shape`/`--dedup` |
+| `ripseek map` / `sym` | Stable | Tree-sitter outlines for Rust, Java, Python, TypeScript/TSX, and JavaScript/JSX; text/config reporting; exact symbol extraction; `--json`/`--signature-only` |
+| `ripseek read` | Stable | Batch files/ranges, mmap + lazy line scanning, warnings/errors, JSONL, `--session`/`--delta` hash stubs |
+| `ripseek edit` / `undo` | Stable | JSON batch input, unique-match validation, whitespace fallback, atomic temp-file writes, diff, syntax warnings, checkpoints, opt-in hooks, and checkpoint restore |
+| `ripseek index` / `impact` / `pack` | Stable | Validated incremental `rkyv`/`mmap` index, blast-radius and contract analysis, `hk-relax` diffusion, token-budgeted context packing |
+| `ripseek err` / `report` / `diff` / `blame` | Stable | Command wrapper with condensed errors, redacted bug-report drafts, and compact read-only git diff/blame |
+| `ripseek memory` / `setup` / hooks | Stable | Scoped repository facts, managed AI-agent instruction setup, and opt-in `.ripseek/hooks.json` pre/post edit hooks |
+| `ripseek serve --mcp` | Implemented on main | Warm `stdio` MCP server with 13 typed tools, confined workspace paths, tool-level error split, and lazy validated index cache |
+| Tests | Passing | 170 unit tests + 129 integration tests (including 6 MCP `stdio` tests); `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test --all-targets` clean |
 | Benchmarks | Partial coverage | Mixed-corpus Windows run published; macOS and Linux pending the 3-OS GitHub Actions workflow |
 | Documentation | Built & verified | Astro + Starlight docs site build with guides, reference, benchmarks, and release pages |
-| Security checks | Configured in CI | Weekly `cargo audit`, strict Clippy, and static scan (no network/build scripts, `unsafe` allowlist, Trojan Source, secrets); local fmt/Clippy/tests pass |
-| Release assets | Windows + macOS | Tagged releases attach `ripseek.exe` and `ripseek-macos`; Linux builds from source today |
-| Configuration / network | None | Offline, config-free, no telemetry or daemons |
+| Security checks | Configured in CI | Weekly `cargo audit`, strict Clippy, and static scan (no network/build scripts, `unsafe` allowlist including reviewed `rkyv::access_unchecked`, `tokio` restricted to `src/mcp/`, Trojan Source, secrets); local fmt/Clippy/tests pass |
+| Release assets | Windows + macOS + Linux | Tagged releases attach `ripseek.exe`, `ripseek-macos`, and `ripseek-linux` (v1.0.1+) plus install scripts and `cargo binstall` metadata |
+| Configuration / network | Zero required config | Offline, no telemetry or background daemons; zero required config, with optional `.ripseek/` state (`index.bin`, `hooks.json`, `facts.json`, `sessions/`, `undo/`) and the lazy in-memory index cache inside `serve --mcp` |
 
 ## Benchmark coverage
 
@@ -57,11 +61,13 @@ See [Benchmarks](/benchmarks/) for the full tables and methodology, and [BENCHMA
 
 ## Implemented features
 
-- **Search:** regex and fixed-string matching, smart-case, `-e` extension and repeatable `-t` language presets, globs, hidden/ignore/symlink overrides, `--follow`, `--max-filesize`, `--max-count`, `--max-results`, `--sort`, `--outline`, `--agent`, `--max-tokens`, `--json`, `--stats`, context lines, file-name search, files-with-matches, files-without-match, and per-file counts.
-- **Map:** parallel tree-sitter symbol extraction with bodies stripped, import/class/interface/struct/enum/trait/impl/function/method kinds, text/config reporting (`supported: false`), hard-skipped dependency/build directories, size cap, prioritization, `--max-lines`, and JSONL.
-- **Read:** batch targets and 1-indexed inclusive ranges, single-line reads, Windows drive-path handling, memory-mapped reads with buffered fallback, lazy line scanning, clamped-range warnings, partial-output error semantics, and JSONL.
-- **Edit:** JSON array input via `--stdin` or `--patch-file`, canonical path grouping, exact-match uniqueness, whitespace fallback, aggregated conflict reporting, all-or-nothing validation, tree-sitter syntax warnings, same-directory temp-file staging with flush/sync/permissions, rename commit, and unified diff with bounded LCS fallback.
-- **Err:** explicit command after `--`, child stdin null, concurrent stdout/stderr capture, byte-level ANSI stripping, progress/noise filtering, warning-block removal (overridable with `--warnings`), actionable error anchors with two context lines, deduplication, fallback cleaned output, and exit-code passthrough.
+- **Search:** regex and fixed-string matching, smart-case, `-e` extension and repeatable `-t` language presets, globs, hidden/ignore/symlink overrides, `--follow`, `--max-filesize`, `--max-count`, `--max-results`, `--sort`, `--outline`, `--shape`, `--dedup`, `--agent`, `--max-tokens`, `--json`, `--stats`, context lines, file-name search, files-with-matches, files-without-match, and per-file counts.
+- **Map & symbols:** parallel tree-sitter symbol extraction with bodies stripped, import/class/interface/struct/enum/trait/impl/function/method kinds, text/config reporting (`supported: false`), hard-skipped dependency/build directories, size cap, prioritization, `--max-lines`, and JSONL; `ripseek sym` extracts one exact symbol definition (or `--signature-only`) with ambiguity handling.
+- **Read:** batch targets and 1-indexed inclusive ranges, single-line reads, Windows drive-path handling, memory-mapped reads with buffered fallback, lazy line scanning, clamped-range warnings, partial-output error semantics, and JSONL; optional `--session`/`--delta` state emits `unchanged @hash` stubs for repeated reads.
+- **Edit, undo, and hooks:** JSON array input via `--stdin` or `--patch-file`, canonical path grouping, exact-match uniqueness, whitespace fallback, aggregated conflict reporting, all-or-nothing validation, tree-sitter syntax warnings, same-directory temp-file staging with flush/sync/permissions, rename commit, unified diff with bounded LCS fallback, automatic undo checkpoints, `undo` list/preview/restore, and opt-in pre/post hooks from `.ripseek/hooks.json` with rollback support.
+- **Index, impact, and pack:** incremental `rkyv`/`mmap` binary index with magic/version/SHA-256 header, safe `bytecheck` + semantic validation, atomic writes, `--stats`, and `--check`; `impact` blast-radius, test, and contract analysis over CSR edges with bounded `hk-relax` diffusion; `pack` token-budgeted context selection with strict token caps and JSONL.
+- **Err, report, diff, blame, memory, setup:** explicit command wrapper after `--` with byte-level ANSI stripping, noise/warning filtering, deduplicated error anchors, and exit-code passthrough; redacted read-only bug-report drafts (`report`); read-only `git diff`/`git blame` wrappers; scoped repository facts (`memory`); safe marker-wrapped AI-agent instruction setup (`setup`).
+- **Native MCP server:** `ripseek serve --mcp [--root PATH]` exposes 13 typed tools over newline-delimited JSON-RPC `stdio` using `rmcp`, bridges `tokio` transport to a dedicated `rayon` CPU pool via oneshot channels, confines every tool path to the canonical workspace root, separates tool-level errors from protocol errors, captures diagnostics/warnings out of process stdout/stderr, and lazily caches one validated index mapping per workspace.
 - **Documentation & tooling:** shared benchmark JSON with typed site wrapper, generated `BENCHMARKS.md`, release data/pages, documentation site, cross-platform benchmark harness (`run`/`merge`), Criterion benches, and three GitHub Actions workflows.
 
 ## Roadmap
@@ -71,7 +77,7 @@ The items below come from the project roadmap. They are directions, not guarante
 | Item | Status | Notes |
 | --- | --- | --- |
 | Publish macOS and Linux mixed-corpus rows | Ready for CI | Workflow matrix, merge job, and auto-commit are in place; results must come from real runs |
-| Prebuilt Linux binaries and checksums | Planned | v1.0.0 tags attach Windows/macOS assets; Linux currently builds from source |
+| Prebuilt checksums and additional architectures | Planned | v1.0.1 tags attach Windows/macOS/Linux x64 assets; checksums and other architectures are not yet published |
 | Optional per-file memory cap | Exploring | Protects against pathological single files after the global size filter |
 | Additional encodings (UTF-16) behind opt-in flag | Exploring | Default remains UTF-8/byte-oriented for speed and safety |
 | Symlink cycle diagnostics and traversal-boundary controls | Exploring | `--follow` exists; current behavior relies on walker loop detection |
@@ -87,8 +93,9 @@ The items below come from the project roadmap. They are directions, not guarante
 - **Err is heuristic:** it targets common compiler/runtime/test output formats; `stdin` is null so interactive commands will not work.
 - **Sorting trades concurrency for determinism:** `--sort` is single-threaded, and token budgets cannot stop scanning early under `--sort`.
 - **Token budgets are estimates:** roughly four characters per token, counted on complete records; records are never split.
-- **Mmap assumptions:** memory-mapped scans assume files are not concurrently truncated or rewritten.
-- **Status page & docs scope:** documentation describes v1.0.0 behavior on Windows/macOS/Linux shells; macOS/Linux benchmark numbers are not yet published.
+- **MCP is stdio-only and single-root:** `serve --mcp` serves one canonical `--root` per process over newline-delimited JSON-RPC `stdio`, exposes 13 tools (`err` and `setup` omitted), rejects path escapes, and never auto-builds `.ripseek/index.bin` for `impact`/`pack` (call `index` first). There is no HTTP/SSE transport, resources, or prompts support.
+- **Mmap assumptions:** memory-mapped scans assume files are not concurrently truncated or rewritten; the same stable-file caveat applies to the cached `.ripseek/index.bin` mapping in a running MCP server.
+- **Status page & docs scope:** documentation describes current `main` behavior on Windows/macOS/Linux shells; macOS/Linux benchmark numbers are not yet published.
 
 See [Troubleshooting & FAQ](/docs/troubleshooting/), [Design Decisions](/docs/design-decisions/), and the README limitations section for details.
 
@@ -98,4 +105,4 @@ See [Troubleshooting & FAQ](/docs/troubleshooting/), [Design Decisions](/docs/de
 - **Report issues with context:** include `ripseek --version`, OS/shell, exact command, stdout/stderr, and exit code. See [Troubleshooting & FAQ](/docs/troubleshooting/) first.
 - **Contribute code, tests, or docs:** see [Contributing & Development](/docs/contributing/) for local checks, test layout, site build steps, and the PR checklist.
 - **Review security-sensitive changes:** see [Security & Trust Model](/docs/security/) for the offline design, `edit` write lifecycle, `err` child-process contract, and CI checks.
-- **Check release history:** [Releases & Changelog](/docs/releases/), [/releases/](/releases/), and the individual release pages for v1.0.0 and v0.1.0.
+- **Check release history:** [Releases & Changelog](/docs/releases/), [/releases/](/releases/), and the individual release pages for v1.0.1, v1.0.0, and v0.1.0.

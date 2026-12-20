@@ -1,0 +1,188 @@
+---
+title: err, diff & blame
+description: Condense noisy build/test output with `err`, compact git diff/blame views, Windows `.cmd` shims, exit-code passthrough, and JSONL blame output.
+---
+
+import { Tabs, TabItem } from '@astrojs/starlight/components';
+
+# `ripseek err`, `ripseek diff`, & `ripseek blame`
+
+`ripseek err [--warnings] -- <COMMAND>...` runs a command and condenses its output to actionable errors while preserving its exit code. `ripseek diff [PATH] [--staged] [--stat]` shows a compact summary of uncommitted git changes. `ripseek blame <PATH>[:START-END] [--json]` shows compact line ownership from git blame.
+
+**`err` purpose:** Turn noisy compiler/test/build output into deduplicated, anchored error groups with two lines of context.
+
+**`diff` purpose:** Read-only compact git diff wrapper — changed lines only, optional staged/stat views.
+
+**`blame` purpose:** Compact git blame for a file or 1-indexed line range, with timezone-adjusted dates and optional JSONL.
+
+**Aliases:** none for `err`, `diff`, or `blame`.
+
+## `ripseek err [--warnings] -- <COMMAND>...`
+
+### Syntax
+
+```
+ripseek err [--warnings] -- <COMMAND>...
+```
+
+| Flag | Description |
+| --- | --- |
+| `--warnings` | Include warning blocks in the filtered output and treat warning lines as anchors. |
+| `-- <COMMAND>...` | Command and arguments to run (required, trailing var-arg; place after `--`). |
+
+
+### Quick-start recipes
+
+<Tabs>
+<TabItem label="PowerShell">
+
+```powershell
+# Rust
+ripseek err -- cargo check --all-targets
+ripseek err -- cargo test --no-run
+ripseek err --warnings -- cargo clippy --all-targets
+
+# Node (Windows needs the .cmd shim)
+ripseek err -- npm.cmd run build
+ripseek err --warnings -- npm.cmd test
+```
+
+</TabItem>
+<TabItem label="bash / zsh">
+
+```bash
+# Rust
+ripseek err -- cargo check --all-targets
+ripseek err -- cargo test --no-run
+ripseek err --warnings -- cargo clippy --all-targets
+
+# Java
+ripseek err -- mvn test
+ripseek err -- gradle build
+
+# Node
+ripseek err -- npm run build
+ripseek err --warnings -- npm test
+```
+
+</TabItem>
+</Tabs>
+
+### Filtering behavior
+
+- Runs the child with `stdin` set to null, captures stdout and stderr concurrently, merges both streams in arrival order, and decodes lossily as UTF-8.
+- Strips ANSI CSI sequences and OSC strings; removes carriage-return progress redraws (keeps the text after the last `\r` on each line); trims trailing whitespace.
+- Removes progress bars, percentage lines, spinner characters, and build/download noise (`compiling`, `checking`, `building`, `linking`, `finished`, `downloading`, `fetching`, `extracting`, `unpacking`, `resolving`, `updating`, `installing`, `running`, and similar).
+- Unless `--warnings` is passed, removes `warning`/`warn` (and `npm warning`/`npm warn`) blocks including indented continuation lines (`-->`, `N |`, `|`, `=`, `--`, `^`, `note:`, `help:`).
+- Recognizes actionable anchors: `error[E...]`, `^error` (word boundary or `:`), `\bERROR\b`, `\bTS####\b` (3–5 digits), `Exception`, and `file:line` / `file:line:col` (including Windows drive paths). With `--warnings`, warning lines are anchors too.
+- Deduplicates identical anchor lines and consecutive identical lines, groups each anchor with two lines of context, merges overlapping or adjacent ranges, deduplicates identical groups, and prints groups separated by one blank line to stdout.
+- If no anchors are recognized, prints the filtered, deduplicated output instead.
+
+### Before vs After: noisy build output vs condensed errors
+
+**Before** — raw `cargo check` output flooding the terminal:
+
+```text
+   Compiling ripseek v1.1.0 (/workspace)
+   Checking ripseek v1.1.0 (/workspace)
+   Finished dev profile [unoptimized + debuginfo] in 2.34s
+warning: unused variable `x`
+  --> src/lib.rs:42:12
+   |
+42 |     let x = 1;
+   |           ^ help: consider prefixing with an underscore
+   |
+   = note: `#[allow(unused_variables)]` on may help
+
+error[E0308]: mismatched types
+  --> src/lib.rs:10:5
+   |
+10 |     let y: u32 = "not a number";
+   |                    ^^^^^^^^^^^^ expected `u32`, found `&str`
+
+   Compiling ripseek v1.1.0 (/workspace)
+   Checking ripseek v1.1.0 (/workspace)
+error[E0308]: mismatched types
+  --> src/lib.rs:10:5
+   |
+10 |     let y: u32 = "not a number";
+   |                    ^^^^^^^^^^^^ expected `u32`, found `&str`
+```
+
+**After** — `ripseek err -- cargo check --all-targets`:
+
+```text
+error[E0308]: mismatched types
+  --> src/lib.rs:10:5
+   |
+10 |     let y: u32 = "not a number";
+   |                    ^^^^^^^^^^^^ expected `u32`, found `&str`
+```
+
+Progress lines, the `Finished` banner, and the non-actionable `warning` block are stripped; the duplicate `error[E0308]` block is deduplicated; one actionable anchor with two lines of context remains.
+
+### Exit codes for `err`
+
+- Returns the wrapped command's exit code reported by the OS (on Windows, a full process exit code rather than only `0`–`255`; on Unix, a signal termination maps to `128 + signal` — for example `SIGKILL` → `137`).
+- Exits `2` if the command cannot be spawned (missing binary, permission denied) or the command list is empty.
+- Output may be empty (for example a completely quiet successful command or noise-only output); stdout is still empty and the child's exit code is returned.
+
+## `ripseek diff [PATH]`
+
+### Syntax
+
+```
+ripseek diff [PATH] [--staged] [--stat]
+```
+
+| Flag | Description |
+| --- | --- |
+| `[PATH]` | Optional file or directory to limit the diff. |
+| `--staged` | Show staged changes instead of unstaged working tree changes. |
+| `--stat` | Show compact per-file change counts only. |
+
+
+Read-only compact git diff wrapper (`git diff --no-color --no-ext-diff --no-textconv` with `GIT_PAGER=cat` and `GIT_TERMINAL_PROMPT=0`). Emits per-file `path (+A -D)` headers, `@@` hunk headers, and changed `-`/`+` lines only (stripped of noisy unchanged context lines). `--staged` adds `--cached`; `--stat` summarizes additions/deletions per file and totals (`(binary)` for binary files). Empty diffs print nothing and exit `0`; missing `git`, non-repo roots, or git errors exit `2`.
+
+## `ripseek blame <PATH>[:START-END]`
+
+### Syntax
+
+```
+ripseek blame <PATH>[:START-END] [--json]
+```
+
+| Flag | Description |
+| --- | --- |
+| `<PATH>[:START-END]` | File path, optionally with a 1-indexed inclusive `:LINE` or `:START-END` range. |
+| `--json` | Emit newline-delimited JSON records. |
+
+
+Read-only compact git blame wrapper for a file or 1-indexed inclusive `:LINE` / `:START-END` slice. Runs `git blame --line-porcelain` and adjusts commit timestamps by author timezone. Human output prints `SHORT_SHA(7) YYYY-MM-DD Author path:line: text`; `--json` emits `{"type":"blame","path","line","sha","author","date","text"}` JSONL (`date` uses `YYYY-MM-DD` adjusted by the author's timezone).
+
+## Warnings, error cases & exit codes
+
+- `err`: exit `2` on spawn failure or empty command; otherwise the wrapped command's exit code (Unix signals map to `128 + signal`).
+- `diff` / `blame`: exit `0` on success; exit `2` on missing `git`, non-repo root, or git errors.
+- `err` runs the command you explicitly pass after `--`; that child command may write build outputs. `err` itself never modifies project files.
+
+## When to use this vs...
+
+| Task | Use | Why |
+| --- | --- | --- |
+| Condense compiler/test output | `err -- <command>` | Actionable anchors + context, exit-code passthrough. |
+| Review uncommitted changes | `diff [--staged] [--stat]` | Changed lines only, compact headers. |
+| See who last touched a line range | `blame <PATH>[:START-END]` | Timezone-adjusted dates, optional JSONL. |
+| Assess blast radius before editing | `impact <SYMBOL>` | Requires `.ripseek/index.bin`; see <a href="/docs/commands/index/">index, impact & pack</a>. |
+| Apply validated edits then verify | `edit` → `err -- cargo test` | See <a href="/docs/commands/edit/">edit & undo</a>. |
+
+
+`err`, `diff`, and `blame`: `err` is **CLI-only** and not exposed over MCP. `diff` and `blame` are exposed over MCP as the `diff` and `blame` tools.
+
+## Related pages
+
+- [search](/docs/commands/search/) — locate failing code before wrapping the build in `err`
+- [edit & undo](/docs/commands/edit/) — apply edits, then verify with `err`
+- [index, impact & pack](/docs/commands/index/) — blast radius for symbols
+- [memory, setup & report](/docs/commands/memory-setup-report/) — scoped facts and redacted bug reports
+- [JSON Output & Tooling Schemas](/docs/json-schemas/) — blame JSONL field definitions

@@ -1,0 +1,207 @@
+---
+title: read
+description: Batch file and line-range reads with `--skip`/`--limit`/`--lines` windows, `--session`/`--delta` unchanged stubs, automatic `.ripseek/facts.json` attachment, and JSONL output.
+---
+
+import { Tabs, TabItem } from '@astrojs/starlight/components';
+
+# `ripseek read`
+
+`ripseek read <TARGETS>... [--skip N] [--limit N] [--lines START-END] [--json] [--session <ID>] [--delta]` reads files, line windows, and inclusive 1-indexed line ranges in a single invocation, with optional delta caching across session reads.
+
+**Purpose:** Read only the slices you need — whole files, single lines, or `START-END` / `START..END` ranges — across multiple targets in one call, with unchanged-stub deduplication and scoped facts.
+
+**Aliases:** none for `read`.
+
+## Syntax
+
+```
+ripseek read <TARGETS>... [--skip N] [--limit N] [--lines START-END] [--json] [--session <ID>] [--delta]
+```
+
+| Flag | Aliases | Conflicts with | Description |
+| --- | --- | --- | --- |
+| `<TARGETS>...` | — | — | One or more targets (`path`, `path:LINE`, `path:START-END`, `path:START..END`). Required. |
+| `--skip <N>` | `--offset` | `--lines`, inline target ranges | Skip the first `N` lines (0-indexed). |
+| `--limit <N>` | `--first` | `--lines`, inline target ranges | Read at most `N` lines. |
+| `--lines <RANGE>` | — | `--skip`, `--limit` | Inclusive 1-indexed range (`START-END`, `START..END`, or single `LINE`). |
+| `--json` | — | — | Emit newline-delimited JSON line records (`line`, `unchanged`, `fact`). |
+| `--session <ID>` | — | — | Track read ranges under `.ripseek/sessions/<ID>.json`; emit `@<short_hash>` unchanged stubs. |
+| `--delta` | — | — | Delta reads using session ID `default` when `--session` is omitted. |
+
+
+## Quick-start recipes
+
+<Tabs>
+<TabItem label="PowerShell">
+
+```powershell
+# Whole files and inclusive 1-indexed ranges in one call
+ripseek read src/main.rs:1-40 src/lib.rs:200-260 Cargo.toml
+
+# Single line
+ripseek read CHANGELOG.md:12
+
+# Line window with --skip / --limit
+ripseek read src/lib.rs --skip 100 --limit 50
+
+# Delta-read within a named session
+ripseek read src/lib.rs:1-120 --session task-1
+
+# Delta-read with the default session
+ripseek read --delta src/lib.rs:1-120
+
+# Windows drive path with range
+ripseek read "C:\work\app\main.rs:2-4"
+
+# JSONL for wrappers
+ripseek read --json src/main.rs:8-20 src/lib.rs:1
+```
+
+</TabItem>
+<TabItem label="bash / zsh">
+
+```bash
+# Whole files and inclusive 1-indexed ranges in one call
+ripseek read src/main.rs:1-40 src/lib.rs:200..260 Cargo.toml
+
+# Single line
+ripseek read CHANGELOG.md:12
+
+# Line window with --skip / --limit
+ripseek read src/lib.rs --skip 100 --limit 50
+
+# Delta-read within a named session
+ripseek read src/lib.rs:1-120 --session task-1
+
+# Delta-read with the default session
+ripseek read --delta src/lib.rs:1-120
+
+# JSONL for wrappers
+ripseek read --json src/main.rs:8-20 src/lib.rs:1
+```
+
+</TabItem>
+</Tabs>
+
+## Target grammar
+
+Targets are parsed by looking at the **last** `:` in each argument. The suffix is treated as a range only if it is non-empty and contains only ASCII digits and `-` or `..` (plus single line numbers).
+
+| Target | Meaning |
+| --- | --- |
+| `path` | Entire file (or filtered by `--skip`/`--limit` or `--lines`). |
+| `path:LINE` | Single 1-indexed line. |
+| `path:START-END` or `path:START..END` | Inclusive 1-indexed range with `START >= 1`, `END >= 1`, and `START <= END`. |
+| `C:\work\file.rs` | Windows drive path with no numeric suffix → whole file. |
+| `C:\work\file.rs:2-4` | Windows drive path plus range suffix. |
+
+## Output
+
+Human output prints a header with the raw target text, then lines as `LINE | TEXT`, and a `-- lines START-END of TOTAL --` footer with the file's total line count. A blank line separates multiple file blocks:
+
+```text
+== src/main.rs:1-2 ==
+1 | fn main() {
+2 |     run();
+-- lines 1-2 of 48 --
+
+== Cargo.toml ==
+1 | [package]
+-- lines 1-1 of 42 --
+```
+
+When `--session` or `--delta` detects an unchanged covered read, `read` prints `== <target> (unchanged @<short_hash>) ==`. If `.ripseek/facts.json` has scoped facts matching any read path, those facts are printed under `== facts ==`.
+
+Each selected line is decoded as lossy UTF-8; a `\r` is stripped from newline-terminated lines (CRLF). A final line without a newline keeps any trailing `\r`, matching `str::lines`.
+
+## Before vs After: targeted reads vs full-file dumps
+
+**Before** — opening and paging through whole files:
+
+```text
+# src/main.rs (48 lines total, you only needed lines 8–20)
+1 | use std::fs;
+2 | use std::path::Path;
+...
+8 | fn run() -> Result<(), String> {
+9 |     let path = Path::new(".");
+...
+20 | }
+21 | fn main() {
+...
+```
+
+**After** — `ripseek read src/main.rs:8-20`:
+
+```text
+== src/main.rs:8-20 ==
+8 | fn run() -> Result<(), String> {
+9 |     let path = Path::new(".");
+...
+20 | }
+-- lines 8-20 of 48 --
+```
+
+One call replaces multiple shell reads, avoids dumping whole files, and reports `total_lines` so you know how much remains.
+
+## Read JSONL schema (`--json`)
+
+Each stdout line is a `line` record, an `unchanged` delta stub (with `--session`/`--delta`), or an attached `fact` record from `.ripseek/facts.json`. `--json` omits `== target ==` headers and blank separators.
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `type` | `"line"` \| `"unchanged"` \| `"fact"` | Record type. |
+| `path` | string | Displayed path (`line` / `unchanged`) with the range suffix removed. |
+| `line` | number | 1-based line number (`line` records). |
+| `text` | string | Decoded line text or unchanged stub text. |
+| `total_lines` | number | Total line count in the file (`line` records). |
+| `hash` / `short_hash` | string | Full SHA-256 hex / 12-char short hash (`unchanged` records). |
+| `glob` / `fact` | string | Matched rule glob and fact text (`fact` records). |
+
+```json
+{"type":"line","path":"src/main.rs","line":1,"text":"fn main() {","total_lines":48}
+{"type":"line","path":"src/main.rs","line":2,"text":"    run();","total_lines":48}
+{"type":"unchanged","path":"src/main.rs","hash":"e3b0c44298fc...","short_hash":"e3b0c44298fc","text":"unchanged @e3b0c44298fc"}
+```
+
+## `--session` / `--delta` deep dive
+
+- `--session <ID>` tracks file hashes and read ranges in `.ripseek/sessions/<ID>.json`. IDs start with `[A-Za-z0-9_]` followed by `[A-Za-z0-9_.-]`, max 128 chars.
+- When content and range coverage are unchanged, `read` emits a compact `@<short_hash>` unchanged stub instead of re-sending the lines (`{"type":"unchanged",...}` in JSONL mode).
+- `--delta` is shorthand for `--session default`.
+- Content changes invalidate coverage automatically. Malformed session files exit `2`; malformed `.ripseek/facts.json` warns rather than failing `read`.
+
+## Automatic `.ripseek/facts.json` attachment
+
+Scoped facts stored via `ripseek memory add <GLOB> <FACT>` are matched against read paths and printed under `== facts ==` (human) or emitted as `{"type":"fact","glob":...,"fact":...}` records (JSONL). See [Workspace State (.ripseek/)](/docs/workspace-state/) and [memory, setup & report](/docs/commands/memory-setup-report/).
+
+## Warnings, error cases & exit codes
+
+- Exit `0`: all targets processed (warnings for empty files, out-of-range starts/ends, clamped ends still exit `0`).
+  - `warning: <path>: file is empty; no lines to print`
+  - `warning: <path>: start line N is beyond end of file (M lines)` — emits no lines for that target.
+  - `warning: <path>: end line N exceeds file length (M lines); clamped to M`
+- Exit `2`: invalid targets/ranges, directories, missing files, unreadable files, or malformed session files. The failing target is skipped, later targets still process, and partial output from valid targets is still written.
+- Ranges stop scanning once `END` is reached. After scanning, `END` past EOF is clamped with a warning.
+
+## When to use this vs...
+
+| Task | Use | Why |
+| --- | --- | --- |
+| Several specific line ranges in one call | `read` | Batch slices, `LINE | TEXT` rows, `total_lines` footer. |
+| Avoid re-sending unchanged files across turns | `read --session` / `--delta` | `@<short_hash>` unchanged stubs via `.ripseek/sessions/`. |
+| Attach scoped repo rules to reads | `read` + `.ripseek/facts.json` | Facts auto-attach to matching paths. |
+| Find which files contain a token first | `search -l` | List matching paths; see <a href="/docs/commands/search/">search</a>. |
+| Structure overview before reading bodies | `map` | Tree-sitter outline; see <a href="/docs/commands/map/">map & sym</a>. |
+
+
+`read` is exposed over MCP as the `read` tool.
+
+## Related pages
+
+- [search](/docs/commands/search/) — find files and matches before reading slices
+- [map & sym](/docs/commands/map/) — structural outlines and exact symbol lookup
+- [memory, setup & report](/docs/commands/memory-setup-report/) — scoped facts and sessions
+- [Workspace State (.ripseek/)](/docs/workspace-state/) — `.ripseek/sessions/` and `.ripseek/facts.json`
+- [JSON Output & Tooling Schemas](/docs/json-schemas/) — read JSONL field definitions

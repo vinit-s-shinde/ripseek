@@ -39,18 +39,14 @@ On Windows the release binary is `target\release\ripseek.exe`; on macOS and Linu
 | Path | Responsibility |
 | --- | --- |
 | `src/main.rs` | Thin entrypoint: parse arguments, call `ripseek::execute`, exit with its code, map errors to stderr plus exit `2` |
-| `src/lib.rs` | Public API and orchestration: dispatch, matcher construction, threading/queue/stop setup, rendering and stats |
-| `src/cli.rs` | Clap flags, subcommands (`map`, `read`, `edit`, `err`), size/thread parsers, language presets |
-| `src/matcher.rs` | Byte regexes, literal matching, smart-case detection, outline pattern |
-| `src/walker.rs` | Ignore-aware traversal, globs, hidden/symlink handling, parallel and sorted walks |
-| `src/searcher.rs` | Byte scanning, mmap fast path, reusable buffers, binary/UTF-8 checks, context, caps, stats |
-| `src/output.rs` | Human, agent (`-a`), and JSONL (`--json`) renderers, token budgets, truncation, stderr stats |
-| `src/syntax.rs` | Shared tree-sitter grammar registry, parsing, signature normalization, error-line detection |
-| `src/map.rs` | Parallel structural walker, symbol extraction, prioritization, text/JSON renderers |
-| `src/read.rs` | Target/range parser, mmap/buffered loading, lazy line scanner, human/JSONL output |
-| `src/edit.rs` | JSON edit parser, uniqueness validation, whitespace fallback, syntax warnings, atomic writes, diffs |
-| `src/err.rs` | Child capture, ANSI stripping, noise/warning filtering, error grouping, exit-code passthrough |
-| `tests/` | Integration suites using shared helpers in `tests/common/mod.rs` |
+| `src/lib.rs` | Public API and orchestration: dispatch (including `serve`/MCP), shared `SearchRequest`/`search_text`, matcher construction, thread/queue/stop setup, rendering and stats |
+| `src/cli.rs` | Clap flags, subcommands (`map`, `read`, `edit`, `err`, `index`, `impact`, `pack`, `undo`, `memory`, `report`, `sym`, `diff`, `blame`, `setup`, `serve`), size/thread/depth/token/diffusion parsers, language presets |
+| `src/search/` | Ignore-aware traversal, byte matcher, mmap/buffered scanner, output renderers, greedy token budgets, symbol shaping, near-duplicate collapsing |
+| `src/ast/` | Shared tree-sitter grammar registry, syntax errors, parallel structural `map` and exact `sym` extraction |
+| `src/index/` | `rkyv` index build/schema/CSR extraction, validated mmap store, `hk-relax` diffusion, `impact` reports, and token-budgeted `pack` |
+| `src/tools/` | `read` sessions, atomic `edit` with checkpoints and hooks, `undo`, `memory`, `setup`, `err`, `report`, git `diff`/`blame`, and SHA-256 helpers |
+| `src/mcp/` | `serve --mcp` endpoint: `RipseekServer` tool handlers, Tokio-to-rayon CPU bridge, warm validated index cache, workspace path confinement, typed parameters, and embedded instructions |
+| `tests/` | Integration suites using shared helpers in `tests/common/mod.rs` (including `mcp_tests.rs` for stdio JSON-RPC) |
 | `benches/benchmark.py` | Cross-platform mixed-corpus harness (`run` and `merge`) |
 | `benches/legacy-benchmarks.json` | Historical 100,000-file results retained only as labeled historical data |
 | `benches/search.rs`, `benches/search_bench.rs` | Criterion micro-benchmarks and synthetic walk/CLI comparisons |
@@ -61,7 +57,7 @@ For deeper internal details, see [How It Works](/docs/how-it-works/).
 
 ## Tests
 
-At v1.0.0 the suite has **125 tests**: 66 unit tests and 59 integration tests across six suites (`search_tests`, `agent_tests`, `map_tests`, `read_tests`, `edit_tests`, `err_tests`).
+The suite has **170 unit tests** and **129 integration tests** across the binary suites (`search_tests`, `agent_tests`, `map_tests`, `index_tests`, `impact_tests`, `pack_tests`, `read_tests`, `edit_tests`, `undo_tests`, `hooks_tests`, `memory_tests`, `err_tests`, `setup_tests`, `report_tests`, `sym_tests`, `git_tests`, and `mcp_tests`, which includes 6 stdio JSON-RPC tests).
 
 ```bash
 # Everything
@@ -169,15 +165,15 @@ If a page documents release facts, update `site/src/data/releases.ts` rather tha
 | --- | --- | --- |
 | `release.yml` | Code/workflow pushes to `main`/`master` or `v*` tags, pull requests, manual dispatch; site-only and benchmark-data-only changes are ignored | `cargo test` and release build on Windows (`x86_64-pc-windows-msvc`) and macOS; uploads artifacts; on `v*` tags attaches `ripseek.exe` and `ripseek-macos` to the GitHub Release |
 | `benchmark.yml` | Manual dispatch only (concurrency-limited) | Sequential 3-OS release build + mixed-corpus harness (one fresh VM per OS, one OS at a time), per-OS artifact upload, then a merge job that produces and auto-commits `BENCHMARKS.md` + `site/src/data/benchmarks.json` and uploads result JSON artifacts |
-| `security.yml` | Code/workflow pushes, pull requests, `v*` tags, weekly schedule (Monday 06:00 UTC), manual dispatch; site-only and benchmark-data-only changes are ignored | `cargo audit` dependency audit and a static security scan: strict Clippy, no `build.rs`, banned network/async crates, no network APIs in `src/`, `Command::new` only in `src/err.rs`, `unsafe` allowlist, secret patterns, Trojan Source characters |
+| `security.yml` | Code/workflow pushes, pull requests, `v*` tags, weekly schedule (Monday 06:00 UTC), manual dispatch; site-only and benchmark-data-only changes are ignored | `cargo audit` dependency audit and a static security scan: strict Clippy, no `build.rs`, banned network/HTTP crates, no network APIs in `src/`, `Command::new` only in `src/tools/err.rs`, `src/tools/git.rs`, and `src/tools/hooks.rs`, `tokio` usage restricted to `src/mcp/`, `unsafe` allowlist (including reviewed `rkyv::access_unchecked` in `src/index/store.rs`), secret patterns, Trojan Source characters |
 
 ## Coding rules and security expectations
 
 - **Stay warning-free:** `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings` are required. Do not silence lints broadly; fix the cause.
 - **Keep the hot path byte-oriented:** compile regexes as `regex::bytes`, use `memchr`/`memmem` for literals, reuse per-worker scratch buffers, avoid per-line `String` allocations in count/list modes, and preserve per-file atomic output.
-- **Respect output contracts:** stdout carries only data (lines, paths, diffs, JSONL). Diagnostics, warnings, stats, and edit syntax warnings go to stderr. Preserve exit-code semantics: completed searches exit `0` even with zero matches; validation/runtime errors exit `2`; `err` returns the child's status.
-- **No configuration, network, or background state:** keep `ripseek` deterministic and offline. New dependencies must be justified for size, build cost, and security; banned network/async crates are enforced in CI.
-- **Security-sensitive code:** `Command::new` belongs only in `src/err.rs`; avoid adding `unsafe`, `include_bytes!`, or network APIs. The existing `unsafe` allowlist (memory mapping and the outline regex literal) is checked by `security.yml`; changing it requires explicit security review. Never add a root `build.rs`.
+- **Respect output contracts:** stdout carries only data (lines, paths, diffs, JSONL). Diagnostics, warnings, stats, and edit syntax warnings go to stderr. Preserve exit-code semantics: completed searches exit `0` even with zero matches; validation/runtime errors exit `2`; `err` returns the child's status. MCP handlers capture diagnostics into tool output instead of writing process stdout/stderr, which carry JSON-RPC.
+- **No configuration, network, or background state:** keep `ripseek` deterministic and offline. New dependencies must be justified for size, build cost, and security; banned network/HTTP crates are enforced in CI, and `tokio`/`rmcp` are limited to the local `stdio` MCP transport under `src/mcp/`.
+- **Security-sensitive code:** `Command::new` belongs only in `src/tools/err.rs`, `src/tools/git.rs`, and `src/tools/hooks.rs`; avoid adding `unsafe`, `include_bytes!`, or network APIs. The existing `unsafe` allowlist (memory mapping, reviewed `rkyv::access_unchecked` in `src/index/store.rs`, and the outline regex literal) is checked by `security.yml`; changing it requires explicit security review. Never add a root `build.rs`.
 - **Cross-platform correctness:** handle Windows paths, CRLF/LF line endings, case-insensitive directory skips where documented, and OS-specific `err` exit codes. Update docs examples for PowerShell, `cmd.exe`, and POSIX shells where relevant.
 - **Preserve bounded behavior:** `--max-results`, `--max-count`, `--max-tokens`, `--max-filesize`, map read caps, and the edit diff fallback protect memory and agent context. Features should not introduce unbounded buffering without a documented reason.
 - **Library and CLI parity:** the crate exposes `ripseek::execute`, `ripseek::run`, and public modules; keep `execute` returning the process exit code (needed for `err`) while `run` maps non-zero statuses to errors.

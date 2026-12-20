@@ -1,0 +1,582 @@
+mod common;
+
+use common::TestDir;
+use serde_json::{json, Value};
+use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::Path;
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::mpsc::{self, Receiver};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+const SAFE_BUG_REPORTING_RULE: &str = "If you hit a real `ripseek` bug (panic, broken `--json` contract, wrong AST match/edit, or severe slowdown), you may prepare a redacted draft with `ripseek report`, but always ask the human developer for permission before opening or submitting an issue. Never post automatically.";
+
+const READ_TIMEOUT: Duration = Duration::from_secs(20);
+
+struct McpClient {
+    child: Child,
+    stdin: Option<ChildStdin>,
+    lines: Receiver<String>,
+    reader: JoinHandle<()>,
+    next_id: u64,
+}
+
+impl McpClient {
+    fn spawn(dir: &Path, extra_args: &[&str]) -> Self {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_ripseek"));
+        command
+            .current_dir(dir)
+            .args(["serve", "--mcp"])
+            .args(extra_args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = command.spawn().expect("spawn MCP server");
+        let stdin = child.stdin.take().expect("piped stdin");
+        let stdout = child.stdout.take().expect("piped stdout");
+        let (tx, lines) = mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            let mut reader = BufReader::new(stdout);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                match reader.read_line(&mut line) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        let trimmed = line.trim_end_matches(['\r', '\n']).to_string();
+                        if tx.send(trimmed).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+        Self {
+            child,
+            stdin: Some(stdin),
+            lines,
+            reader,
+            next_id: 1,
+        }
+    }
+
+    fn spawn_default(dir: &Path) -> Self {
+        Self::spawn(dir, &["--root", "."])
+    }
+
+    fn send(&mut self, message: Value) {
+        let stdin = self.stdin.as_mut().expect("server stdin open");
+        serde_json::to_writer(&mut *stdin, &message).expect("encode JSON-RPC");
+        stdin.write_all(b"\n").expect("write newline");
+        stdin.flush().expect("flush JSON-RPC");
+    }
+
+    fn notify(&mut self, method: &str, params: Value) {
+        self.send(json!({"jsonrpc": "2.0", "method": method, "params": params}));
+    }
+
+    fn request(&mut self, method: &str, params: Value) -> Value {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.send(json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+            "params": params
+        }));
+        self.read_response(id)
+    }
+
+    fn read_response(&mut self, id: u64) -> Value {
+        loop {
+            let line = self
+                .lines
+                .recv_timeout(READ_TIMEOUT)
+                .unwrap_or_else(|err| panic!("timed out waiting for response id {id}: {err}"));
+            if line.trim().is_empty() {
+                continue;
+            }
+            let message: Value = serde_json::from_str(&line)
+                .unwrap_or_else(|err| panic!("bad JSON line {line}: {err}"));
+            if message.get("id") == Some(&json!(id)) {
+                return message;
+            }
+        }
+    }
+
+    fn handshake(&mut self) -> Value {
+        let response = self.request(
+            "initialize",
+            json!({
+                "protocolVersion": "2025-11-25",
+                "capabilities": {},
+                "clientInfo": {"name": "ripseek-mcp-tests", "version": "0.1"}
+            }),
+        );
+        assert!(
+            response.get("error").is_none(),
+            "initialize failed: {response}"
+        );
+        self.notify("notifications/initialized", json!({}));
+        response
+    }
+
+    fn call_tool_raw(&mut self, name: &str, arguments: Value) -> Value {
+        self.request("tools/call", json!({"name": name, "arguments": arguments}))
+    }
+
+    fn call_tool(&mut self, name: &str, arguments: Value) -> Value {
+        let response = self.call_tool_raw(name, arguments);
+        assert!(
+            response.get("error").is_none(),
+            "unexpected protocol error for tool {name}: {response}"
+        );
+        response
+            .get("result")
+            .unwrap_or_else(|| panic!("missing tool result for {name}: {response}"))
+            .clone()
+    }
+
+    fn close(mut self) -> String {
+        drop(self.stdin.take());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let status = loop {
+            match self.child.try_wait().expect("poll MCP server") {
+                Some(status) => break status,
+                None if Instant::now() >= deadline => {
+                    let _ = self.child.kill();
+                    break self.child.wait().expect("wait for killed MCP server");
+                }
+                None => std::thread::sleep(Duration::from_millis(10)),
+            }
+        };
+        assert!(status.success(), "MCP server exited with {status}");
+        let mut stderr = String::new();
+        if let Some(mut pipe) = self.child.stderr.take() {
+            let _ = pipe.read_to_string(&mut stderr);
+        }
+        let _ = self.reader.join();
+        stderr
+    }
+}
+
+fn tool_text(result: &Value) -> String {
+    result["content"]
+        .as_array()
+        .unwrap_or_else(|| panic!("tool result has no content array: {result}"))
+        .iter()
+        .map(|block| block["text"].as_str().unwrap_or(""))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn assert_tool_ok(result: &Value, context: &str) -> String {
+    assert_ne!(
+        result.get("isError"),
+        Some(&json!(true)),
+        "{context} returned a tool error: {}",
+        tool_text(result)
+    );
+    tool_text(result)
+}
+
+fn assert_tool_error(result: &Value, context: &str) -> String {
+    assert_eq!(
+        result.get("isError"),
+        Some(&json!(true)),
+        "{context} should be a tool-level error: {result}"
+    );
+    tool_text(result)
+}
+
+#[test]
+fn initialize_exposes_instructions_and_exact_tool_schemas() {
+    let dir = TestDir::new();
+    dir.write("src/lib.rs", "pub fn demo() {}\n");
+    let mut client = McpClient::spawn_default(dir.path());
+
+    let init = client.handshake();
+    let result = &init["result"];
+    assert_eq!(result["serverInfo"]["name"], "ripseek");
+    assert_eq!(result["serverInfo"]["version"], env!("CARGO_PKG_VERSION"));
+    assert!(result["capabilities"]["tools"].is_object(), "{result}");
+    let instructions = result["instructions"]
+        .as_str()
+        .expect("server instructions");
+    assert!(
+        instructions.contains(SAFE_BUG_REPORTING_RULE),
+        "instructions missing exact safe bug reporting rule: {instructions}"
+    );
+
+    let listed = client.request("tools/list", json!({}));
+    assert!(listed.get("error").is_none(), "{listed}");
+    let tools = listed["result"]["tools"].as_array().expect("tools array");
+    assert_eq!(tools.len(), 13, "tool count: {tools:?}");
+
+    let expected = [
+        ("search", true, false),
+        ("read", false, false),
+        ("map", true, false),
+        ("sym", true, false),
+        ("edit", false, true),
+        ("impact", true, false),
+        ("pack", true, false),
+        ("index", false, false),
+        ("diff", true, false),
+        ("blame", true, false),
+        ("memory", false, false),
+        ("report", true, false),
+        ("undo", false, true),
+    ];
+    let by_name = tools
+        .iter()
+        .map(|tool| (tool["name"].as_str().expect("tool name").to_string(), tool))
+        .collect::<std::collections::HashMap<_, _>>();
+    assert_eq!(by_name.len(), expected.len());
+
+    for (name, read_only, destructive) in expected {
+        let tool = by_name
+            .get(name)
+            .unwrap_or_else(|| panic!("missing tool {name}: {tools:?}"));
+        let description = tool["description"].as_str().expect("tool description");
+        assert!(description.len() > 20, "{name} description too short");
+        let schema = &tool["inputSchema"];
+        assert_eq!(schema["type"], "object", "{name} schema: {schema}");
+        let annotations = &tool["annotations"];
+        assert_eq!(annotations["openWorldHint"], false, "{name}: {annotations}");
+        assert_eq!(
+            annotations["readOnlyHint"], read_only,
+            "{name}: {annotations}"
+        );
+        assert_eq!(
+            annotations["destructiveHint"], destructive,
+            "{name}: {annotations}"
+        );
+        assert!(annotations["title"].is_string(), "{name}: {annotations}");
+    }
+
+    assert!(by_name["search"]["inputSchema"]["required"]
+        .as_array()
+        .expect("required array")
+        .contains(&json!("pattern")));
+    assert!(by_name["read"]["inputSchema"]["required"]
+        .as_array()
+        .expect("required array")
+        .contains(&json!("targets")));
+    assert!(by_name["edit"]["inputSchema"]["required"]
+        .as_array()
+        .expect("required array")
+        .contains(&json!("operations")));
+    assert!(by_name["impact"]["inputSchema"]["required"]
+        .as_array()
+        .expect("required array")
+        .contains(&json!("symbol")));
+    assert!(by_name["pack"]["inputSchema"]["required"]
+        .as_array()
+        .expect("required array")
+        .contains(&json!("query")));
+
+    let stderr = client.close();
+    assert!(stderr.is_empty(), "MCP server wrote stderr: {stderr}");
+}
+
+#[test]
+fn tool_calls_return_output_and_tool_level_errors() {
+    let dir = TestDir::new();
+    let original = "pub fn helper() -> i32 {\n    let value = 41;\n    value + 1\n}\n\npub fn caller() -> i32 {\n    helper()\n}\n";
+    dir.write("src/lib.rs", original);
+    let mut client = McpClient::spawn_default(dir.path());
+    client.handshake();
+
+    let search = client.call_tool(
+        "search",
+        json!({"pattern": "helper", "fixed_strings": true, "sort": true}),
+    );
+    let text = assert_tool_ok(&search, "search");
+    assert!(text.contains("helper"), "{text}");
+    assert!(text.contains("lib.rs"), "{text}");
+
+    let read = client.call_tool("read", json!({"targets": ["src/lib.rs:1-2"], "json": true}));
+    let text = assert_tool_ok(&read, "read");
+    assert!(text.contains("\"type\":\"line\""), "{text}");
+    assert!(text.contains("\"line\":1"), "{text}");
+
+    let map = client.call_tool("map", json!({"path": "src/lib.rs"}));
+    let text = assert_tool_ok(&map, "map");
+    assert!(text.contains("helper"), "{text}");
+
+    let sym = client.call_tool("sym", json!({"name": "helper", "path": "src/lib.rs"}));
+    let text = assert_tool_ok(&sym, "sym");
+    assert!(text.contains("pub fn helper"), "{text}");
+
+    let missing_sym = client.call_tool(
+        "sym",
+        json!({"name": "definitely_missing", "path": "src/lib.rs"}),
+    );
+    let text = assert_tool_error(&missing_sym, "missing sym");
+    assert!(text.contains("no symbol named"), "{text}");
+
+    let escaped_search =
+        client.call_tool("search", json!({"pattern": "x", "paths": ["../outside"]}));
+    let text = assert_tool_error(&escaped_search, "search escape");
+    assert!(text.contains("escapes the workspace root"), "{text}");
+
+    let escaped_read = client.call_tool("read", json!({"targets": ["../outside.rs:1"]}));
+    let text = assert_tool_error(&escaped_read, "read escape");
+    assert!(text.contains("escapes the workspace root"), "{text}");
+
+    let escaped_edit = client.call_tool(
+        "edit",
+        json!({"operations": [{"file": "../outside.rs", "search": "a", "replace": "b"}]}),
+    );
+    let text = assert_tool_error(&escaped_edit, "edit escape");
+    assert!(text.contains("escapes the workspace root"), "{text}");
+
+    let noop = client.call_tool("edit", json!({"operations": []}));
+    assert_eq!(assert_tool_ok(&noop, "edit noop"), "no files changed");
+
+    let edited = client.call_tool(
+        "edit",
+        json!({
+            "operations": [{
+                "file": "./src/lib.rs",
+                "search": "let value = 41;",
+                "replace": "let value = 42;"
+            }],
+            "no_hooks": true
+        }),
+    );
+    let text = assert_tool_ok(&edited, "edit");
+    assert!(text.contains("--- src/lib.rs"), "{text}");
+    assert!(text.contains("+    let value = 42;"), "{text}");
+    assert!(text.contains("checkpoint: "), "{text}");
+    let edited_contents = fs::read_to_string(dir.path().join("src/lib.rs")).unwrap();
+    assert!(edited_contents.contains("let value = 42;"));
+
+    let list = client.call_tool("undo", json!({"list": true}));
+    let text = assert_tool_ok(&list, "undo list");
+    assert!(text.contains("edit checkpoints (1)"), "{text}");
+
+    let preview = client.call_tool("undo", json!({"dry_run": true}));
+    let text = assert_tool_ok(&preview, "undo preview");
+    assert!(text.contains("dry-run: would restore"), "{text}");
+    assert_eq!(
+        fs::read_to_string(dir.path().join("src/lib.rs")).unwrap(),
+        edited_contents
+    );
+
+    let restored = client.call_tool("undo", json!({}));
+    let text = assert_tool_ok(&restored, "undo restore");
+    assert!(text.contains("restored checkpoint"), "{text}");
+    assert_eq!(
+        fs::read_to_string(dir.path().join("src/lib.rs")).unwrap(),
+        original
+    );
+
+    let added = client.call_tool(
+        "memory",
+        json!({"action": "add", "glob": "src/**", "fact": "helper returns 42"}),
+    );
+    assert_tool_ok(&added, "memory add");
+    let read_facts = client.call_tool("read", json!({"targets": ["src/lib.rs:1"]}));
+    let text = assert_tool_ok(&read_facts, "read facts");
+    assert!(text.contains("== facts =="), "{text}");
+    assert!(text.contains("helper returns 42"), "{text}");
+    let checked = client.call_tool(
+        "memory",
+        json!({"action": "check", "paths": ["src/lib.rs"], "json": true}),
+    );
+    let text = assert_tool_ok(&checked, "memory check");
+    assert!(text.contains("\"type\":\"fact_match\""), "{text}");
+
+    let report = client.call_tool(
+        "report",
+        json!({"command": "ripseek search needle", "notes": "demo note", "json": true}),
+    );
+    let text = assert_tool_ok(&report, "report");
+    assert!(text.contains("\"type\":\"report\""), "{text}");
+
+    let stderr = client.close();
+    assert!(stderr.is_empty(), "MCP server wrote stderr: {stderr}");
+}
+
+#[test]
+fn protocol_errors_are_separate_from_tool_errors() {
+    let dir = TestDir::new();
+    dir.write("src/lib.rs", "pub fn demo() {}\n");
+    let mut client = McpClient::spawn_default(dir.path());
+    client.handshake();
+
+    let unknown_method = client.request("ripseek/does-not-exist", json!({}));
+    let error = unknown_method
+        .get("error")
+        .unwrap_or_else(|| panic!("unknown method should be a protocol error: {unknown_method}"));
+    assert!(error["code"].is_number(), "{error}");
+    assert!(error["message"].is_string(), "{error}");
+    assert!(unknown_method.get("result").is_none(), "{unknown_method}");
+
+    let unknown_tool = client.call_tool_raw("no_such_tool", json!({}));
+    let error = unknown_tool
+        .get("error")
+        .unwrap_or_else(|| panic!("unknown tool should be a protocol error: {unknown_tool}"));
+    assert!(
+        error["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("tool not found"),
+        "{error}"
+    );
+
+    let bad_params = client.call_tool_raw("search", json!({}));
+    assert!(
+        bad_params.get("error").is_none(),
+        "parameter deserialization failure should be a tool error: {bad_params}"
+    );
+    let text = assert_tool_error(&bad_params["result"], "missing pattern");
+    assert!(text.contains("failed to deserialize parameters"), "{text}");
+
+    let bad_options = client.call_tool_raw(
+        "search",
+        json!({"pattern": "x", "ignore_case": true, "case_sensitive": true}),
+    );
+    assert!(bad_options.get("error").is_none(), "{bad_options}");
+    let text = assert_tool_error(&bad_options["result"], "conflicting search options");
+    assert!(text.contains("cannot both be true"), "{text}");
+
+    let stderr = client.close();
+    assert!(stderr.is_empty(), "MCP server wrote stderr: {stderr}");
+}
+
+#[test]
+fn root_argument_confines_tools_to_the_workspace() {
+    let dir = TestDir::new();
+    dir.write("outside.rs", "pub fn outside_secret() {}\n");
+    dir.write("project/src/lib.rs", "pub fn inside_helper() {}\n");
+    let mut client = McpClient::spawn(dir.path(), &["--root", "project"]);
+    client.handshake();
+
+    let inside = client.call_tool(
+        "search",
+        json!({"pattern": "inside_helper", "fixed_strings": true, "sort": true}),
+    );
+    let text = assert_tool_ok(&inside, "search in rooted workspace");
+    assert!(text.contains("lib.rs"), "{text}");
+    assert!(!text.contains("outside.rs"), "{text}");
+
+    let outside = client.call_tool(
+        "search",
+        json!({"pattern": "outside_secret", "paths": ["../outside.rs"]}),
+    );
+    let text = assert_tool_error(&outside, "search outside root");
+    assert!(text.contains("escapes the workspace root"), "{text}");
+
+    let map = client.call_tool("map", json!({}));
+    let text = assert_tool_ok(&map, "map root");
+    assert!(text.contains("inside_helper"), "{text}");
+
+    let stderr = client.close();
+    assert!(stderr.is_empty(), "MCP server wrote stderr: {stderr}");
+}
+
+#[test]
+fn index_tools_keep_warm_cache_and_reload_after_rebuilds() {
+    let dir = TestDir::new();
+    let first_source =
+        "pub fn helper() -> i32 {\n    1\n}\n\npub fn caller() -> i32 {\n    helper()\n}\n";
+    dir.write("src/lib.rs", first_source);
+    let mut client = McpClient::spawn_default(dir.path());
+    client.handshake();
+
+    let missing = client.call_tool("impact", json!({"symbol": "helper"}));
+    let text = assert_tool_error(&missing, "impact before index");
+    assert!(text.contains("index not found"), "{text}");
+    assert!(text.contains("ripseek index"), "{text}");
+
+    let missing_pack = client.call_tool("pack", json!({"query": "helper"}));
+    let text = assert_tool_error(&missing_pack, "pack before index");
+    assert!(text.contains("index not found"), "{text}");
+
+    let built = client.call_tool("index", json!({}));
+    let text = assert_tool_ok(&built, "index build");
+    assert!(text.contains("index:"), "{text}");
+
+    let impact = client.call_tool("impact", json!({"symbol": "helper", "json": true}));
+    let text = assert_tool_ok(&impact, "impact");
+    let record: Value = serde_json::from_str(text.trim()).expect("impact JSON");
+    assert_eq!(record["type"], "impact");
+    assert_eq!(record["target"]["name"], "helper");
+    let callers = record["direct_callers"].as_array().expect("direct callers");
+    assert!(
+        callers.iter().any(|caller| caller["name"] == "caller"),
+        "{record}"
+    );
+
+    let pack = client.call_tool("pack", json!({"query": "helper", "json": true}));
+    let text = assert_tool_ok(&pack, "pack");
+    let record: Value = serde_json::from_str(text.trim()).expect("pack JSON");
+    assert_eq!(record["type"], "pack");
+    assert!(
+        !record["snippets"].as_array().expect("snippets").is_empty(),
+        "{record}"
+    );
+
+    let fresh = client.call_tool("index", json!({"check": true}));
+    let text = assert_tool_ok(&fresh, "index check fresh");
+    assert!(text.contains("fresh"), "{text}");
+
+    let second_source =
+        format!("{first_source}\npub fn caller_two() -> i32 {{\n    helper()\n}}\n");
+    dir.write("src/lib.rs", &second_source);
+    let stale = client.call_tool("index", json!({"check": true}));
+    let text = assert_tool_error(&stale, "index check stale");
+    assert!(text.contains("stale"), "{text}");
+
+    let rebuilt = client.call_tool("index", json!({}));
+    assert_tool_ok(&rebuilt, "index incremental build");
+
+    let impact = client.call_tool("impact", json!({"symbol": "helper", "json": true}));
+    let text = assert_tool_ok(&impact, "impact after rebuild");
+    let record: Value = serde_json::from_str(text.trim()).expect("impact JSON");
+    let callers = record["direct_callers"].as_array().expect("direct callers");
+    assert!(
+        callers.iter().any(|caller| caller["name"] == "caller_two"),
+        "{record}"
+    );
+
+    let stderr = client.close();
+    assert!(stderr.is_empty(), "MCP server wrote stderr: {stderr}");
+}
+
+#[test]
+fn corrupt_index_is_a_tool_error_until_rebuilt() {
+    let dir = TestDir::new();
+    dir.write("src/lib.rs", "pub fn helper() -> i32 {\n    1\n}\n");
+    let mut client = McpClient::spawn_default(dir.path());
+    client.handshake();
+
+    let built = client.call_tool("index", json!({}));
+    assert_tool_ok(&built, "index build");
+
+    // No impact/pack call has mapped the index yet, so overwriting it works
+    // on Windows as well as Unix.
+    fs::write(
+        dir.path().join(".ripseek/index.bin"),
+        b"corrupt index bytes",
+    )
+    .unwrap();
+    let corrupt = client.call_tool("impact", json!({"symbol": "helper"}));
+    let text = assert_tool_error(&corrupt, "impact corrupt index");
+    assert!(text.contains("ripseek index --rebuild"), "{text}");
+    assert!(!text.contains("panicked"), "{text}");
+
+    let rebuilt = client.call_tool("index", json!({"rebuild": true}));
+    let text = assert_tool_ok(&rebuilt, "index rebuild");
+    assert!(text.contains("index:"), "{text}");
+    let impact = client.call_tool("impact", json!({"symbol": "helper", "json": true}));
+    let text = assert_tool_ok(&impact, "impact after corrupt recovery");
+    assert!(text.contains("\"type\":\"impact\""), "{text}");
+
+    let stderr = client.close();
+    assert!(stderr.is_empty(), "MCP server wrote stderr: {stderr}");
+}

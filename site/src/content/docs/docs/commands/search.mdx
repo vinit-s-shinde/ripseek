@@ -1,0 +1,279 @@
+---
+title: search
+description: Multi-path content, file-name, count, and list search with smart-case, regex or literal matching, agent mode, token budgets, shaping, deduplication, and JSONL output.
+---
+
+import { Tabs, TabItem } from '@astrojs/starlight/components';
+
+# `ripseek search`
+
+`ripseek [OPTIONS] [PATTERN] [PATHS]...` searches file contents (or file names with `-f`) using parallel, ignore-aware traversal. Search flags and subcommands cannot be combined: pass multiple `PATHS...` in one invocation, and use `--` before a literal subcommand word or a pattern starting with `-`.
+
+**Purpose:** Find code, file names, or matching-line counts across one or more files and directories, with agent-friendly output, hard output budgets, symbol framing, and noise collapsing.
+
+**Aliases:** none (`search` is the default flat mode when no subcommand is given).
+
+## Syntax
+
+```
+ripseek [OPTIONS] [PATTERN] [PATHS]...
+```
+
+- `[PATTERN]` — regex (smart-case by default) or literal text (`-F`). Required unless `--outline` is used.
+- `[PATHS]...` — one or more files or directories to search. Defaults to `.` when omitted.
+
+## Quick-start recipes
+
+<Tabs>
+<TabItem label="PowerShell">
+
+```powershell
+# Agent-mode search across multiple paths
+ripseek -a --shape --dedup -F "RawLines" src tests
+
+# Regex search, smart-case by default
+ripseek -a "fn\s+main" .
+
+# Literal search (regex metacharacters are not special)
+ripseek -a -F "foo.bar(" src
+
+# Cap output by token budget
+ripseek -a --max-tokens 2000 "unwrap()" src
+```
+
+</TabItem>
+<TabItem label="bash / zsh">
+
+```bash
+# Agent-mode search across multiple paths
+ripseek -a --shape --dedup -F 'RawLines' src tests
+
+# Regex search, smart-case by default
+ripseek -a 'fn\s+main' .
+
+# Literal search (regex metacharacters are not special)
+ripseek -a -F 'foo.bar(' src
+
+# Cap output by token budget
+ripseek -a --max-tokens 2000 'unwrap()' src
+```
+
+</TabItem>
+</Tabs>
+
+| Goal | Command |
+| --- | --- |
+| Agent-friendly multi-path search | `ripseek -a -F "SessionStore" src tests` |
+| List files containing a symbol | `ripseek -a -l -t rust "unsafe" .` |
+| Count matching lines per file | `ripseek -a -c -F "TODO" .` |
+| Files that do not mention a token | `ripseek -a --files-without-match -t rust "copyright" .` |
+| Search file names/paths | `ripseek -a -f "Cargo.toml" .` |
+| Language or extension filter | `ripseek -a -t ts -t tsx "createContext" .` / `ripseek -a -e rs "WalkBuilder" .` |
+| Context lines around matches | `ripseek -a -F -C 2 "run()" src` |
+| Include hidden/ignored paths | `ripseek -a --hidden --no-ignore "secret" .` |
+| Deterministic ordering | `ripseek -a --sort -t rust "use std" .` |
+| JSONL for tooling | `ripseek --json -F "needle" src` |
+| Stderr scan counters | `ripseek --stats --json -F "needle" .` |
+
+
+## Complete flag reference
+
+| Flag | Default | Aliases | Conflicts with | Description |
+| --- | --- | --- | --- | --- |
+| `<PATTERN>` | required unless `--outline` | — | — | Regex (smart-case) or literal (`-F`) text. Optional with `--outline`. |
+| `<PATHS>...` | `.` | — | — | One or more files or directories to search. |
+| `-e, --ext <EXT>` | none | — | — | Filter by one file extension, case-insensitive; leading `.` optional. |
+| `-t, --type <TYPE>` | none | — | — | Filter by a built-in language preset (repeatable; OR-ed). Unknown types exit `2`. |
+| `-f, --files` | off | — | `-l`, `-c`, `--files-without-match` | Search file names/paths instead of contents. |
+| `-l, --files-with-matches` | off | — | `-f`, `-c`, `--files-without-match` | Print each matching path once. |
+| `-c, --count` | off | — | `-f`, `-l`, `--files-without-match` | Print matching-line counts per file. |
+| `--files-without-match` | off | — | `-f`, `-l`, `-c` | Print paths of files that contain no match. |
+| `-a, --agent` | off | — | — | Compact `path:line:trimmed_text` output; default cap 100; lines over 200 chars become match-centered `...` snippets. |
+| `--max-tokens <N>` | none | — | — | Approximate token budget (~4 chars/token). Stops workers when reached; suppresses the human footer. |
+| `--outline` | off | — | `-f` | Show only line-leading symbol definitions. Pattern optional. |
+| `-m, --max-results <N>` | unlimited (100 with `-a`) | — | — | Global result cap. `0` returns nothing. |
+| `--max-count <N>` | none | — | — | Per-file cap on matching lines. `0` suppresses content/count hits. |
+| `-j, --threads <N>` | logical CPUs | — | — | Worker-thread count (positive integer, `>= 1`). Ignored by `--sort`. |
+| `-F, --fixed-strings` | off | — | — | Treat the pattern as a literal string instead of a regex. |
+| `-i, --ignore-case` | off | — | `-s, --case-sensitive` | Force case-insensitive matching. |
+| `-s, --case-sensitive` | off | — | `-i, --ignore-case` | Force case-sensitive matching, disabling smart-case. |
+| `-C, --context <N>` | `0` | — | — | Show `N` lines before and after each match (content mode). |
+| `--json` | off | — | — | Emit newline-delimited JSON records; suppresses the human footer. |
+| `--max-filesize <SIZE>` | none | `--max-file-size` | — | Skip files larger than `SIZE`. Size grammar: `B`/`K`/`M`/`G` (binary units; also `KB`/`KiB`/`MB`/`MiB`/`GB`/`GiB`). |
+| `-g, --glob <GLOB>` | none | — | — | Gitignore-style include/exclude glob; prefix with `!` to exclude. Repeatable. |
+| `--hidden` | off | — | — | Include hidden files and directories. |
+| `--no-ignore` | off | — | — | Do not respect `.ignore`, `.gitignore`, global git excludes, or parent ignore files. |
+| `--follow` | off | — | — | Follow symbolic links during traversal. |
+| `--sort` | off | — | — | Sort results by path and line. Single-threaded, deterministic. |
+| `--shape` | off | — | `-f`, `-l`, `-c`, `--files-without-match` | Attach enclosing symbol details and group noisy test/generated matches. |
+| `--dedup` | off | — | `-f`, `-l`, `-c`, `--files-without-match` | Collapse near-duplicate matches into one canonical hit plus similar locations. |
+| `--stats` | off | — | — | Print five scan-statistic lines to stderr. |
+| `-h, --help` | — | — | — | Print help. |
+| `-V, --version` | — | — | — | Print version. |
+
+
+## Real output examples
+
+### Default human output
+
+```text
+src\ctx.txt-1- one
+src\ctx.txt:2: match
+src\ctx.txt-3- two
+--
+src\ctx.txt-5- four
+src\ctx.txt:6: match
+src\ctx.txt-7- five
+
+2 matches found in 1.83 ms
+```
+
+Matches use `:`, context lines use `-`, and `--` separates disjoint context groups. The footer (`N matches found in X.XX ms`) is printed for human output without `--max-tokens`.
+
+### Agent mode (`-a`)
+
+```text
+src\ctx.txt:2:match
+src\ctx.txt:3:match here
+```
+
+Agent mode trims surrounding whitespace, drops the timing footer, caps results at 100 unless `-m` is supplied, and shortens any display line longer than 200 characters to a match-centered window prefixed/suffixed with `...`. JSON output is never truncated.
+
+### `--json` (JSONL)
+
+```json
+{"path":"src/main.rs","line":3,"text":"fn main() {","type":"match"}
+{"path":"src/main.rs","line":4,"text":"    let cli = ripseek::Cli::parse();","type":"context"}
+{"path":"src/main.rs","type":"file"}
+{"path":"src/main.rs","count":1,"type":"count"}
+```
+
+One standalone JSON object per line, no surrounding array, no footer. `--stats` goes to stderr so the JSONL stream stays clean.
+
+## Before vs After: noise reduction with `--shape --dedup`
+
+**Before** — raw noisy output flooding the context window:
+
+```text
+tests/token_test.rs:42:    assert_eq!(token, "abc");
+tests/token_test.rs:43:    assert_eq!(token, "abc");
+tests/token_test.rs:44:    assert_eq!(token, "abc");
+mocks/token_mock.rs:10:    const TOKEN: &str = "abc";
+generated/token_gen.rs:100:    pub const TOKEN: &str = "abc";
+src/auth/token.rs:15:    pub fn validate_token(token: &str) -> bool {
+src/auth/token.rs:16:        token == "abc"
+src/auth/token.rs:17:    }
+```
+
+**After** — `ripseek -a --shape --dedup -F "abc" src tests`:
+
+```text
+src/auth/token.rs:15:    pub fn validate_token(token: &str) -> bool   [in function validate_token]
+src/auth/token.rs:16:        token == "abc"
+== test/generated matches ==
+tests/token_test.rs:42:    assert_eq!(token, "abc")   (+2 similar: tests/token_test.rs:43, :44)
+mocks/token_mock.rs:10:    const TOKEN: &str = "abc"
+generated/token_gen.rs:100:    pub const TOKEN: &str = "abc"
+```
+
+`--shape` attaches enclosing symbols, separates `test/generated` hits, and `--dedup` collapses near-duplicates into `+N similar`.
+
+## `--outline` regex reference
+
+`--outline` adds an independent, line-anchored filter; a supplied pattern is AND-ed with the outline filter. With no pattern, every definition line is shown.
+
+```regex
+^\s*(?:(?:pub(?:\s*\([^)]*\))?|public|private|protected|internal|async|unsafe|const|static|final|abstract|sealed|default|declare|export|open|override|virtual|partial|inline|suspend|data|readonly)\s+)*(?:fn|function|class|struct|interface|def|enum|trait|export|object)\s
+```
+
+- Leading whitespace is allowed; the definition keyword must be followed by whitespace.
+- Recognized modifiers: `pub`, `pub(...)`, `public`, `private`, `protected`, `internal`, `async`, `unsafe`, `const`, `static`, `final`, `abstract`, `sealed`, `default`, `declare`, `export`, `open`, `override`, `virtual`, `partial`, `inline`, `suspend`, `data`, `readonly`.
+- Recognized keywords: `fn`, `function`, `class`, `struct`, `interface`, `def`, `enum`, `trait`, `export`, `object`.
+- Anchored to the start of a line, so mentions inside comments, strings, or expressions do not match.
+
+## Smart-case rules
+
+Smart-case is the default for regex and fixed-string searches:
+
+| Pattern | Behavior |
+| --- | --- |
+| `needle` | Case-insensitive |
+| `Needle` | Case-sensitive |
+| `-i Needle` | Case-insensitive (explicit override) |
+| `-s needle` | Case-sensitive (explicit override) |
+| `-F needle` | Literal, case-insensitive |
+| `-F Needle` | Literal, case-sensitive |
+
+`-i` and `-s` conflict. Escaped characters inside regex patterns are skipped when detecting uppercase literals, so `\S` does not force case-sensitive matching while `\\S` does. ASCII literals use a `memchr` candidate scan; non-ASCII literals fall back to a Unicode-aware byte regex.
+
+## `--shape` and `--dedup` deep dive
+
+- `--shape` attaches enclosing symbol details (`[in <kind> <name>]`) and groups noisy test/mock/generated matches under `== test/generated matches ==`. In JSONL, `match` records gain `group` (`"production"` or `"test_or_generated"`), optional `symbol` (`{kind, name?, signature, start_line, end_line}`), and optional `low_signal: true`.
+- `--dedup` collapses near-duplicate matches into one canonical hit plus `similar_count`/`similar` locations. In JSONL, `match` records gain `similar_count` and `similar` (`[{path, line}]`).
+- Both suppress `-C` context lines and conflict with `-f`, `-l`, `-c`, and `--files-without-match`. They require content mode.
+
+## `--max-tokens` budget formula
+
+Each rendered record is estimated as `ceil((characters + 1) / 4)` tokens, including the trailing newline. A record is written only if it fits completely; records are never split, so JSONL stays valid. Once the budget is reached, workers are told to stop and remaining files are abandoned (except under `--sort`, where scanning already finished). The human timing footer is suppressed whenever `--max-tokens` is set.
+
+## `--stats` format (stderr)
+
+`--stats` prints five lines to stderr after the search finishes:
+
+| Line | Meaning |
+| --- | --- |
+| `files scanned: <N>` | Candidate files that passed filters and were opened/scanned. |
+| `files matched: <N>` | Files with at least one reported match. |
+| `matching lines: <N>` | Matching lines observed (matching lines, not per-line occurrences). |
+| `bytes searched: <human> (<bytes> bytes)` | Bytes scanned; `<human>` uses binary units (`B`, `KiB`, `MiB`, `GiB`, `TiB`) with two decimals above bytes. |
+| `elapsed: <X.XX> ms` | Wall-clock time for the whole search. |
+
+```text
+files scanned: 1931
+files matched: 412
+matching lines: 12910
+bytes searched: 66.71 MiB (69949587 bytes)
+elapsed: 133.07 ms
+```
+
+Counters reflect work actually performed. Early exits (`-l`, `--files-without-match`, `--max-count`, `--max-results`, `--max-tokens`) can stop a file or the walk early, so totals can be lower than a full scan.
+
+## Search JSONL schema
+
+| `type` | Fields | Field types | Emitted by |
+| --- | --- | --- | --- |
+| `match` | `path`, `line`, `text`, `type` (plus `--shape`/`--dedup` fields below) | string, number (1-based), string, `"match"` | Content searches |
+| `context` | `path`, `line`, `text`, `type` | string, number (1-based), string, `"context"` | Content searches with `-C > 0` (omitted under `--shape`/`--dedup`) |
+| `group_summary` | `group`, `hits`, `files`, `type` | `"test_or_generated"`, number, number, `"group_summary"` | Content searches with `--shape` when test/mock/generated hits exist |
+| `file` | `path`, `type` | string, `"file"` | `-f`, `-l`, `--files-without-match` |
+| `count` | `path`, `count`, `type` | string, number, `"count"` | `-c` |
+
+When `--shape` or `--dedup` is set, `match` records also gain `group`, optional `symbol`, optional `similar_count`/`similar`, and optional `low_signal: true`. `path` uses the platform's display spelling (`src/main.rs` or `src\main.rs`). `text` strips the newline and a CRLF carriage return; `line` is 1-based.
+
+## Warnings, error cases & exit codes
+
+- Exit `0`: search completed, including zero matches. No matches is not an error — inspect stdout or JSONL records.
+- Exit `2`: CLI/validation error (bad flags, threads, size, type, glob, regex), missing path or file. Failed batches leave everything untouched.
+- `--shape`/`--dedup` combined with `-f`/`-l`/`-c`/`--files-without-match` exit `2`. `--outline` combined with `-f` exits `2`. `-i` combined with `-s` exits `2`.
+
+## When to use this vs...
+
+| Task | Use | Why |
+| --- | --- | --- |
+| Find text across many files with bounded output | `search -a --max-tokens` | Agent-first, capped, truncates long lines. |
+| Quick codebase structure without bodies | `map` | Tree-sitter outline; see <a href="/docs/commands/map/">map & sym</a>. |
+| One exact symbol definition | `sym <NAME>` | Exact symbol span; see <a href="/docs/commands/map/">map & sym</a>. |
+| Line-leading definition candidates only | `search --outline` | Regex filter on definition lines; no body or enclosing-symbol framing. |
+| Blast radius / linked tests for a symbol | `impact <SYMBOL>` | Requires `.ripseek/index.bin`; see <a href="/docs/commands/index/">index, impact & pack</a>. |
+| Densest context slice under a token budget | `pack --query` | Heat Kernel + QUBO packing; see <a href="/docs/commands/index/">index, impact & pack</a>. |
+
+
+`search` and `--outline`/`--shape`/`--dedup` are exposed over MCP as the `search` tool. `err` and `setup` are CLI-only and not exposed over MCP.
+
+## Related pages
+
+- [map & sym](/docs/commands/map/) — structural outlines and exact symbol lookup
+- [read](/docs/commands/read/) — batch line-addressed reads
+- [index, impact & pack](/docs/commands/index/) — call-graph index, blast radius, context packing
+- [Workspace State (.ripseek/)](/docs/workspace-state/) — `.ripseek/` files and `.gitignore` guidance
+- [JSON Output & Tooling Schemas](/docs/json-schemas/) — full JSONL field definitions

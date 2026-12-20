@@ -134,6 +134,18 @@ impl MappedIndex {
         Ok(archived)
     }
 
+    /// Access the archived index without repeating validation.
+    ///
+    /// [`load_index`] already ran full `bytecheck` validation plus semantic
+    /// table validation on exactly these bytes before this value existed, and
+    /// the mapping is read-only, so re-validating on every access only
+    /// repeats that work. Callers that obtained a `MappedIndex` through
+    /// [`load_index`] may use this for zero-overhead warm lookups.
+    pub(crate) fn archived_validated(&self) -> &ArchivedIndex {
+        // Safety: see the invariant documented above.
+        unsafe { rkyv::access_unchecked::<ArchivedIndex>(self.payload()) }
+    }
+
     /// Deserialize a validated archived index into an owned [`Index`] for
     /// incremental builds.
     pub fn to_owned_index(&self) -> Result<Index, StoreError> {

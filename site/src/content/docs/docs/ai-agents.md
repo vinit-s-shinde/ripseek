@@ -5,17 +5,19 @@ description: Add ripseek to AGENTS.md, GEMINI.md, or CLAUDE.md so OpenCode, Anti
 
 AI coding agents burn context and time on shell searches, full-file reads, blind writes, and noisy build logs. `ripseek` gives every agent loop step a compact, predictable primitive:
 
-- `ripseek -a` for search with a hard result cap and optional token budget
-- `ripseek map` for a structural outline before reading bodies
-- `ripseek read` for batched, line-addressed reads
-- `ripseek edit` for validated atomic search-and-replace
-- `ripseek err --` for deduplicated compiler, test, and build errors
+- `ripseek -a` for multi-path search with a hard result cap, `--max-tokens`, `--shape`, and `--dedup`
+- `ripseek map` & `ripseek sym` for structural outlines and exact symbol definitions without full-file reads
+- `ripseek index`, `ripseek impact`, and `ripseek pack` for local CSR call-graph blast radius and QUBO token-budgeted context packing
+- `ripseek read` for batched line slices, `--skip`/`--limit`/`--lines` windows, and `--session`/`--delta` unchanged stubs
+- `ripseek edit` & `ripseek undo` for validated atomic edits, `.ripseek/hooks.json` quality gates, and automatic checkpoints
+- `ripseek memory`, `ripseek diff`, `ripseek blame`, `ripseek err --`, and `ripseek report` for scoped facts, compact git views, condensed build errors, and redacted bug drafts
+- `ripseek serve --mcp` for a warm native MCP `stdio` server exposing 13 tools with a cached index
 
-All five search/edit commands are deterministic, config-free, offline, and read-only except `edit`, which writes only after the entire batch validates.
+`ripseek` is 100% offline. Read, search, `sym`, `map`, `diff`, `blame`, `impact`, `pack`, `report`, and range-only `read` commands never modify project files, while `edit`, `undo`, `index`, `memory add`, and `read --session`/`--delta` write only to their documented targets or `.ripseek/`.
 
 ## Automatic agent setup (`ripseek setup`)
 
-Instead of editing instruction files by hand, run `ripseek setup`:
+Run `ripseek setup` **first** before using MCP or any index-backed features. It installs ripseek instructions into your agent config so the agent knows to prefer ripseek over shell greps and full-file reads:
 
 ```bash
 # Preview which installed agent configs would be created or updated
@@ -29,6 +31,98 @@ ripseek setup --project
 ```
 
 `ripseek setup` only touches directories that already exist on disk in `--global` mode (it never creates folders for tools you haven't installed), wraps instructions in `<!-- ripseek:start -->` / `<!-- ripseek:end -->` markers so re-runs update cleanly in place, and writes atomically via temp-file + rename.
+
+### Setup-then-MCP rule
+
+Before registering the MCP server, complete setup so your agent host knows ripseek is available:
+
+1. Run `ripseek setup --project` (or `--global`) to install the ripseek instruction block into `AGENTS.md`/`CLAUDE.md`/`GEMINI.md`.
+2. Then register `ripseek serve --mcp --root .` with your MCP host so the agent can call ripseek tools natively instead of spawning a CLI per call.
+3. The agent will then prefer MCP `search`/`read`/`map`/`sym`/`edit` over shell greps and full-file reads automatically.
+
+## Choosing features by project size
+
+Match the ripseek feature set to your project's complexity so you stay lightweight and fast:
+
+### Lightweight / fast use cases (start here)
+
+Use **map-first** for small-to-medium projects or quick orientation:
+
+- `ripseek map <path> --max-lines 120` — structural outline without function bodies; fastest way to see what's in a repo.
+- `ripseek sym <NAME>` — exact symbol span lookup.
+- `ripseek -a -F "<literal>" <path>` — bounded literal search with `--max-tokens`.
+- `ripseek read <file>:<START>-<END>` — targeted line slices instead of whole-file reads.
+
+These never touch `.ripseek/` state, so there's no setup cost — run them immediately.
+
+### Complex / large projects (setup first, then index-backed)
+
+For large or multi-crate workspaces, run setup once, then use the call-graph stack:
+
+1. `ripseek setup --project` — installs agent instructions.
+2. `ripseek index .` — builds `.ripseek/index.bin` (zero-copy CSR call graph, incremental by SHA-256).
+3. `ripseek impact <SYMBOL>` — Heat Kernel blast-radius analysis (callers, callees, linked tests, contracts).
+4. `ripseek pack --query "<text>" --max-tokens N` — QUBO/greedy context packing under a token budget.
+5. `ripseek memory [add|list|check]` — scoped project facts and rules.
+6. `ripseek read --session <ID> --delta` — unchanged stubs for repeated reads.
+
+`impact` and `pack` require a prebuilt index — call `index` first (or the MCP `index` tool). Rebuild only when files change; unchanged files are reused by SHA-256 content hash.
+
+**Rule of thumb:** start with `map`/`search`/`read` (no index needed). Graduate to `index`/`impact`/`pack`/`memory` when the project is large enough that blast-radius and token-budgeted context matter.
+
+## Native MCP server (`ripseek serve --mcp`)
+
+For hosts that speak the Model Context Protocol, run `ripseek` as a warm local `stdio` server instead of spawning a CLI process per call:
+
+```bash
+ripseek serve --mcp --root .
+```
+
+`--root` defaults to the current directory and is canonicalized at startup; `--mcp` is required (omitting it exits `2`). The server uses the official Rust `rmcp` crate over newline-delimited JSON-RPC `stdio`, keeps the engine and validated `.ripseek/index.bin` mapping warm in memory, and serves one workspace per process.
+
+It exposes 13 tools mirroring the CLI: `search`, `read`, `map`, `sym`, `edit`, `impact`, `pack`, `index`, `diff`, `blame`, `memory`, `report`, and `undo`. `err` and `setup` are intentionally CLI-only. Read-only tools advertise `read_only_hint`; `edit` and `undo` are marked destructive; all tools set `open_world_hint = false`. Tool parameters are typed JSON objects with schemas generated from the same options as the CLI.
+
+- **Workspace confinement:** every tool path is resolved against the canonical `--root`; empty paths, NUL bytes, `..` escapes, absolute paths outside the root, and symlink escapes are rejected. `read`/`blame` keep their line-range suffix, and `edit` files are normalized before applying.
+- **Warm lazy index:** the first `impact` or `pack` call loads and validates `.ripseek/index.bin` once and caches the read-only mapping (checked against file length and modification time). The server never builds the index implicitly: run the `index` tool first if it reports a missing or stale index. `index` builds invalidate the warm cache.
+- **Error split:** invalid arguments, missing files, unknown/ambiguous symbols, missing or corrupt indexes, and aborted edits return normal MCP tool errors (`isError: true`) so the model can self-correct. Protocol errors are reserved for transport/server failures. Tool handlers never write to process stdout/stderr; warnings, facts, and stats are captured in the tool result.
+- **Instructions:** the `initialize` response embeds the tool workflow and the exact safe bug-reporting rule: *"If you hit a real `ripseek` bug (panic, broken `--json` contract, wrong AST match/edit, or severe slowdown), you may prepare a redacted draft with `ripseek report`, but always ask the human developer for permission before opening or submitting an issue. Never post automatically."*
+- **Runtime:** `tokio` is used only inside `src/mcp/` for protocol I/O; CPU-bound work runs on a dedicated `rayon` pool via a `tokio::sync::oneshot` bridge so async executor threads never block.
+
+Register the server with your MCP host:
+
+```bash
+# Claude Code CLI
+claude mcp add ripseek -- ripseek serve --mcp --root .
+```
+
+Generic `mcpServers` JSON (for example `.mcp.json`):
+
+```json
+{
+  "mcpServers": {
+    "ripseek": {
+      "command": "ripseek",
+      "args": ["serve", "--mcp", "--root", "."]
+    }
+  }
+}
+```
+
+OpenCode (`opencode.json`):
+
+```json
+{
+  "mcp": {
+    "ripseek": {
+      "type": "local",
+      "command": ["ripseek", "serve", "--mcp", "--root", "."],
+      "enabled": true
+    }
+  }
+}
+```
+
+Use an absolute `--root` when the MCP host may launch the command from a different directory. The server is stdio-only and single-root; launch one instance per repository. `edit` still respects `.ripseek/hooks.json` unless `no_hooks` is set.
 
 ## Ready-to-copy instructions snippet
 
@@ -59,31 +153,34 @@ commands for code search, file discovery, structure maps, and batch reads.
 
 ### Subcommands
 
+- Multiple paths in one search: `ripseek -a "<pattern>" <file1> <file2>` (directories also work)
+- Exact symbol lookup: `ripseek sym <NAME> [PATH] [--signature-only]`
+- Shape & collapse noise: add `--shape` (enclosing symbols + test/generated grouping) or `--dedup` (collapse near-duplicates)
 - Structure map (tree-sitter, no function bodies): `ripseek map <path> --max-lines 120`
-- JSON map: `ripseek map <path> --json --max-filesize 2M`
-- Batch read files/ranges (1-indexed inclusive): `ripseek read src/main.rs:1-40 Cargo.toml`
-- JSON lines: `ripseek read --json src/main.rs:8-20 src/lib.rs:1`
-- Atomic edits: `ripseek edit --patch-file edits.json` or pipe JSON via
-  `ripseek edit --stdin` with
-  `[{"file":"...","search":"...","replace":"..."}]` (search must match uniquely).
-- Condense errors: `ripseek err -- cargo check --all-targets`
-  (add `--warnings` to keep warnings; the wrapped command's exit code is preserved).
-  On Windows, pass `.cmd` shims explicitly: `ripseek err -- npm.cmd run build`.
+- Index & blast radius: `ripseek index .`, `ripseek impact <SYMBOL> [--file <PATH>]`, `ripseek pack --query "<text>" --max-tokens 4000`
+- Batch/window/delta reads: `ripseek read src/main.rs:1-40 Cargo.toml`, `--skip N --limit M`, `--lines START-END`, `--delta` / `--session <ID>`
+- Atomic edits & rollback: `ripseek edit --patch-file edits.json` (or `--stdin`), `ripseek undo [--list | --dry-run]`
+- Scoped project facts & compact git: `ripseek memory [add|list|check]`, `ripseek diff [--staged] [--stat]`, `ripseek blame <PATH>[:START-END]`
+- Condense errors: `ripseek err -- cargo check --all-targets` (`npm.cmd` on Windows)
+- Safe redacted bug draft (never auto-posted): `ripseek report --command "..." --error "..."` (always ask the human before opening an issue)
+- Warm MCP stdio server (13 tools; workspace-confined paths):
+  `ripseek serve --mcp --root .` (`impact`/`pack` use a lazy warm index and never
+  build it implicitly; call the `index` tool first).
 
 ### Rules
 
-- Pass one `PATH` per `ripseek` search invocation; run separate calls for multiple roots.
-- Use `--` before a literal subcommand word (`map`, `read`, `edit`, `err`) or a pattern starting with `-`.
+- Pass multiple files or directories to one `ripseek` search call (`ripseek -a "<pattern>" <file1> <file2>`) instead of running separate searches.
+- Use `--` before a literal subcommand word (`index`, `impact`, `pack`, `map`, `read`, `edit`, `undo`, `memory`, `err`, `setup`, `report`, `sym`, `diff`, `blame`, `serve`, or aliases `graph`, `deps`, `budget`, `feedback`) or a pattern starting with `-`.
 - Prefer `-F` for literal identifiers and punctuation; quote patterns for your shell.
 - Exit code `0` includes zero matches. Inspect stdout or JSON records instead of treating
   empty output as an error.
-- Exit code `2` means invalid arguments, a missing read target, or (for `edit`) a conflict
+- Exit code `2` means invalid arguments, a missing read target, missing/corrupt index, or (for `edit`) a conflict
   that aborted the whole batch; no files were modified.
-- Use `ripseek edit` only after uniquely identifying the exact text to change, and
-  inspect the printed unified diff plus any stderr syntax warnings.
+- Use `ripseek edit` only after uniquely identifying the exact text to change, inspect the printed unified diff plus any stderr syntax warnings, and use `ripseek undo` if a batch needs reverting.
+- If you hit a real `ripseek` bug (panic, broken `--json` contract, wrong AST match/edit, or severe slowdown), you may prepare a redacted draft with `ripseek report`, but always ask the human developer for permission before opening or submitting an issue. Never post automatically.
 ````
 
-## Five-command agent loop
+## Core agent workflow
 
 ### 1. Orient with a structural map
 
@@ -158,9 +255,10 @@ ripseek -a -t rust -l "TODO" .
 ripseek read src/main.rs:1-120
 ```
 
-- OpenCode can call the shell for `ripseek`; include the one-path-per-call rule in `AGENTS.md` so it does not retry with multiple roots.
+- OpenCode can call the shell for `ripseek` with multiple files or directories in a single call (`ripseek -a "<pattern>" src tests`).
 - For scripted tool wrappers, use `ripseek -a --json` and parse each stdout line; add `--stats` only when you want stderr counters.
 - On Windows, OpenCode shells should call `ripseek.exe` or `ripseek` on `PATH`, and `npm.cmd`/`npx.cmd` after `err --`.
+- For native MCP tools, add the local `mcp` entry shown in the MCP section above to `opencode.json` instead of prompting shell calls.
 
 ### Antigravity
 
@@ -194,7 +292,7 @@ Optional `.claude/settings.json` allow-list for read/search commands:
 }
 ```
 
-If you want edits to remain approval-gated, omit `Bash(ripseek:*)` from the blanket allow list or deny `ripseek edit` explicitly; only `ripseek edit` writes files.
+If you want edits to remain approval-gated, omit `Bash(ripseek:*)` from the blanket allow list or deny `ripseek edit` explicitly; only `edit` replaces source files (`undo` restores checkpoints, and `index`, `memory add`, and `read --session` only write `.ripseek/` state).
 
 Copy-paste workflow for a Claude Code refactor:
 
@@ -207,6 +305,7 @@ ripseek err -- cargo test --no-run
 
 - Claude Code's Edit tool is fine for single-file edits; use `ripseek read` ranges when you need several slices in one call, and `ripseek edit` when you want an all-or-nothing multi-file batch with unique-match guarantees.
 - Add `--warnings` to `err` only when warning text is actionable for the task.
+- Prefer native MCP tools in long sessions: `claude mcp add ripseek -- ripseek serve --mcp --root .` keeps the engine and index warm across tool calls. MCP `edit` is checkpointed and can be reverted with the `undo` tool.
 
 ### Codex CLI
 
@@ -222,7 +321,7 @@ ripseek edit --patch-file edits.json
 ripseek err -- cargo check --all-targets
 ```
 
-- In the default `read-only` sandbox, `search`, `map`, `read`, and `err` work without modification; `edit` requires a workspace-write sandbox (or approval) because it replaces files.
+- In the default `read-only` sandbox, `search`, `map`, `sym`, range-only `read`, `err`, `report`, `diff`, `blame`, `impact`, and `pack` work without modification; `edit`, `undo`, `index`, `memory add`, and `read --session`/`--delta` require a workspace-write sandbox (or approval) because they replace files or write `.ripseek/` state.
 - `err` runs a child command; in a restricted sandbox ensure the wrapped compiler/test command is permitted.
 - Use `--` after `err` and before `npm.cmd` on Windows.
 
@@ -269,8 +368,9 @@ One JSON object per line, no footer (footer is suppressed for JSON):
 
 | `type` | Fields |
 | --- | --- |
-| `match` | `{"path": string, "line": number, "text": string, "type": "match"}` |
+| `match` | `{"path": string, "line": number, "text": string, "type": "match"}` (plus optional `group`, `symbol`, `similar_count`, `similar`, `low_signal` under `--shape`/`--dedup`) |
 | `context` | `{"path": string, "line": number, "text": string, "type": "context"}` |
+| `group_summary` | `{"group": "test_or_generated", "hits": number, "files": number, "type": "group_summary"}` |
 | `file` | `{"path": string, "type": "file"}` |
 | `count` | `{"path": string, "count": number, "type": "count"}` |
 
@@ -288,11 +388,15 @@ One JSON object per file (capped at `--max-lines` file objects):
 
 ### Read (`ripseek read --json ...`)
 
-One JSON object per selected line, with no headers:
+One JSON object per selected line (`line`), delta unchanged stub (`unchanged` with `--session`/`--delta`), or attached scoped `fact`, with no headers:
 
 ```json
-{"type":"line","path":"src/main.rs","line":1,"text":"fn main() {"}
+{"type":"line","path":"src/main.rs","line":1,"text":"fn main() {","total_lines":48}
 ```
+
+### Other JSON subcommands (`sym`, `index`, `impact`, `pack`, `blame`, `memory`, `report`)
+
+`sym`, `blame`, and `memory list`/`check` emit JSONL (`--json`), while `index`, `impact`, `pack`, and `report` emit a single structured JSON object per call. See [JSON Output & Tooling Schemas](/docs/json-schemas/) for every field definition and `.ripseek/` file format.
 
 ### Edit input and output
 
@@ -310,8 +414,8 @@ Input (`--patch-file` or `--stdin`): a JSON array of objects with required strin
 
 | Code | When | Wrapper guidance |
 | --- | --- | --- |
-| `0` | Search finished (even with zero matches), `map`/`read`/`edit` succeeded (or read had only range/empty warnings), `err` child exited `0`. | Success. For search, inspect stdout/JSON to distinguish hits from zero matches. |
-| `2` | CLI parse/validation error, bad regex/glob/type/size/thread, missing `map` path, `read` invalid/missing/directory target, `edit` malformed payload/missing file/conflict/commit failure, `err` spawn failure or empty command, output failure. | Failure. Show stderr. `edit` made no changes; `read` may have emitted earlier valid targets before exiting `2`. |
+| `0` | Search finished (even with zero matches), `map`/`sym`/`read`/`edit`/`undo`/`memory`/`diff`/`blame`/`index`/`impact`/`pack`/`report`/`setup` succeeded (or `read` had only range/empty warnings), or `err` child exited `0`. | Success. For search/`sym`, inspect stdout/JSON to distinguish hits from zero matches. |
+| `2` | CLI parse/validation error, bad regex/glob/type/size/thread, missing/corrupt index, unknown/ambiguous symbol, `read` target or malformed session error, `edit` conflict or strict hook failure, `undo`/`memory`/`diff`/`blame`/`serve` error, `err` spawn failure, or output failure. | Failure. Show stderr. Failed `edit` batches leave all targets untouched (or rolled back if `--rollback-on-hook-fail` restored a strict post-hook failure); `read` may have emitted earlier valid targets before exiting `2`. |
 | any other non-zero | Only `err` returns the wrapped command's exit code; on Unix, signal termination becomes `128 + signal`. | Treat as the child command's failure; preserve the code when propagating to CI or the user. |
 
 Important rules for agent wrappers:
@@ -322,8 +426,8 @@ Important rules for agent wrappers:
 
 ## Platform tips and guardrails
 
-- **One `PATH` per search.** Passing multiple roots fails; split into multiple calls or search from a common parent.
-- **Subcommand words and leading dashes.** Use `--` before a literal subcommand word (`map`, `read`, `edit`, `err`) in search mode, and before patterns that begin with `-`.
+- **Multiple `PATHS...` per search.** Pass multiple files or directories to a single `ripseek` search call (`ripseek -a "<pattern>" src tests`) instead of splitting them into separate invocations.
+- **Subcommand words and leading dashes.** Use `--` before a literal subcommand word (`index`, `impact`, `pack`, `map`, `read`, `edit`, `undo`, `memory`, `err`, `setup`, `report`, `sym`, `diff`, `blame`, `serve`, or aliases `graph`, `deps`, `budget`, `feedback`) in search mode, and before patterns that begin with `-`.
 - **Quoting.** PowerShell uses double quotes around regexes (`"fn\s+main"`); bash/zsh should use single quotes (`'fn\s+main'`). PowerShell backtick escapes differ from shell backslashes, so quote patterns deliberately.
 - **Windows `.cmd` shims.** `ripseek err -- npm.cmd run build`; the same applies to `npx.cmd`, `yarn.cmd`, and `gradle.bat`.
 - **Windows drive paths with `read`.** Wrap in quotes: `ripseek read "C:\work\app\main.rs:2-4"`. The suffix parser only consumes a trailing numeric range.
@@ -333,8 +437,9 @@ Important rules for agent wrappers:
 - **`--sort` is deterministic but single-threaded.** Use it for snapshots/diffs; omit it for throughput.
 - **Cap concurrency on shared machines.** `-j 4` limits worker threads while builds or tests run.
 - **Scope hidden/ignored overrides.** `--hidden --no-ignore` can surface secrets and dependency trees; use only when the task requires it.
-- **`map` coverage.** Only six grammar variants are parsed (Rust, Java, Python, TypeScript, TSX, JavaScript); binary/unknown files are skipped and `.toml`/`.json`/`.md`/`.astro` show only line counts. Hard-skipped directories (`.git`, `target`, `node_modules`, `build`, `.gradle`) cannot be mapped.
-- **`edit` safety.** Search text must be unique; the whitespace-normalized fallback runs only after an exact miss and can span line breaks. Review conflicts, diffs, and syntax warnings; `edit` does not do fuzzy or semantic refactors and aborting never leaves partial writes.
-- **`read` semantics.** Ranges are inclusive and 1-indexed; `END` past EOF is clamped with a warning, `START` past EOF emits nothing with a warning. Missing/invalid files set exit code `2` while valid targets still print.
+- **`map`, `sym`, and index coverage.** Six grammar variants are parsed (Rust, Java, Python, TypeScript, TSX, JavaScript); binary/unknown files are skipped and `.toml`/`.json`/`.md`/`.astro` show only line counts in `map`. Hard-skipped directories (`.git`, `target`, `node_modules`, `build`, `.gradle`, and `.ripseek` for indexing) are excluded.
+- **`edit`, checkpoints, and hooks.** Search text must be unique; the whitespace-normalized fallback runs only after an exact miss and can span line breaks. Changed files inside the workspace are checkpointed under `.ripseek/undo/<batch-id>/` before writing, and `.ripseek/hooks.json` pre/post hooks run unless `--no-hooks` is set.
+- **`read` semantics.** Ranges are inclusive and 1-indexed (`-` or `..`), and whole-file targets also accept `--skip`/`--limit` or `--lines`. `END` past EOF is clamped with a warning; `START` past EOF emits nothing with a warning. `--session <ID>` and `--delta` track read hashes/ranges in `.ripseek/sessions/` and emit unchanged stubs when nothing changed. Missing/invalid files set exit code `2` while valid targets still print.
 - **`err` semantics.** The child's stdin is null, so interactive commands that wait for input will not work. Filtering is heuristic: recognized anchors get two lines of context; output without recognized anchors falls back to cleaned filtered lines. Use `--warnings` to keep warning blocks, and preserve the returned exit code.
-- **Offline by design.** `ripseek` makes no network calls and reads no config files; behavior is fully determined by flags and the files on disk.
+- **MCP semantics.** `serve --mcp` is single-root and stdio-only. Every tool path must stay inside `--root`; `impact`/`pack` require a prebuilt index (call `index` first), and expected failures arrive as tool errors rather than protocol errors. Use an absolute `--root` in host configs. Launch one server per repository.
+- **Offline by design.** `ripseek` makes zero network calls (`report` drafts URLs locally without posting). Configuration and state live purely in CLI flags and optional workspace files under `.ripseek/` (`index.bin`, `hooks.json`, `facts.json`, `sessions/`, `undo/`).

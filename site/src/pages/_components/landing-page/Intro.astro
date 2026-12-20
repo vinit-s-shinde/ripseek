@@ -24,17 +24,15 @@ const platformLabel = windowsEnvironment?.label ?? 'Windows';
 			A single-binary Rust toolkit built to replace slow OS shells in AI coding loops.
 		</h2>
 		<p class="max-w-3xl text-sm sm:text-base text-astro-gray-200 font-light leading-relaxed">
-			Built-in Windows (<code class="font-mono text-astro-gray-100">findstr</code>, <code class="font-mono text-astro-gray-100">Get-ChildItem</code>) and macOS (<code class="font-mono text-astro-gray-100">grep</code>, <code class="font-mono text-astro-gray-100">find</code>) tools are single-threaded, ignore <code class="font-mono text-astro-gray-100">.gitignore</code>, and flood LLM context windows. <strong class="font-medium text-white">ripseek</strong> combines multi-core search, <code class="font-mono text-astro-gray-100">tree-sitter</code> AST mapping, batch file reading, atomic editing, and build-error condensing in one offline native binary.
+			Built-in Windows (<code class="font-mono text-astro-gray-100">findstr</code>, <code class="font-mono text-astro-gray-100">Get-ChildItem</code>) and macOS (<code class="font-mono text-astro-gray-100">grep</code>, <code class="font-mono text-astro-gray-100">find</code>) tools are single-threaded, ignore <code class="font-mono text-astro-gray-100">.gitignore</code>, and flood LLM context windows. <strong class="font-medium text-white">ripseek</strong> combines multi-core search, <code class="font-mono text-astro-gray-100">tree-sitter</code> AST maps &amp; symbols, an incremental call-graph index (<code class="font-mono text-astro-gray-100">impact</code>, <code class="font-mono text-astro-gray-100">pack</code>), delta batch reading, checkpointed atomic editing, build-error condensing, and a warm <code class="font-mono text-astro-gray-100">stdio</code> MCP server in one offline native binary.
 		</p>
 	</div>
 
 	<div class="grid grid-cols-1 gap-8 md:grid-cols-2 md:gap-10 lg:grid-cols-3">
-		<IntroPoint title="5-in-1 AI coding toolkit">
+		<IntroPoint title="Full AI coding toolkit + MCP">
 			<GemIcon slot="icon" icon="ri/file-list-3-line" gradient="blue-purple" />
 			<Fragment slot="description">
-				Agent-first <code>search</code> (<code>-a</code>), tree-sitter <code>map</code>, batch
-				<code>read</code>, validated atomic <code>edit</code>, and deduplicated <code>err</code> —
-				every step of the coding loop runs in milliseconds without spawning PowerShell.
+				Multi-path <code>search</code> (<code>-a</code>, <code>--shape</code>, <code>--dedup</code>), tree-sitter <code>map</code> &amp; <code>sym</code>, Heat Kernel <code>index</code>/<code>impact</code>/<code>pack</code>, delta <code>read</code>, checkpointed <code>edit</code>/<code>undo</code>, <code>memory</code>, <code>diff</code>/<code>blame</code>, <code>err</code>, and warm <code>serve --mcp</code> — without spawning PowerShell.
 			</Fragment>
 		</IntroPoint>
 
@@ -77,8 +75,8 @@ const platformLabel = windowsEnvironment?.label ?? 'Windows';
 		<IntroPoint title="Cross-platform &amp; verified" gradient="bg-orange-yellow-gradient">
 			<GemIcon slot="icon" icon="ri/check-line" gradient="orange-yellow" />
 			<Fragment slot="description">
-				Prebuilt native binaries for Windows and macOS, 120+ automated unit &amp; integration
-				tests, a cross-platform 3-OS benchmark matrix, and weekly <code>cargo audit</code>
+				Prebuilt binaries for Windows, macOS, and Linux, 290+ automated unit &amp; integration
+				tests (including MCP stdio suites), a 3-OS benchmark workflow, and weekly <code>cargo audit</code>
 				security scans.
 			</Fragment>
 		</IntroPoint>

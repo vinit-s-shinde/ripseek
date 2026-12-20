@@ -81,8 +81,8 @@ export const GET: APIRoute = async () => {
 			url: '/',
 			category: 'Page',
 			excerpt:
-				'Sub-second code search for AI & devs. Multi-core Rust CLI and 5-in-1 AI coding toolkit: search, map, read, edit, err.',
-			body: 'ripseek multi-core Rust CLI code search AI coding agents 5-in-1 toolkit search map read edit err startup memory benchmarks grep ripgrep findstr measured 9.28 ms',
+				'Sub-second code search and warm MCP server for AI & devs: search, map, sym, index, impact, pack, read, edit, undo, memory, diff, blame, err, report, setup.',
+			body: 'ripseek multi-core Rust CLI MCP server code search AI coding agents toolkit search shape dedup map sym index impact pack read delta skip limit lines edit undo hooks memory diff blame err report setup startup memory benchmarks grep ripgrep findstr measured 9.28 ms',
 		},
 		{
 			title: 'Benchmarks',

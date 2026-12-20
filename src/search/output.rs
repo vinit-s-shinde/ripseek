@@ -376,20 +376,25 @@ fn agent_snippet(text: &str, match_offset: Option<usize>) -> String {
     rendered
 }
 
+/// Render scan counters as text so callers can capture them instead of
+/// writing to stderr.
+pub fn stats_text(stats: &StatsSnapshot, elapsed_ms: f64) -> String {
+    format!(
+        "files scanned: {}\nfiles matched: {}\nmatching lines: {}\nbytes searched: {} ({} bytes)\nelapsed: {:.2} ms\n",
+        stats.files_scanned,
+        stats.files_matched,
+        stats.total_matches,
+        format_bytes(stats.bytes_searched),
+        stats.bytes_searched,
+        elapsed_ms
+    )
+}
+
 /// Print scan counters to stderr so stdout stays machine-parseable.
 pub fn print_stats(stats: &StatsSnapshot, elapsed_ms: f64) {
     let stderr = io::stderr();
     let mut out = stderr.lock();
-    let _ = writeln!(out, "files scanned: {}", stats.files_scanned);
-    let _ = writeln!(out, "files matched: {}", stats.files_matched);
-    let _ = writeln!(out, "matching lines: {}", stats.total_matches);
-    let _ = writeln!(
-        out,
-        "bytes searched: {} ({} bytes)",
-        format_bytes(stats.bytes_searched),
-        stats.bytes_searched
-    );
-    let _ = writeln!(out, "elapsed: {elapsed_ms:.2} ms");
+    let _ = out.write_all(stats_text(stats, elapsed_ms).as_bytes());
     let _ = out.flush();
 }
 

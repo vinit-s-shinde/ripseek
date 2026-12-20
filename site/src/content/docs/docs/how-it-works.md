@@ -10,8 +10,8 @@ description: Under the hood of ripseek — parallel ignore-aware traversal, memc
 | Module | Responsibility |
 | --- | --- |
 | `main.rs` | Thin entrypoint: parse Clap arguments, call `ripseek::execute`, exit with its status, and map errors to stderr plus exit code `2`. |
-| `cli.rs` | Clap flags, subcommands (`map`, `read`, `edit`, `err`), size/thread parsers, language presets. |
-| `lib.rs` | Orchestration: subcommand dispatch, matcher construction, outline/path inference, mode selection, thread/queue/stop setup, rendering, stats. |
+| `cli.rs` | Clap flags, subcommands (`map`, `read`, `edit`, `err`, `index`, `impact`, `pack`, `memory`, `undo`, `report`, `sym`, `diff`, `blame`, `setup`, `serve`), size/thread/depth/token/diffusion parsers, language presets. |
+| `lib.rs` | Orchestration and public API: subcommand dispatch (including `serve`/MCP), shared `SearchRequest`/`search_text` engine entrypoint, matcher construction, outline/path inference, mode selection, thread/queue/stop setup, rendering, stats. |
 | `matcher.rs` | `regex::bytes` regexes, `memchr`/`memmem` literal matching, smart-case detection, outline matching. |
 | `walker.rs` | Parallel `ignore` traversal with `.gitignore`/`.ignore` support, globs, hidden and symlink handling. |
 | `searcher.rs` | Byte-level scanning, automatic mmap fast path, reusable per-worker buffers, binary/UTF-8 checks, caps, stats. |
@@ -21,6 +21,15 @@ description: Under the hood of ripseek — parallel ignore-aware traversal, memc
 | `read.rs` | Batch target/range parser, memory-mapped or buffered reading, lazy `memchr` line scanning, human/JSONL output. |
 | `edit.rs` | Edit JSON parsing, uniqueness validation, whitespace fallback, conflict reporting, syntax warnings, atomic temp-file writes, guarded diffs. |
 | `err.rs` | Child-process capture, byte-based ANSI stripping, noise/warning filtering, error grouping, exit-code passthrough. |
+| `index/` | Incremental `rkyv` index build/schema/CSR extract, validated mmap store, exact-name graph resolution, `hk-relax` diffusion, impact reports, and token-budgeted `pack`. |
+| `tools/` | `read` sessions/facts, atomic `edit` with checkpoints/hooks/rollback, `undo`, `memory`, `report`, read-only `git diff`/`blame`, and `setup`. |
+| `mcp/mod.rs` | `serve --mcp` entrypoint: validates `--mcp`, canonicalizes `--root`, switches the process directory to the root, starts a 2-worker Tokio runtime, and serves `rmcp` over stdio until EOF. |
+| `mcp/server.rs` | `RipseekServer` + `ToolRouter`: 13 tool handlers, MCP annotations, `initialize` instructions, captured text output, tool-level vs protocol error mapping. |
+| `mcp/bridge.rs` | `CpuBridge`: sends closures to a dedicated `rayon` pool and awaits completion via a `tokio::sync::oneshot` channel. |
+| `mcp/cache.rs` | `IndexCache`: per-workspace `RwLock` warm cache of validated `Arc<MappedIndex>` keyed by file length + modification time, with outside-lock reload racing checks and explicit invalidation. |
+| `mcp/paths.rs` | `Workspace`: canonical root, lexical normalization, nearest-ancestor/symlink escape checks, normalized `/`-separated root-relative path output. |
+| `mcp/params.rs` | Typed `Deserialize + JsonSchema` tool parameter structs, defaults, and validation. |
+| `mcp/instructions.rs` | Embedded server instructions plus the exact safe bug-reporting rule verified by tests. |
 
 ## Search pipeline
 
@@ -219,6 +228,27 @@ Without `--warnings`, a line anchors output if it matches any of:
 
 With `--warnings`, warning lines also count as anchors. Identical anchor lines are deduplicated, and each first occurrence claims a range of two lines before through two lines after. Overlapping or adjacent ranges merge, each group is trimmed of leading/trailing blank lines, identical groups are deduplicated, and groups are printed separated by a single blank line. If no anchors are found at all, `err` falls back to printing every filtered, deduplicated line so unusual tools still produce useful output.
 
+## MCP server internals
+
+`ripseek serve --mcp [--root PATH]` runs a long-lived Model Context Protocol server over newline-delimited JSON-RPC `stdio`. `--root` defaults to the current directory and is canonicalized by `Workspace::new`; the process switches its working directory to that root so shared engine functions and relative-path display match the CLI.
+
+**Startup and transport.** `src/mcp/mod.rs` requires `--mcp` (otherwise it returns an error mapped to exit code `2`), builds a `RipseekServer`, creates a 2-worker `tokio::runtime::Builder::new_multi_thread()` runtime named `ripseek-mcp-async`, and serves `rmcp::transport::stdio()`. `tokio` is used only inside `src/mcp/`.
+
+**CPU bridge.** Every tool closure runs through `CpuBridge::run`, which owns a dedicated `rayon::ThreadPool` (`ripseek-mcp-cpu-*`). The closure is submitted to the rayon pool and its `(Result<String, String>)` is sent back over a `tokio::sync::oneshot` channel. The async task awaits that receiver, so the Tokio executor never blocks during mmap reads, tree-sitter parsing, `hk-relax` diffusion, QUBO `pack` solving, or filesystem searches; the pool is sized to logical CPUs.
+
+**Warm index cache.** `IndexCache` wraps `RwLock<Option<CachedIndex>>` for one `.ripseek/index.bin` path. On each `impact`/`pack` call:
+
+1. Under a shared read lock, it stats the file (`len` + `modified`) and returns `Arc::clone(&mapped)` when the stamp matches.
+2. On a miss/change/error, it loads outside the lock via `store::load_index` (header, length, SHA-256, `bytecheck`, and semantic table/CSR validation), capturing the file stamp before and after mapping. If stamps differ (for example a concurrent rebuild), it retries up to 4 times so a mapping is never cached under a stale stamp.
+3. Load failures clear the cache entry and map errors through `pack::load_error` (`index not found: ... (run 'ripseek index' to build it)` or a rebuild hint for corrupt indexes). Successful mappings use `MappedIndex::archived_validated()` for zero-revalidation warm lookups under the load invariant.
+4. `index` builds invalidate the cache before and after rebuilding; `--stats`/`--check` do not invalidate. The server never auto-builds the index.
+
+**Tool execution.** `src/mcp/params.rs` defines one `Deserialize + JsonSchema` struct per tool, so schemas and defaults are generated and exposed in `tools/list`. Handlers validate option combinations, resolve and rewrite path arguments through `Workspace::resolve` (preserving `read`/`blame` range suffixes and sanitizing `edit` file paths into the JSON payload), and call the shared CLI engines. Warning/fact/stats channels are captured into the returned text; handlers never print to process stdout or stderr. Engine errors (invalid input, missing files, unknown symbols, missing index, aborted edits, index check exit `2`) become `CallToolResult::error` with the diagnostic text; bridge/transport failures become protocol errors. `rmcp`'s `ToolRouter` similarly converts parameter deserialization failures into tool-level errors.
+
+**Confinement.** `Workspace::resolve` rejects empty/blank paths and NUL bytes, joins relative inputs to the canonical root, lexically normalizes `.`/`..`, canonicalizes existing targets (or the nearest existing ancestor for new paths), and requires the result to stay under the root. This rejects `..` escapes, absolute paths outside the root, Windows drive/root escapes, and symlinks that point out of the workspace. Results are normalized `/`-separated root-relative strings (`.` for the root). `impact`, `pack`, and `index` always operate on the workspace root.
+
+**Annotations and instructions.** Read-only tools set `read_only_hint = true`, `idempotent_hint = true`, `destructive_hint = false`; `edit`/`undo` are destructive; `read` is non-read-only/non-idempotent because of optional sessions; `index`/`memory` are non-destructive mutators and non-idempotent. Every tool sets `open_world_hint = false`. `initialize` returns `ServerConfig` with server info `ripseek` + crate version and embedded workflow instructions, including verbatim the safe bug-reporting rule requiring human permission before filing an issue.
+
 ## Read-only by default
 
-Flat search, `map`, `read`, and `err` never modify repository files. `edit` is the only command that writes files, and only after the entire batch passes validation. There are no network calls, daemons, config files, or background caches; behavior is determined by flags and the files on disk.
+Flat search, `map`, `read`, `err`, `sym`, `report`, `diff`, `blame`, `impact`, and `pack` never modify repository source files. `edit` validates the entire batch before atomically replacing targets; `undo` restores validated checkpoints. State-writing helpers are explicit: `read --session`/`--delta` writes `.ripseek/sessions/`, `memory add` writes `.ripseek/facts.json`, `index` writes `.ripseek/index.bin`, `edit` writes `.ripseek/undo/` and runs opt-in hooks from `.ripseek/hooks.json`, and `setup` updates agent instruction files. There are no network calls, background daemons, config files, or hidden caches; the only cache is the per-process in-memory validated index mapping inside `serve --mcp`, and behavior is determined by flags and the files on disk.

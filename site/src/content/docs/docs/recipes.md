@@ -1,6 +1,6 @@
 ---
 title: Recipes & Workflows
-description: Copy-paste ripseek recipes for onboarding to a repo, tracing symbols, reading slices, applying safe batch edits, condensing errors, and scripting CI.
+description: Copy-paste ripseek recipes for onboarding with index/pack/map, tracing symbols and blast radius, reading delta windows, applying checkpointed edits, git wrappers, MCP, and scripting CI.
 ---
 
 These recipes are grouped by the task you are trying to finish. They work on Windows PowerShell, macOS, and Linux with shell quoting adjusted. Examples assume `ripseek` is already on `PATH`; see [Installation & Platform Setup](/docs/installation/) if it is not.
@@ -9,43 +9,51 @@ Conventions used throughout:
 
 - **`-F` means fixed string.** Use it for identifiers and punctuation-heavy text such as `unwrap()` or `foo.bar(`.
 - **Smart-case is automatic.** Lowercase patterns are case-insensitive; an uppercase letter makes the search case-sensitive unless you pass `-i` or `-s`.
-- **One `PATH` per search.** Run separate commands for multiple roots, or pass a common parent directory.
-- **`--` protects literal words.** Use it before a pattern that looks like a subcommand (`map`, `read`, `edit`, `err`) or starts with `-`.
+- **Multiple `PATHS...` per search.** Pass multiple files or directories in one command (for example `ripseek -a -F "needle" src tests`).
+- **`--` protects literal words.** Use it before a pattern that looks like a subcommand (`index`, `impact`, `pack`, `map`, `read`, `edit`, `undo`, `memory`, `err`, `setup`, `report`, `sym`, `diff`, `blame`, `serve`, or aliases `graph`, `deps`, `budget`, `feedback`) or starts with `-`.
 
 ## Onboard to an unfamiliar repository
 
-Start with structure, then find the entry point, then read only the relevant slices:
+Start with structure (or build `.ripseek/index.bin` and pack only the highest-value context within a token budget), then read only the relevant slices:
 
 ```bash
 # 1. Structural outline (tree-sitter; no function bodies)
 ripseek map . --max-lines 150
 
-# 2. Find candidate files with a bounded output budget
-ripseek -a -l -F --max-tokens 2000 "entry_point" src
+# 2. Optional: build the local call-graph index and pack task context
+ripseek index .
+ripseek pack --query "entry point session store" --max-tokens 3000
 
-# 3. Read the files and ranges that matter in one call
+# 3. Or search across specific trees with a bounded output budget
+ripseek -a -l -F --max-tokens 2000 "entry_point" src tests
+
+# 4. Read the files and ranges that matter in one call
 ripseek read src/main.rs:1-80 src/config.rs:1-60
 ```
 
 The map shows imports, types, and signatures for Rust, Java, Python, TypeScript/TSX, and JavaScript/JSX. Supported config files (`.toml`, `.json`, `.md`, `.astro`) show only their path and line count.
 
-## Trace a symbol's definition and usages
+## Trace a symbol, its usages, and its blast radius
 
 ```bash
-# Definition candidates only (line-leading definitions; optional pattern is AND-ed)
+# Exact AST symbol definition (full body, or add --signature-only)
+ripseek sym SessionStore src
+
+# Definition candidates with line-leading regex filtering
 ripseek -a --outline -F "Session" src
 
-# Files containing the symbol, printed once each
-ripseek -a -l -F "SessionStore" .
+# Shaped + deduplicated search across code and tests
+ripseek -a --shape --dedup --sort -F "SessionStore" src tests
 
-# Matching-line counts per file
+# Callers, callees, linked tests, and public contracts (requires ripseek index)
+ripseek impact SessionStore --file src/session.rs
+
+# Matching-line counts or exact usage with surrounding context
 ripseek -a -c -F "SessionStore" src
-
-# Exact usage with two lines of surrounding context
 ripseek -a -F -C 2 "SessionStore::new(" src
 ```
 
-`-l` answers *which files contain this symbol?*; `-c` answers *how many matching lines per file?* Use `--outline` for a quick definition filter, or `ripseek map` when you want imports and signatures with bodies stripped.
+`sym` fetches the exact tree-sitter symbol span without manually searching line numbers. `--shape` attaches `[in <kind> <name>]` context and separates `test/generated` hits, while `--dedup` collapses near-duplicate hits. `impact` runs Heat Kernel diffusion (`hk-relax`) over `.ripseek/index.bin` to find callers, callees, affected tests, and API contracts.
 
 ## Search by language, extension, or glob
 
@@ -114,20 +122,25 @@ ripseek --json --stats -F "needle" .
 
 `-a` trims whitespace, suppresses the human footer, caps results at 100 by default, and shortens display lines longer than 200 characters. `--max-tokens` counts complete rendered records with an estimate of about four characters per token and tells workers to stop when the budget is reached. Under `--sort`, results are collected before rendering, so the budget cannot stop the scan early.
 
-## Read multiple files and line slices in one call
+## Read slices, windows, and delta sessions
 
 ```bash
-# Whole files and inclusive, 1-indexed ranges
-ripseek read src/main.rs:1-40 src/lib.rs:200-260 Cargo.toml
+# Whole files and inclusive, 1-indexed ranges (both - and .. work)
+ripseek read src/main.rs:1-40 src/lib.rs:200..260 Cargo.toml
 
-# A single line
-ripseek read CHANGELOG.md:12
+# Line windowing with --skip / --limit or --lines
+ripseek read src/lib.rs --skip 100 --limit 50
+ripseek read src/lib.rs --lines 101-150
+
+# Track read coverage in a session to skip unchanged re-reads
+ripseek read src/main.rs:1-80 --session task-1
+ripseek read --delta src/main.rs:1-80
 
 # JSONL records for tooling
 ripseek read --json src/main.rs:8-20 src/lib.rs:1
 ```
 
-Targets can mix whole files, single lines, and `START-END` ranges. Ranges stop scanning once `END` is reached. Out-of-range ends are clamped with a warning; missing, directory, or invalid targets error and make the command exit `2`, while valid targets still print.
+Targets can mix whole files, single lines, and `START-END` / `START..END` ranges, and `--skip`/`--limit` or `--lines` apply to whole-file targets. When `--session <ID>` or `--delta` is used, unchanged covered reads return a compact `@<short_hash>` stub; content changes invalidate coverage automatically. Scoped facts in `.ripseek/facts.json` are attached automatically. Out-of-range ends are clamped with a warning; missing, directory, or invalid targets error and make the command exit `2`, while valid targets still print.
 
 On Windows, quote drive paths that carry a range:
 
@@ -135,7 +148,7 @@ On Windows, quote drive paths that carry a range:
 ripseek read "C:\work\app\src\main.rs:2-4" Cargo.toml
 ```
 
-## Apply a validated batch edit
+## Apply validated edits, hooks, and undo checkpoints
 
 Create `edits.json`:
 
@@ -162,13 +175,22 @@ Pipe a payload through stdin when a tool generates it:
 printf '%s' '[{"file":"src/main.rs","search":"old()","replace":"new()"}]' | ripseek edit --stdin
 ```
 
-Every edit is checked before any file is written. `search` must match exactly once per file after earlier edits in the batch are applied. If there is no exact match, a whitespace-normalized fallback is tried. Missing files and zero or multiple matches abort the entire batch with exit code `2` and leave all targets untouched. Successful edits print a compact unified diff on stdout; newly introduced tree-sitter syntax errors appear as non-blocking warnings on stderr.
+Every edit is checked before any file is written. `search` must match exactly once per file (falling back once to whitespace-normalized matching). Pre hooks in `.ripseek/hooks.json` run before checkpointing and writes; any changed file inside the workspace is snapshotted under `.ripseek/undo/<batch-id>/` before atomic rename, and post hooks receive `RIPSEEK_BATCH_ID`.
 
-Verify the result with a search and tests:
+Verify or roll back:
 
 ```bash
-ripseek -a -F "new_call()" src
+# Condense compiler/test diagnostics
 ripseek err -- cargo test --no-run
+
+# Inspect or restore edit checkpoints (preview safely with --dry-run)
+ripseek undo --list
+ripseek undo --dry-run
+ripseek undo
+
+# Bypass hooks or auto-rollback if a strict post hook fails
+ripseek edit --patch-file edits.json --no-hooks
+ripseek edit --patch-file edits.json --rollback-on-hook-fail
 ```
 
 ## Condense build, test, and compiler failures
@@ -197,26 +219,49 @@ ripseek err -- npm run build
 
 `err` merges stdout and stderr, strips ANSI escapes and common progress/download noise, removes repetitive warning blocks unless `--warnings` is passed, and groups actionable anchors with two lines of context. It returns the wrapped command's exit code, so it works as a drop-in wrapper in CI and agent shells.
 
-## Run a five-command agent loop
+## Inspect git history, record project facts, and run MCP
 
 ```bash
-# 1. Orient
-ripseek map src --max-lines 120
+# Compact diff (changed lines only) and git blame slice
+ripseek diff --staged
+ripseek diff --stat src
+ripseek blame src/lib.rs:10-40
 
-# 2. Find candidates with a token budget
-ripseek -a -t rust --max-tokens 2000 "Session" src
+# Persist git-trackable team rules attached to read and edit
+ripseek memory add "src/mcp/**" "Never write raw diagnostics to process stdout or stderr."
+ripseek memory list
+ripseek memory check src/mcp/server.rs
 
-# 3. Read only the needed ranges
-ripseek read src/session.rs:40-120 src/lib.rs:1-25
+# Generate a redacted local bug report draft if ripseek misbehaves (stdout only)
+ripseek report --command "ripseek map ." --error "panic at line 12"
 
-# 4. Apply a validated edit batch
-ripseek edit --patch-file edits.json
-
-# 5. Verify with condensed build/test errors
-ripseek err -- cargo test --no-run
+# Start the persistent stdio MCP server for an AI coding host
+ripseek serve --mcp --root .
 ```
 
-For instructions you can paste into `AGENTS.md`, `GEMINI.md`, or `CLAUDE.md`, see [AI Agent Integration](/docs/ai-agents/).
+## Run the full AI coding loop
+
+```bash
+# 1. Build/refresh the index (optional) and pack context
+ripseek index .
+ripseek pack --query "auth middleware token check" --max-tokens 3000
+
+# 2. Orient with structural map & exact symbol lookup
+ripseek map src --max-lines 120
+ripseek sym verify_token src
+
+# 3. Search shaped code across multiple roots and delta-read slices
+ripseek -a --shape --dedup -t rust --max-tokens 2000 "Session" src tests
+ripseek read src/session.rs:40-120 src/lib.rs:1-25 --session task-1
+
+# 4. Assess blast radius, apply checkpointed edits, and verify
+ripseek impact verify_token --file src/auth.rs
+ripseek edit --patch-file edits.json --rollback-on-hook-fail
+ripseek err -- cargo test --no-run
+ripseek diff --stat
+```
+
+For persistent MCP setups and copy-paste snippets for `AGENTS.md`, `GEMINI.md`, and `CLAUDE.md`, see [AI Agent Integration](/docs/ai-agents/).
 
 ## Script and CI recipes
 

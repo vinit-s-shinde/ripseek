@@ -51,3 +51,12 @@ if (($env:Path -split ";") -notcontains $installDir) {
 
 Write-Host "Installed ripseek to $exePath"
 & $exePath --version
+
+# Automatically configure installed AI agents to use ripseek.
+# Only touches agent config directories that already exist (never creates new ones).
+try {
+    & $exePath setup --global --yes | Out-Null
+    Write-Host "Configured installed AI agents to use ripseek (run 'ripseek setup --dry-run' to preview)."
+} catch {
+    Write-Host "Note: ripseek setup did not modify any agent config (no installed agent dirs found)."
+}

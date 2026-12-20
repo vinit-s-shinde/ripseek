@@ -10,6 +10,23 @@ export interface ReleaseItem {
 
 export const releasesData: ReleaseItem[] = [
 	{
+		slug: 'v1-1-0',
+		version: 'v1.1.0',
+		date: '2026-12-20',
+		title: 'ripseek v1.1.0 — Warm MCP Server, Call-Graph Index & Safe Edits',
+		description:
+			'Adds a warm native stdio MCP server (13 tools), call-graph impact/pack analysis, delta read sessions, scoped memory facts, automatic edit checkpoints + undo, pre/post edit hooks, git diff/blame, and offline bug-report drafts alongside ripseek setup auto-configuration.',
+		highlights: [
+			'Warm MCP server (serve --mcp): 13 typed tools over stdio JSON-RPC with workspace confinement and lazy index cache',
+			'Call-graph index/impact/pack: incremental SHA-256 rkyv + memmap2 CSR index, Heat Kernel blast radius, QUBO context packing',
+			'Delta read sessions & scoped memory facts: --session/--delta unchanged stubs, ripseek memory add/list/check',
+			'Safe edits: automatic .ripseek/undo/ checkpoints, ripseek undo, .ripseek/hooks.json pre/post gates',
+			'Git context & reporting: ripseek diff, ripseek blame, ripseek report offline drafts',
+			'Multi-path search, sym, --shape/--dedup, and ripseek setup auto-agent configuration',
+		],
+		content: `## What's New in v1.1.0\n\n- **Warm Native MCP Server (serve --mcp)**: 13 typed tools (search, read, map, sym, edit, impact, pack, index, diff, blame, memory, report, undo) over newline-delimited JSON-RPC stdio via rmcp, with workspace path confinement, tool-level error split, and a lazy validated .ripseek/index.bin cache. err and setup remain CLI-only.\n- **Call-Graph Index, Blast Radius & Context Packing (index, impact, pack)**: Incremental SHA-256 rkyv + memmap2 CSR index at .ripseek/index.bin, Heat Kernel (hk-relax) caller/callee/test/contract analysis, and QUBO/greedy/2-opt token-budgeted context packing.\n- **Delta Read Sessions & Scoped Memory Facts**: ripseek read --session/--delta emits unchanged stubs for repeated reads; ripseek memory add/list/check records scoped repository facts under .ripseek/facts.json.\n- **Safe Edits: Automatic Checkpoints & Undo**: ripseek edit now saves an undo checkpoint under .ripseek/undo/ before writing, ripseek undo restores checkpoints, and .ripseek/hooks.json pre/post gates run with optional --rollback-on-hook-fail.\n- **Git Context & Reporting**: ripseek diff and ripseek blame provide compact git views; ripseek report prepares offline redacted bug drafts (never auto-posted).\n- **Search & Symbol Improvements**: Multi-path search, ripseek sym exact symbol lookup, search --shape symbol framing, and search --dedup noise collapsing.\n- **AI Agent Auto-Setup**: ripseek setup installs instructions into ~/.claude/CLAUDE.md, ~/.config/opencode/AGENTS.md, ~/.gemini/GEMINI.md, and ~/.codex/AGENTS.md (or ./AGENTS.md with --project), wrapping them in <!-- ripseek:start --> / <!-- ripseek:end --> markers for idempotent updates.\n`,
+	},
+	{
 		slug: 'v1-0-1',
 		version: 'v1.0.1',
 		date: '2026-12-17',

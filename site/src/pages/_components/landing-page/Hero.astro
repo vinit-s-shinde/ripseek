@@ -8,7 +8,7 @@ const base = import.meta.env.BASE_URL.endsWith('/')
 	? import.meta.env.BASE_URL
 	: `${import.meta.env.BASE_URL}/`;
 
-const releasesUrl = 'https://github.com/vinit-s-shinde/ripseek/releases/tag/v1.0.1';
+const releasesUrl = 'https://github.com/vinit-s-shinde/ripseek/releases/tag/v1.1.0';
 ---
 
 <section class="relative">
@@ -21,20 +21,21 @@ const releasesUrl = 'https://github.com/vinit-s-shinde/ripseek/releases/tag/v1.0
 				Sub-second code search for AI &amp; devs
 			</h1>
 			<Fragment slot="body">
-				ripseek is a multi-core Rust CLI and 5-in-1 AI coding toolkit
+				ripseek is a multi-core Rust CLI and warm native MCP server
 				(<code class="font-mono text-astro-hover">search</code>,
-				<code class="font-mono text-astro-hover">map</code>,
+				<code class="font-mono text-astro-hover">index</code>/<code class="font-mono text-astro-hover">impact</code>/<code class="font-mono text-astro-hover">pack</code>,
+				<code class="font-mono text-astro-hover">map</code>/<code class="font-mono text-astro-hover">sym</code>,
 				<code class="font-mono text-astro-hover">read</code>,
-				<code class="font-mono text-astro-hover">edit</code>,
+				<code class="font-mono text-astro-hover">edit</code>/<code class="font-mono text-astro-hover">undo</code>,
 				<code class="font-mono text-astro-hover">err</code>,
-				<code class="font-mono text-astro-hover">setup</code>) built for measured ~9 ms warm
+				<code class="font-mono text-astro-hover">serve --mcp</code>) built for measured ~9 ms warm
 				startup, under 25 MB search peak RAM, and zero context bloat.
 			</Fragment>
 		</PageTitleBlock>
 
 		<div class="flex flex-wrap items-center justify-center gap-3">
 			<Link href={releasesUrl} class="primary">
-				Download v1.0.1
+				Download v1.1.0
 			</Link>
 			<Link href={`${base}docs/`} class="secondary">
 				Read Docs

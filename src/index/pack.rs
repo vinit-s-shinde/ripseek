@@ -375,7 +375,7 @@ fn read_source_lines(root: &Path, path: &str) -> Option<Vec<String>> {
     Some(source.lines().map(str::to_string).collect())
 }
 
-fn query_tokens(query: &str) -> Vec<String> {
+pub(crate) fn query_tokens(query: &str) -> Vec<String> {
     dedup::tokenize(query)
         .into_iter()
         .filter(|token| !QUERY_STOPWORDS.contains(&token.as_str()))
@@ -666,7 +666,7 @@ pub fn run(args: PackArgs) -> Result<i32, String> {
     Ok(0)
 }
 
-fn load_error(err: store::StoreError) -> String {
+pub(crate) fn load_error(err: store::StoreError) -> String {
     if err.is_missing() {
         format!("{err} (run 'ripseek index' to build it)")
     } else {
@@ -674,7 +674,7 @@ fn load_error(err: store::StoreError) -> String {
     }
 }
 
-fn pack_output(
+pub(crate) fn pack_output(
     index: &ArchivedIndex,
     root: &Path,
     query: &str,

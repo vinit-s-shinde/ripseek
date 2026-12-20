@@ -522,6 +522,15 @@ fn node_json(node: &ImpactNode) -> Value {
     Value::Object(map)
 }
 
+/// Render an impact report as JSONL or human text.
+pub fn render_report(report: &ImpactReport, json: bool) -> String {
+    if json {
+        render_json(report)
+    } else {
+        render_human(report)
+    }
+}
+
 fn render_human(report: &ImpactReport) -> String {
     let mut out = String::new();
     out.push_str(&format!(

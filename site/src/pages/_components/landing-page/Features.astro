@@ -17,73 +17,116 @@ const renderInline = (value: string) =>
 
 const tools = [
 	{
-		title: 'Agent-First Search',
-		href: `${base}docs/cli-reference/#search`,
-		command: '$ ripseek -a -F "RawLines" src/',
+		title: 'Agent-First Multi-Path Search',
+		href: `${base}docs/commands/search/`,
+		command: '$ ripseek -a --shape --dedup -F "RawLines" src tests',
 		preview: [
-			"src/read.rs:173:struct RawLines<'a> {",
-			"src/read.rs:181:impl<'a> RawLines<'a> {",
-			"src/read.rs:193:impl<'a> Iterator for RawLines<'a> {",
+			"src/tools/read.rs:229:struct RawLines<'a> {",
+			'  [struct RawLines] (+2 similar)',
+			'== test/generated matches (0) ==',
 		],
-		tags: ['memchr SIMD', 'memmap2 > 64 KiB', '--max-tokens'],
+		tags: ['memchr SIMD', '--shape / --dedup', '--max-tokens'],
 		description:
-			'Multi-core `.gitignore`-aware traversal, `memchr` SIMD literal fast-path, automatic `memmap2` above 64 KiB, smart-case by default, `--max-tokens` budget, and centered minified-line truncation.',
+			'Multi-core `.gitignore`-aware search across multiple paths at once with `memchr` SIMD literal matching, automatic `memmap2` above 64 KiB, `--shape` symbol framing, `--dedup` noise collapsing, and `--max-tokens` budget control.',
 		layout: 'wide' as const,
 	},
 	{
-		title: 'AST Structure Map',
-		href: `${base}docs/cli-reference/#map`,
-		command: '$ ripseek map src/syntax.rs --max-lines 40',
+		title: 'AST Map & Exact Symbols',
+		href: `${base}docs/commands/map/`,
+		command: '$ ripseek map src/ast/syntax.rs --max-lines 40',
 		preview: [
-			'src/syntax.rs (20 symbols)',
-			'  8 | pub enum LanguageId',
-			' 19 | pub fn from_path(path: &Path) -> Option<Self>',
+			'src/ast/syntax.rs (20 symbols)',
+			'  9 | pub enum LanguageId',
+			' 20 | pub fn from_path(path: &Path) -> Option<Self>',
 		],
-		tags: ['5 tree-sitter grammars', 'parallel'],
+		tags: ['map + sym', '6 tree-sitter grammars'],
 		description:
-			'`tree-sitter` outlines for Rust, Java, Python, TypeScript, and JavaScript — strips function bodies and keeps imports, structs, classes, traits, and signatures with exact line numbers.',
+			'`map` strips function bodies to reveal codebase structure across Rust, Java, Python, TypeScript/TSX, and JavaScript, while `sym` fetches exact symbol spans. Supports `--max-lines`, `--json`, and language presets.',
 		layout: 'default' as const,
 	},
 	{
-		title: 'Batch Line Reader',
-		href: `${base}docs/cli-reference/#read`,
-		command: '$ ripseek read Cargo.toml:1-3 src/main.rs:1-3',
+		title: 'Call-Graph Index, Impact & Pack',
+		href: `${base}docs/commands/index/`,
+		command: '$ ripseek pack --query "blast radius" --max-tokens 3000',
 		preview: [
-			'== Cargo.toml:1-3 ==',
-			'1 | [package]',
-			'2 | name = "ripseek"',
+			'pack: query="blast radius" max_tokens=3000 snippets=4',
+			'src/index/hk.rs:1-84 function hk_relax [full] rel=0.941',
+			'src/tools/pack.rs:42-96 function pack_context [signature]',
 		],
-		tags: ['12.34 ms JSON', 'memmap2'],
+		tags: ['rkyv + mmap', 'hk-relax', 'QUBO budget'],
 		description:
-			'Read multiple files and 1-indexed line slices (`file.rs:1-40 Cargo.toml`) in one `10.23 ms` call using `memmap2` zero-copy reads and `--json` output.',
+			'Builds a zero-copy `.ripseek/index.bin` CSR call graph incrementally by SHA-256, powers Heat Kernel blast-radius `impact` (`--depth`/`--time`/`--epsilon`/`--file`), and selects optimal snippets with `pack --query --max-tokens`.',
 		layout: 'default' as const,
 	},
 	{
-		title: 'Atomic Batch Edit',
-		href: `${base}docs/cli-reference/#edit`,
-		command: '$ ripseek edit --patch-file edits.json',
+		title: 'Batch, Window & Delta Reads',
+		href: `${base}docs/commands/read/`,
+		command: '$ ripseek read src/tools/read.rs --lines 1-3 --delta',
+		preview: [
+			'== src/tools/read.rs:1-3 ==',
+			'1 | use std::fs;',
+			'-- lines 1-3 of 420 --',
+		],
+		tags: ['--skip / --limit', '--session / --delta', 'facts'],
+		description:
+			'Read multiple files, `--lines` ranges, or `--skip`/`--limit` windows in one `memmap2` call — with `--session`/`--delta` `@<hash>` stubs and scoped `.ripseek/facts.json` hints. Emits JSON.',
+		layout: 'default' as const,
+	},
+	{
+		title: 'Atomic Edit, Hooks & Undo',
+		href: `${base}docs/commands/edit/`,
+		command: '$ ripseek edit --patch-file edits.json --rollback-on-hook-fail',
 		preview: [
 			'--- src/main.rs',
 			'+++ src/main.rs',
 			'@@ -10,1 +10,1 @@',
 		],
-		tags: ['unique-match guard', 'AST check'],
+		tags: ['unique guard', '.ripseek/undo', 'pre/post hooks'],
 		description:
-			'JSON search-and-replace (`--stdin` / `--patch-file`) with strict uniqueness guards, temp-file + atomic `rename`, compact unified diffs, and post-edit `tree-sitter` syntax verification.',
+			'JSON batch edits (`--stdin` / `--patch-file`) with uniqueness validation, `.ripseek/hooks.json` gates, automatic `.ripseek/undo` checkpoints, atomic rename, tree-sitter warnings, and tree-sitter syntax validation.',
 		layout: 'default' as const,
 	},
 	{
-		title: 'Error Condenser',
-		href: `${base}docs/cli-reference/#err`,
+		title: 'Err, Git Wrappers & Memory',
+		href: `${base}docs/commands/err-and-git/`,
 		command: '$ ripseek err -- cargo check --all-targets',
 		preview: [
 			'error[E0308]: mismatched types',
 			' --> src/lib.rs:42:12',
 			'exit code: 101 (1 unique error)',
 		],
-		tags: ['ANSI-free', 'deduplicated'],
+		tags: ['err', 'diff + blame', 'memory + report'],
 		description:
-			'Wraps `cargo`, `mvn`, `gradle`, or `npm`, strips ANSI codes/progress noise/warnings, and prints deduplicated actionable errors with 2 lines of context.',
+			'Condenses noisy compiler/test output with `err`, provides compact `diff`/`blame` git views, stores team rules in `memory`, and formats local redacted `report` drafts for bug reporting.',
+		layout: 'default' as const,
+	},
+	{
+		title: 'Workspace State (.ripseek/)',
+		href: `${base}docs/workspace-state/`,
+		command: '$ ls .ripseek/  # index.bin · hooks.json · facts.json · sessions/ · undo/',
+		preview: [
+			'.ripseek/index.bin   (rkyv + mmap call graph)',
+			'.ripseek/hooks.json   (pre/post edit gates)',
+			'.ripseek/facts.json   (scoped read hints)',
+			'.ripseek/undo/   (atomic edit checkpoints)',
+		],
+		tags: ['index.bin', 'hooks.json', 'undo/', '.gitignore'],
+		description:
+			'Persistent workspace state: `index.bin` call graph, `hooks.json` edit gates, `facts.json` scoped hints, `undo/` checkpoints, and `sessions/` logs. `.gitignore`-aware with cleanup guidance.',
+		layout: 'default' as const,
+	},
+	{
+		title: 'Warm Native MCP Server',
+		href: `${base}docs/commands/mcp/`,
+		command: '$ ripseek serve --mcp --root .',
+		preview: [
+			'stdio JSON-RPC (rmcp) · 13 typed tools ready',
+			'index cache: lazy mmap validated once per root',
+			'errors: tool-level self-correction + path confinement',
+		],
+		tags: ['13 MCP tools', 'rmcp stdio', 'zero CLI startup'],
+		description:
+			'Keep `ripseek` resident across an entire AI session over `stdio` JSON-RPC with canonical root confinement, rayon CPU offloading, and a lazy warm `.ripseek/index.bin` cache. Exposes index/impact/pack/map/read/search/edit tools.',
 		layout: 'wide' as const,
 	},
 ];
@@ -91,9 +134,9 @@ const tools = [
 
 <section class="mt-20 md:mt-24 lg:mt-28 xl:mt-36 w-full max-w-screen-xl mx-auto px-4 sm:px-8">
 	<SectionCopy
-		label="Five tools, one binary"
+		label="Complete coding toolkit + MCP"
 		title="The whole agent loop, built in"
-		description="Search, understand, read, edit, and build — ripseek gives AI coding agents compact, reliable primitives without shell glue or extra config files."
+		description="Multi-path search, AST outlines and symbols, call-graph packing, delta reads, checkpointed edits, git context, condensed errors, and a warm stdio MCP server in one binary."
 	/>
 
 	<div class="mt-8 grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4 lg:gap-6 grid-flow-dense">

@@ -40,3 +40,33 @@
   - `ripseek edit --patch-file edits.json`
   - `ripseek err -- cargo test --no-run`
   - `ripseek err --warnings -- npm run build`
+
+## MCP Server (`ripseek serve --mcp`)
+
+Run `ripseek setup --project` **first** (or `--global`) before registering MCP so your agent host knows ripseek is available. Then:
+- Run a warm local MCP stdio server for the workspace: `ripseek serve --mcp --root .` (`--root` defaults to the current directory; `--mcp` is required).
+- Prefer MCP tools when the host exposes them: `search`, `read`, `map`, `sym`, `edit`, `impact`, `pack`, `index`, `diff`, `blame`, `memory`, `report`, `undo`. `err` and `setup` remain CLI-only.
+- All tool paths are workspace-relative and confined to `--root`; empty/NUL paths and `..`, absolute-outside, or symlink escapes are rejected.
+- `impact` and `pack` lazily load and validate `.ripseek/index.bin` once and keep the mapping warm. The server never builds the index implicitly: call the `index` tool (or `ripseek index .`) first when it reports a missing or stale index.
+- Tool-level failures (bad parameters, missing files, unknown symbols, missing/corrupt index, aborted edits) come back as correctable MCP tool errors; protocol errors indicate a server failure. Tool output carries captured warnings, facts, and scan stats.
+- `edit` stays atomic and checkpointed and honors `.ripseek/hooks.json` unless `no_hooks` is set; `undo` lists, previews, or restores checkpoints.
+- If you hit a real `ripseek` bug (panic, broken `--json` contract, wrong AST match/edit, or severe slowdown), you may prepare a redacted draft with `ripseek report`, but always ask the human developer for permission before opening or submitting an issue. Never post automatically.
+
+## Choosing features by project size
+
+Match the ripseek feature set to your project's complexity so you stay lightweight and fast:
+
+**Lightweight / fast use cases (start here — no index needed):**
+- `ripseek map <path> --max-lines 120` — structural outline without function bodies; fastest way to see what's in a repo.
+- `ripseek sym <NAME>` — exact symbol span lookup.
+- `ripseek -a -F "<literal>" <path>` — bounded literal search with `--max-tokens`.
+- `ripseek read <file>:<START>-<END>` — targeted line slices instead of whole-file reads.
+
+**Complex / large projects (setup first, then index-backed):**
+1. `ripseek setup --project` — installs agent instructions.
+2. `ripseek index .` — builds `.ripseek/index.bin` (zero-copy CSR call graph, incremental by SHA-256).
+3. `ripseek impact <SYMBOL>` — Heat Kernel blast-radius analysis.
+4. `ripseek pack --query "<text>" --max-tokens N` — token-budgeted context packing.
+5. `ripseek memory [add|list|check]` — scoped project facts and rules.
+
+`impact` and `pack` require a prebuilt index — call `index` first. Start with `map`/`search`/`read`, graduate to `index`/`impact`/`pack`/`memory` when blast-radius and token-budgeted context matter.

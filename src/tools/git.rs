@@ -38,7 +38,15 @@ struct BlameLine {
 
 /// Entry point for `ripseek diff [PATH] [--staged] [--stat]`.
 pub fn run_diff(args: DiffArgs) -> Result<(), String> {
-    ensure_repo()?;
+    let root = std::env::current_dir()
+        .map_err(|err| format!("failed to determine current directory: {err}"))?;
+    let rendered = diff_text(&root, &args)?;
+    write_stdout(&rendered)
+}
+
+/// Render a compact diff for an explicit repository root.
+pub fn diff_text(root: &Path, args: &DiffArgs) -> Result<String, String> {
+    ensure_repo(root)?;
     let mut git_args = vec![
         "diff".to_string(),
         "--no-color".to_string(),
@@ -53,7 +61,7 @@ pub fn run_diff(args: DiffArgs) -> Result<(), String> {
         git_args.push(path.to_string_lossy().into_owned());
     }
 
-    let output = run_git(&git_args)?;
+    let output = run_git(root, &git_args)?;
     if !output.success {
         return Err(format!(
             "git diff failed: {}",
@@ -61,14 +69,21 @@ pub fn run_diff(args: DiffArgs) -> Result<(), String> {
         ));
     }
     let files = parse_diff(&output.stdout);
-    let rendered = render_diff(&files, args.stat);
-    write_stdout(&rendered)
+    Ok(render_diff(&files, args.stat))
 }
 
 /// Entry point for `ripseek blame <PATH>[:START-END] [--json]`.
 pub fn run_blame(args: BlameArgs) -> Result<(), String> {
+    let root = std::env::current_dir()
+        .map_err(|err| format!("failed to determine current directory: {err}"))?;
+    let rendered = blame_text(&root, &args)?;
+    write_stdout(&rendered)
+}
+
+/// Render compact blame output for an explicit repository root.
+pub fn blame_text(root: &Path, args: &BlameArgs) -> Result<String, String> {
     let (path, range) = parse_blame_target(&args.target)?;
-    ensure_repo()?;
+    ensure_repo(root)?;
     let path_text = clean_display_path(&path);
     let mut git_args = vec!["blame".to_string(), "--line-porcelain".to_string()];
     if let Some((start, end)) = range {
@@ -78,7 +93,7 @@ pub fn run_blame(args: BlameArgs) -> Result<(), String> {
     git_args.push("--".to_string());
     git_args.push(path.to_string_lossy().into_owned());
 
-    let output = run_git(&git_args)?;
+    let output = run_git(root, &git_args)?;
     if !output.success {
         return Err(format!(
             "git blame failed for {path_text}: {}",
@@ -107,19 +122,23 @@ pub fn run_blame(args: BlameArgs) -> Result<(), String> {
             ));
         }
     }
-    write_stdout(&rendered)
+    Ok(rendered)
 }
 
-fn ensure_repo() -> Result<(), String> {
-    let output = run_git(&["rev-parse".to_string(), "--is-inside-work-tree".to_string()])?;
+fn ensure_repo(root: &Path) -> Result<(), String> {
+    let output = run_git(
+        root,
+        &["rev-parse".to_string(), "--is-inside-work-tree".to_string()],
+    )?;
     if !output.success || output.stdout.trim() != "true" {
         return Err("not inside a git repository".to_string());
     }
     Ok(())
 }
 
-fn run_git(args: &[String]) -> Result<GitOutput, String> {
+fn run_git(root: &Path, args: &[String]) -> Result<GitOutput, String> {
     let output = Command::new("git")
+        .current_dir(root)
         .args(args)
         .env("GIT_PAGER", "cat")
         .env("GIT_TERMINAL_PROMPT", "0")
