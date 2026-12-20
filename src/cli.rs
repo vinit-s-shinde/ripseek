@@ -133,6 +133,20 @@ pub struct Cli {
     #[arg(long = "sort")]
     pub sort: bool,
 
+    /// Attach enclosing symbol details and group noisy test/generated matches
+    #[arg(
+        long = "shape",
+        conflicts_with_all = ["files", "files_with_matches", "count", "files_without_match"]
+    )]
+    pub shape: bool,
+
+    /// Collapse near-duplicate matches into one canonical hit plus similar locations
+    #[arg(
+        long = "dedup",
+        conflicts_with_all = ["files", "files_with_matches", "count", "files_without_match"]
+    )]
+    pub dedup: bool,
+
     /// Print scan statistics to stderr
     #[arg(long = "stats")]
     pub stats: bool,
@@ -155,6 +169,15 @@ pub enum Commands {
     Err(ErrArgs),
     /// Configure installed AI coding agents to use ripseek
     Setup(SetupArgs),
+    /// Generate a safe, redacted bug report draft and prefilled issue URL
+    #[command(alias = "feedback")]
+    Report(ReportArgs),
+    /// Extract a single symbol definition by name
+    Sym(SymArgs),
+    /// Show a compact summary of uncommitted git changes
+    Diff(DiffArgs),
+    /// Show compact line ownership from git blame
+    Blame(BlameArgs),
 }
 
 /// Arguments for `ripseek map [PATH]`.
@@ -246,6 +269,136 @@ pub struct ErrArgs {
         value_name = "COMMAND"
     )]
     pub command: Vec<String>,
+}
+
+/// Arguments for `ripseek report`.
+#[derive(Args, Debug, Clone)]
+pub struct ReportArgs {
+    /// Command line that triggered the issue (secrets and home paths are redacted)
+    #[arg(long = "command", value_name = "COMMAND")]
+    pub command: Option<String>,
+
+    /// Error message or traceback to include (truncated and redacted)
+    #[arg(long = "error", value_name = "TEXT")]
+    pub error: Option<String>,
+
+    /// Extra context or reproduction notes (truncated and redacted)
+    #[arg(long = "notes", value_name = "TEXT")]
+    pub notes: Option<String>,
+
+    /// Emit the report draft as a single JSON record
+    #[arg(long = "json")]
+    pub json: bool,
+}
+
+/// Arguments for `ripseek sym <NAME> [PATH]`.
+#[derive(Args, Debug, Clone)]
+pub struct SymArgs {
+    /// Symbol name to find (exact match)
+    pub name: String,
+
+    /// File or directory to search (default: .)
+    #[arg(default_value = ".")]
+    pub path: PathBuf,
+
+    /// Emit newline-delimited JSON records
+    #[arg(long = "json")]
+    pub json: bool,
+
+    /// Print only the declaration signature, without the body
+    #[arg(long = "signature-only")]
+    pub signature_only: bool,
+}
+
+/// Arguments for `ripseek diff [PATH]`.
+#[derive(Args, Debug, Clone)]
+pub struct DiffArgs {
+    /// Optional file or directory to limit the diff
+    pub path: Option<PathBuf>,
+
+    /// Show staged changes instead of unstaged working tree changes
+    #[arg(long = "staged")]
+    pub staged: bool,
+
+    /// Show compact per-file change counts only
+    #[arg(long = "stat")]
+    pub stat: bool,
+}
+
+/// Arguments for `ripseek blame <PATH>[:START-END]`.
+#[derive(Args, Debug, Clone)]
+pub struct BlameArgs {
+    /// File path, optionally with a 1-indexed inclusive :START-END range
+    pub target: String,
+
+    /// Emit newline-delimited JSON records
+    #[arg(long = "json")]
+    pub json: bool,
+}
+
+/// Arguments for `ripseek undo [--list] [--id <BATCH_ID>] [--dry-run]`.
+#[derive(Args, Debug, Clone)]
+pub struct UndoArgs {
+    /// List saved edit checkpoints instead of restoring one
+    #[arg(long = "list", conflicts_with = "id")]
+    pub list: bool,
+
+    /// Restore a specific checkpoint batch ID instead of the latest one
+    #[arg(long = "id", value_name = "BATCH_ID")]
+    pub id: Option<String>,
+
+    /// Preview what would be restored without modifying files
+    #[arg(long = "dry-run")]
+    pub dry_run: bool,
+}
+
+/// Arguments for `ripseek memory [add|list|check]`.
+#[derive(Args, Debug, Clone)]
+pub struct MemoryArgs {
+    /// Optional action; omitting it lists stored facts
+    #[command(subcommand)]
+    pub action: Option<MemoryAction>,
+}
+
+/// Subcommands for `ripseek memory`.
+#[derive(Subcommand, Debug, Clone)]
+pub enum MemoryAction {
+    /// Add a scoped fact for files matching a glob
+    Add(MemoryAddArgs),
+    /// List scoped facts from .ripseek/facts.json
+    List(MemoryListArgs),
+    /// Validate facts or show facts matching file paths
+    Check(MemoryCheckArgs),
+}
+
+/// Arguments for `ripseek memory add <GLOB> <FACT>`.
+#[derive(Args, Debug, Clone)]
+pub struct MemoryAddArgs {
+    /// File glob such as src/auth/** or *.rs
+    pub glob: String,
+
+    /// Short invariant attached when matching files are read or edited
+    pub fact: String,
+}
+
+/// Arguments for `ripseek memory list [--json]`.
+#[derive(Args, Debug, Clone)]
+pub struct MemoryListArgs {
+    /// Emit newline-delimited JSON records
+    #[arg(long = "json")]
+    pub json: bool,
+}
+
+/// Arguments for `ripseek memory check [PATHS]... [--json]`.
+#[derive(Args, Debug, Clone)]
+pub struct MemoryCheckArgs {
+    /// File paths to match against stored facts (omit to validate the store)
+    #[arg(value_name = "PATHS")]
+    pub paths: Vec<String>,
+
+    /// Emit newline-delimited JSON records
+    #[arg(long = "json")]
+    pub json: bool,
 }
 
 /// Parse a worker-thread count, rejecting zero.
@@ -590,5 +743,107 @@ mod tests {
         }
 
         assert!(Cli::try_parse_from(["ripseek", "setup", "--global", "--project"]).is_err());
+    }
+
+    #[test]
+    fn phase_one_flags_and_subcommands_parse() {
+        let shape =
+            Cli::try_parse_from(["ripseek", "-a", "--shape", "needle", "."]).expect("shape args");
+        assert!(shape.shape);
+        assert!(!shape.dedup);
+        let dedup = Cli::try_parse_from(["ripseek", "--dedup", "--sort", "needle", "."])
+            .expect("dedup args");
+        assert!(dedup.dedup);
+        assert!(dedup.sort);
+        let both = Cli::try_parse_from(["ripseek", "--shape", "--dedup", "needle", "."])
+            .expect("shape+dedup args");
+        assert!(both.shape && both.dedup);
+        assert!(Cli::try_parse_from(["ripseek", "--shape", "-l", "needle", "."]).is_err());
+        assert!(Cli::try_parse_from(["ripseek", "--dedup", "-c", "needle", "."]).is_err());
+
+        let report = Cli::try_parse_from([
+            "ripseek",
+            "report",
+            "--command",
+            "ripseek --json needle .",
+            "--error",
+            "broken JSON",
+            "--notes",
+            "timing 120ms",
+            "--json",
+        ])
+        .expect("report args");
+        match report.command {
+            Some(Commands::Report(args)) => {
+                assert_eq!(args.command.as_deref(), Some("ripseek --json needle ."));
+                assert_eq!(args.error.as_deref(), Some("broken JSON"));
+                assert_eq!(args.notes.as_deref(), Some("timing 120ms"));
+                assert!(args.json);
+            }
+            other => panic!("expected report command, got {other:?}"),
+        }
+        let feedback = Cli::try_parse_from(["ripseek", "feedback"]).expect("feedback alias");
+        assert!(matches!(feedback.command, Some(Commands::Report(_))));
+
+        let sym = Cli::try_parse_from([
+            "ripseek",
+            "sym",
+            "search",
+            "src",
+            "--json",
+            "--signature-only",
+        ])
+        .expect("sym args");
+        match sym.command {
+            Some(Commands::Sym(args)) => {
+                assert_eq!(args.name, "search");
+                assert_eq!(args.path, PathBuf::from("src"));
+                assert!(args.json);
+                assert!(args.signature_only);
+            }
+            other => panic!("expected sym command, got {other:?}"),
+        }
+        let default_sym = Cli::try_parse_from(["ripseek", "sym", "main"]).expect("sym default");
+        match default_sym.command {
+            Some(Commands::Sym(args)) => {
+                assert_eq!(args.name, "main");
+                assert_eq!(args.path, PathBuf::from("."));
+                assert!(!args.json);
+                assert!(!args.signature_only);
+            }
+            other => panic!("expected sym command, got {other:?}"),
+        }
+        assert!(Cli::try_parse_from(["ripseek", "sym"]).is_err());
+
+        let diff = Cli::try_parse_from(["ripseek", "diff", "src", "--staged", "--stat"])
+            .expect("diff args");
+        match diff.command {
+            Some(Commands::Diff(args)) => {
+                assert_eq!(args.path, Some(PathBuf::from("src")));
+                assert!(args.staged);
+                assert!(args.stat);
+            }
+            other => panic!("expected diff command, got {other:?}"),
+        }
+        let default_diff = Cli::try_parse_from(["ripseek", "diff"]).expect("diff default");
+        match default_diff.command {
+            Some(Commands::Diff(args)) => {
+                assert!(args.path.is_none());
+                assert!(!args.staged);
+                assert!(!args.stat);
+            }
+            other => panic!("expected diff command, got {other:?}"),
+        }
+
+        let blame = Cli::try_parse_from(["ripseek", "blame", "src/app.rs:1-10", "--json"])
+            .expect("blame args");
+        match blame.command {
+            Some(Commands::Blame(args)) => {
+                assert_eq!(args.target, "src/app.rs:1-10");
+                assert!(args.json);
+            }
+            other => panic!("expected blame command, got {other:?}"),
+        }
+        assert!(Cli::try_parse_from(["ripseek", "blame"]).is_err());
     }
 }

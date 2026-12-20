@@ -541,3 +541,352 @@ fn outline_lists_definitions_only() {
     assert!(!anded_out.contains("fn main"), "{anded_out}");
     assert!(!anded_out.contains("def run"), "{anded_out}");
 }
+
+#[test]
+fn shape_attaches_symbols_groups_noisy_paths_and_keeps_default_output_unchanged() {
+    let dir = TestDir::new();
+    dir.write(
+        "src/service.rs",
+        "pub fn search_service(query: &str) -> usize {\n    let needle = query.len();\n    let total = query.len() + 1;\n    total\n}\n",
+    );
+    dir.write(
+        "tests/service_test.rs",
+        "pub fn test_search() {\n    let needle = 1;\n    let total = 2;\n    total\n}\n",
+    );
+    dir.write(
+        "generated/client.rs",
+        "pub fn make_client() {\n    let needle = build();\n    let total = 3;\n    total\n}\n",
+    );
+    dir.write("notes.txt", "needle\n");
+
+    let plain = ripseek(dir.path(), &["-a", "-F", "--sort", "needle", "."]);
+    assert!(plain.status.success());
+    let plain_out = stdout(&plain);
+    assert!(!plain_out.contains("in function"), "{plain_out}");
+    assert!(
+        !plain_out.contains("tests / mocks / generated"),
+        "{plain_out}"
+    );
+    assert_eq!(non_empty_lines(&plain).len(), 4, "{plain_out}");
+
+    let shaped = ripseek(
+        dir.path(),
+        &["-a", "-F", "--shape", "--sort", "needle", "."],
+    );
+    assert!(shaped.status.success());
+    let out = stdout(&shaped).replace('\\', "/");
+    assert!(
+        out.contains(
+            "in function search_service L1-5: pub fn search_service(query: &str) -> usize"
+        ),
+        "{out}"
+    );
+    assert!(
+        out.contains("service.rs:2:let needle = query.len();"),
+        "{out}"
+    );
+    assert!(
+        out.contains("tests / mocks / generated: 2 hits in 2 files"),
+        "{out}"
+    );
+    let service_idx = out
+        .find("service.rs:2:")
+        .unwrap_or_else(|| panic!("missing service hit: {out}"));
+    let notes_idx = out
+        .find("notes.txt:1:")
+        .unwrap_or_else(|| panic!("missing notes hit: {out}"));
+    let summary_idx = out
+        .find("tests / mocks / generated: 2 hits in 2 files")
+        .unwrap_or_else(|| panic!("missing group summary: {out}"));
+    let generated_idx = out
+        .find("generated/client.rs:2:")
+        .unwrap_or_else(|| panic!("missing generated hit: {out}"));
+    let test_idx = out
+        .find("tests/service_test.rs:2:")
+        .unwrap_or_else(|| panic!("missing test hit: {out}"));
+    assert!(
+        service_idx < summary_idx && notes_idx < summary_idx,
+        "source hits should come before the summary:\n{out}"
+    );
+    assert!(
+        summary_idx < generated_idx && summary_idx < test_idx,
+        "noisy hits should come after the summary:\n{out}"
+    );
+
+    let human = ripseek(dir.path(), &["-F", "--shape", "--sort", "needle", "."]);
+    assert!(human.status.success());
+    let human_out = stdout(&human).replace('\\', "/");
+    assert!(
+        human_out.contains("service.rs:2:     let needle = query.len();"),
+        "{human_out}"
+    );
+    assert!(
+        human_out.contains("  in function search_service L1-5:"),
+        "{human_out}"
+    );
+    assert!(
+        human_out.contains("tests / mocks / generated: 2 hits in 2 files"),
+        "{human_out}"
+    );
+
+    let json = ripseek(
+        dir.path(),
+        &["--json", "-F", "--shape", "--sort", "needle", "."],
+    );
+    assert!(json.status.success());
+    let records = json_lines(&json);
+    assert_eq!(records.len(), 5, "{records:?}");
+    let summary_pos = records
+        .iter()
+        .position(|record| record["type"] == "group_summary")
+        .unwrap_or_else(|| panic!("missing summary record: {records:?}"));
+    let summary = &records[summary_pos];
+    assert_eq!(summary["group"], "test_or_generated");
+    assert_eq!(summary["hits"], 2);
+    assert_eq!(summary["files"], 2);
+
+    let service_pos = records
+        .iter()
+        .position(|record| {
+            record["type"] == "match"
+                && record["path"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .replace('\\', "/")
+                    .ends_with("src/service.rs")
+        })
+        .unwrap_or_else(|| panic!("missing service record: {records:?}"));
+    assert!(service_pos < summary_pos, "{records:?}");
+    let service = &records[service_pos];
+    assert_eq!(service["group"], "source");
+    assert_eq!(service["line"], 2);
+    let symbol = &service["symbol"];
+    assert_eq!(symbol["kind"], "function");
+    assert_eq!(symbol["name"], "search_service");
+    assert_eq!(
+        symbol["signature"],
+        "pub fn search_service(query: &str) -> usize"
+    );
+    assert_eq!(symbol["start_line"], 1);
+    assert_eq!(symbol["end_line"], 5);
+
+    let notes_pos = records
+        .iter()
+        .position(|record| {
+            record["path"]
+                .as_str()
+                .unwrap_or_default()
+                .replace('\\', "/")
+                .ends_with("notes.txt")
+        })
+        .unwrap_or_else(|| panic!("missing notes record: {records:?}"));
+    assert!(notes_pos < summary_pos, "{records:?}");
+    assert_eq!(records[notes_pos]["group"], "source");
+    assert!(
+        records[notes_pos].get("symbol").is_none(),
+        "plain text hit should not have a symbol: {}",
+        records[notes_pos]
+    );
+
+    let noisy = &records[summary_pos + 1..];
+    assert_eq!(noisy.len(), 2, "{noisy:?}");
+    for record in noisy {
+        assert_eq!(record["type"], "match");
+        assert_eq!(record["group"], "test_or_generated");
+    }
+
+    let conflict = ripseek(dir.path(), &["-l", "--shape", "needle", "."]);
+    assert_eq!(conflict.status.code(), Some(2));
+}
+
+#[test]
+fn dedup_collapses_near_duplicates_down_ranks_noise_and_is_deterministic() {
+    let dir = TestDir::new();
+    dir.write("src/a.rs", "let user = make_user(1);\n");
+    dir.write("src/b.rs", "let user = make_user(2);\n");
+    dir.write("src/c.rs", "let total = compute_total(items, settings);\n");
+    dir.write(
+        "src/noise.rs",
+        "// ----------------------------------------------------------------\n",
+    );
+    dir.write(
+        "generated/client.rs",
+        "let response = fetch_client_payload(request);\n",
+    );
+    dir.write("generated/wrapper.rs", "let user = make_user(3);\n");
+
+    let plain = ripseek(dir.path(), &["-a", "--sort", ".", "."]);
+    assert!(plain.status.success());
+    let plain_out = stdout(&plain);
+    assert_eq!(non_empty_lines(&plain).len(), 6, "{plain_out}");
+    assert!(!plain_out.contains("similar"), "{plain_out}");
+
+    let dedup = ripseek(dir.path(), &["-a", "--dedup", "--sort", ".", "."]);
+    assert!(dedup.status.success());
+    let out = stdout(&dedup).replace('\\', "/");
+    assert!(out.contains("let user = make_user(1);"), "{out}");
+    assert!(!out.contains("make_user(2)"), "{out}");
+    assert!(!out.contains("make_user(3)"), "{out}");
+    assert!(out.contains("+ 2 similar:"), "{out}");
+    assert!(
+        out.matches("(low-signal: repetitive or generated snippet)")
+            .count()
+            == 2,
+        "{out}"
+    );
+
+    let a_idx = out
+        .find("src/a.rs:1:")
+        .unwrap_or_else(|| panic!("missing canonical a hit: {out}"));
+    let similar_idx = out
+        .find("+ 2 similar:")
+        .unwrap_or_else(|| panic!("missing similar annotation: {out}"));
+    let c_idx = out
+        .find("src/c.rs:1:")
+        .unwrap_or_else(|| panic!("missing normal c hit: {out}"));
+    let client_idx = out
+        .find("generated/client.rs:1:")
+        .unwrap_or_else(|| panic!("missing generated hit: {out}"));
+    let noise_idx = out
+        .find("src/noise.rs:1:")
+        .unwrap_or_else(|| panic!("missing noise hit: {out}"));
+    assert!(a_idx < similar_idx && similar_idx < c_idx, "{out}");
+    assert!(c_idx < client_idx, "normal hits should come first:\n{out}");
+    assert!(c_idx < noise_idx, "normal hits should come first:\n{out}");
+    assert!(out.contains("b.rs:1"), "{out}");
+    assert!(out.contains("wrapper.rs:1"), "{out}");
+    assert!(
+        out.find("(low-signal").expect("low-signal note") > c_idx,
+        "low-signal hits should be down-ranked:\n{out}"
+    );
+
+    let json_args = ["--json", "--dedup", "--sort", ".", "."];
+    let json_one = ripseek(dir.path(), &json_args);
+    assert!(json_one.status.success());
+    let json_two = ripseek(dir.path(), &json_args);
+    assert!(json_two.status.success());
+    assert_eq!(
+        stdout(&json_one),
+        stdout(&json_two),
+        "dedup output should be deterministic with --sort"
+    );
+
+    let records = json_lines(&json_one);
+    assert_eq!(records.len(), 4, "{records:?}");
+    let idx_by_suffix = |suffix: &str| {
+        records
+            .iter()
+            .position(|record| {
+                record["path"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .replace('\\', "/")
+                    .ends_with(suffix)
+            })
+            .unwrap_or_else(|| panic!("missing {suffix} in {records:?}"))
+    };
+    let a_pos = idx_by_suffix("src/a.rs");
+    let c_pos = idx_by_suffix("src/c.rs");
+    let client_pos = idx_by_suffix("generated/client.rs");
+    let noise_pos = idx_by_suffix("src/noise.rs");
+    assert!(
+        a_pos < c_pos && c_pos < client_pos && c_pos < noise_pos,
+        "{records:?}"
+    );
+
+    let a_record = &records[a_pos];
+    assert_eq!(a_record["type"], "match");
+    assert_eq!(a_record["line"], 1);
+    assert_eq!(a_record["similar_count"], 2);
+    assert!(
+        a_record.get("low_signal").is_none(),
+        "canonical source hit should not be low-signal: {a_record}"
+    );
+    let similar = a_record["similar"]
+        .as_array()
+        .unwrap_or_else(|| panic!("missing similar array: {a_record}"));
+    assert_eq!(similar.len(), 2, "{similar:?}");
+    let similar_paths: Vec<(String, u64)> = similar
+        .iter()
+        .map(|location| {
+            (
+                location["path"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .replace('\\', "/"),
+                location["line"].as_u64().unwrap_or_default(),
+            )
+        })
+        .collect();
+    assert!(
+        similar_paths
+            .iter()
+            .any(|(path, line)| path.ends_with("src/b.rs") && *line == 1),
+        "{similar_paths:?}"
+    );
+    assert!(
+        similar_paths
+            .iter()
+            .any(|(path, line)| path.ends_with("generated/wrapper.rs") && *line == 1),
+        "{similar_paths:?}"
+    );
+
+    let c_record = &records[c_pos];
+    assert!(c_record.get("similar").is_none(), "{c_record}");
+    assert!(c_record.get("similar_count").is_none(), "{c_record}");
+    assert!(c_record.get("low_signal").is_none(), "{c_record}");
+    assert_eq!(records[client_pos]["low_signal"], true);
+    assert_eq!(records[noise_pos]["low_signal"], true);
+
+    let conflict = ripseek(dir.path(), &["-c", "--dedup", ".", "."]);
+    assert_eq!(conflict.status.code(), Some(2));
+}
+
+#[test]
+fn shape_and_dedup_compose_on_the_same_hits() {
+    let dir = TestDir::new();
+    dir.write(
+        "src/main.rs",
+        "pub fn run() {\n    let token = make_token(1);\n    let total = 1;\n    total\n}\n",
+    );
+    dir.write(
+        "tests/main_test.rs",
+        "fn check() {\n    let token = make_token(2);\n    let total = 2;\n    total\n}\n",
+    );
+
+    let output = ripseek(
+        dir.path(),
+        &["--json", "-F", "--shape", "--dedup", "--sort", "token", "."],
+    );
+    assert!(output.status.success());
+    let records = json_lines(&output);
+    assert_eq!(records.len(), 1, "{records:?}");
+    let record = &records[0];
+    assert_eq!(record["type"], "match");
+    assert_eq!(record["group"], "source");
+    assert_eq!(record["line"], 2);
+    assert_eq!(record["symbol"]["kind"], "function");
+    assert_eq!(record["symbol"]["name"], "run");
+    assert_eq!(record["symbol"]["start_line"], 1);
+    assert_eq!(record["symbol"]["end_line"], 5);
+    assert_eq!(record["similar_count"], 1);
+    let similar = record["similar"]
+        .as_array()
+        .unwrap_or_else(|| panic!("missing similar locations: {record}"));
+    assert_eq!(similar.len(), 1, "{similar:?}");
+    assert!(
+        similar[0]["path"]
+            .as_str()
+            .unwrap_or_default()
+            .replace('\\', "/")
+            .ends_with("tests/main_test.rs"),
+        "{similar:?}"
+    );
+    assert_eq!(similar[0]["line"], 2);
+    assert!(
+        records
+            .iter()
+            .all(|record| record["type"] != "group_summary"),
+        "{records:?}"
+    );
+}

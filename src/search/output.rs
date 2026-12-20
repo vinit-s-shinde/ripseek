@@ -1,4 +1,4 @@
-use crate::searcher::{SearchHit, SearchMode, StatsSnapshot};
+use crate::search::searcher::{SearchHit, SearchMode, StatsSnapshot};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
@@ -132,6 +132,126 @@ impl<W: Write> Renderer<W> {
                 self.last_line_path = Some(path.clone());
                 self.last_line_num = *line_num;
                 self.wrote_line = true;
+            }
+            SearchHit::ShapedLine {
+                path,
+                line_num,
+                text,
+                match_offset,
+                symbol,
+                similar,
+                low_signal,
+                group,
+            } => {
+                self.matches += 1 + similar.len();
+
+                if self.json {
+                    let mut object = serde_json::Map::new();
+                    object.insert("path".into(), path.to_string_lossy().into_owned().into());
+                    object.insert("line".into(), (*line_num).into());
+                    object.insert("text".into(), text.clone().into());
+                    object.insert("type".into(), "match".into());
+                    object.insert("group".into(), group.as_str().into());
+                    if let Some(symbol) = symbol {
+                        let mut symbol_object = serde_json::Map::new();
+                        symbol_object.insert("kind".into(), symbol.kind.into());
+                        if let Some(name) = &symbol.name {
+                            symbol_object.insert("name".into(), name.clone().into());
+                        }
+                        symbol_object
+                            .insert("signature".into(), symbol.signature.text.clone().into());
+                        symbol_object.insert("start_line".into(), symbol.span.start.into());
+                        symbol_object.insert("end_line".into(), symbol.span.end.into());
+                        object.insert("symbol".into(), serde_json::Value::Object(symbol_object));
+                    }
+                    if !similar.is_empty() {
+                        object.insert("similar_count".into(), similar.len().into());
+                        let locations: Vec<serde_json::Value> = similar
+                            .iter()
+                            .map(|location| {
+                                serde_json::json!({
+                                    "path": location.path.to_string_lossy(),
+                                    "line": location.line,
+                                })
+                            })
+                            .collect();
+                        object.insert("similar".into(), serde_json::Value::Array(locations));
+                    }
+                    if *low_signal {
+                        object.insert("low_signal".into(), true.into());
+                    }
+                    self.write_record(&serde_json::Value::Object(object).to_string());
+                } else {
+                    let base = if self.agent {
+                        let snippet = agent_snippet(text, *match_offset);
+                        format!("{}:{}{}{}", path.display(), line_num, ':', snippet)
+                    } else {
+                        format!("{}:{}: {}", path.display(), line_num, text)
+                    };
+                    self.write_record(&base);
+
+                    if let Some(symbol) = symbol {
+                        let name = symbol
+                            .name
+                            .as_deref()
+                            .map(|name| format!(" {name}"))
+                            .unwrap_or_default();
+                        let annotation = format!(
+                            "  in {}{} L{}-{}: {}",
+                            symbol.kind,
+                            name,
+                            symbol.span.start,
+                            symbol.span.end,
+                            symbol.signature.text
+                        );
+                        self.write_record(&annotation);
+                    }
+
+                    if !similar.is_empty() {
+                        const MAX_LOCATIONS: usize = 12;
+                        let shown = similar
+                            .iter()
+                            .take(MAX_LOCATIONS)
+                            .map(|location| {
+                                format!("{}:{}", location.path.display(), location.line)
+                            })
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        let extra = similar.len().saturating_sub(MAX_LOCATIONS);
+                        let more = if extra > 0 {
+                            format!(", ... (+{extra} more)")
+                        } else {
+                            String::new()
+                        };
+                        self.write_record(&format!("  + {} similar: {shown}{more}", similar.len()));
+                    }
+
+                    if *low_signal {
+                        self.write_record("  (low-signal: repetitive or generated snippet)");
+                    }
+                }
+
+                self.last_line_path = Some(path.clone());
+                self.last_line_num = *line_num;
+                self.wrote_line = true;
+            }
+            SearchHit::GroupSummary { group, hits, files } => {
+                if self.json {
+                    let record = serde_json::json!({
+                        "type": "group_summary",
+                        "group": group.as_str(),
+                        "hits": hits,
+                        "files": files,
+                    });
+                    self.write_record(&record.to_string());
+                } else {
+                    self.write_record(&format!(
+                        "\n{}: {} hits in {} files",
+                        group.label(),
+                        hits,
+                        files
+                    ));
+                }
             }
         }
     }

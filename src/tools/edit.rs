@@ -1,7 +1,7 @@
 //! `ripseek edit`: validated, atomic batch search/replace edits.
 
+use crate::ast::syntax::LanguageId;
 use crate::cli::EditArgs;
-use crate::syntax::LanguageId;
 use regex::Regex;
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};

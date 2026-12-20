@@ -1,4 +1,5 @@
-use crate::matcher::Matcher;
+use crate::ast::syntax::Symbol;
+use crate::search::matcher::Matcher;
 use ignore::{DirEntry, WalkState};
 use memmap2::MmapOptions;
 use std::collections::VecDeque;
@@ -64,24 +65,72 @@ pub enum SearchHit {
         match_offset: Option<usize>,
         is_context: bool,
     },
+    /// A content match enriched by `--shape` and/or collapsed by `--dedup`.
+    ShapedLine {
+        path: PathBuf,
+        line_num: usize,
+        text: String,
+        match_offset: Option<usize>,
+        symbol: Option<Box<Symbol>>,
+        similar: Vec<SimilarLocation>,
+        low_signal: bool,
+        group: HitGroup,
+    },
+    /// Header/summary emitted before a grouped block of noisy paths.
+    GroupSummary {
+        group: HitGroup,
+        hits: usize,
+        files: usize,
+    },
     Count {
         path: PathBuf,
         count: usize,
     },
 }
 
+/// How a shaped match should be grouped in the output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HitGroup {
+    Source,
+    TestOrGenerated,
+}
+
+impl HitGroup {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Source => "source",
+            Self::TestOrGenerated => "test_or_generated",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Source => "source",
+            Self::TestOrGenerated => "tests / mocks / generated",
+        }
+    }
+}
+
+/// A collapsed near-duplicate location attached to a canonical match.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SimilarLocation {
+    pub path: PathBuf,
+    pub line: usize,
+}
+
 impl SearchHit {
     pub fn path(&self) -> &Path {
         match self {
             SearchHit::File(path) | SearchHit::Count { path, .. } => path,
-            SearchHit::Line { path, .. } => path,
+            SearchHit::Line { path, .. } | SearchHit::ShapedLine { path, .. } => path,
+            SearchHit::GroupSummary { .. } => Path::new(""),
         }
     }
 
     pub fn line_num(&self) -> usize {
         match self {
-            SearchHit::File(_) | SearchHit::Count { .. } => 0,
-            SearchHit::Line { line_num, .. } => *line_num,
+            SearchHit::File(_) | SearchHit::Count { .. } | SearchHit::GroupSummary { .. } => 0,
+            SearchHit::Line { line_num, .. } | SearchHit::ShapedLine { line_num, .. } => *line_num,
         }
     }
 }
@@ -661,7 +710,7 @@ fn release_slots(counter: &AtomicUsize, count: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::matcher::build_matcher;
+    use crate::search::matcher::build_matcher;
 
     fn config(
         ext_filter: Option<&str>,
@@ -732,7 +781,7 @@ mod tests {
         let mut config = config(None, None);
         config.matcher = build_matcher("", true, false).unwrap();
         config.outline =
-            Some(build_matcher(crate::matcher::OUTLINE_PATTERN, false, false).unwrap());
+            Some(build_matcher(crate::search::matcher::OUTLINE_PATTERN, false, false).unwrap());
         let result = scan_lines(
             &config,
             &[

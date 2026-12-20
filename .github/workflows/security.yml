@@ -143,13 +143,13 @@ jobs:
                               FAILURES.append(f"Unexpected include_bytes! in {path}:{lineno}: {line.strip()}")
                           if cmd_re.search(line):
                               cmd_hits.append(f"{path}:{lineno}")
-                              if path != "src/err.rs":
-                                  FAILURES.append(f"Unexpected Command::new outside src/err.rs at {path}:{lineno}")
+                              if path not in {"src/tools/err.rs", "src/tools/git.rs"}:
+                                  FAILURES.append(f"Unexpected Command::new outside src/tools/err.rs and src/tools/git.rs at {path}:{lineno}")
                           if unsafe_re.search(line):
-                              # Allow MmapOptions::map in searcher.rs/read.rs and OUTLINE_PATTERN regex literal
+                              # Allow MmapOptions::map in search/searcher.rs, tools/read.rs, and OUTLINE_PATTERN regex literal
                               allowed = (
-                                  ("MmapOptions::new().map" in line and path in {"src/searcher.rs", "src/read.rs"})
-                                  or (path == "src/matcher.rs" and "OUTLINE_PATTERN" in line)
+                                  ("MmapOptions::new().map" in line and path in {"src/search/searcher.rs", "src/tools/read.rs"})
+                                  or (path == "src/search/matcher.rs" and "OUTLINE_PATTERN" in line)
                                   or line.lstrip().startswith("//")
                               )
                               unsafe_hits.append(f"{path}:{lineno}")

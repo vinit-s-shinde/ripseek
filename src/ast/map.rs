@@ -1,14 +1,14 @@
 //! `ripseek map`: tree-sitter based structural outline of a repository.
 
+use crate::ast::syntax::{extract_symbols_with_parser, LanguageId};
 use crate::cli::MapArgs;
-use crate::syntax::{normalize_import_signature, normalize_signature, LanguageId};
 use ignore::{DirEntry, ParallelVisitor, ParallelVisitorBuilder, WalkBuilder, WalkState};
 use std::fs;
 use std::io::{self, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::SystemTime;
-use tree_sitter::{Node, Parser};
+use tree_sitter::Parser;
 
 /// Directories that are always skipped by `map`, even with custom ignore files.
 const HARD_SKIP_DIRS: &[&str] = &[".git", "target", "node_modules", "build", ".gradle"];
@@ -19,6 +19,17 @@ pub struct Symbol {
     pub line: usize,
     pub name: Option<String>,
     pub signature: String,
+}
+
+impl From<crate::ast::syntax::Symbol> for Symbol {
+    fn from(symbol: crate::ast::syntax::Symbol) -> Self {
+        Self {
+            kind: symbol.kind,
+            line: symbol.span.start,
+            name: symbol.name,
+            signature: symbol.signature.text,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -132,7 +143,12 @@ fn map_file(path: &Path, parser: &mut Parser, max_filesize: u64) -> Option<Mappe
     let line_count = text.lines().count();
     let language = LanguageId::from_path(path);
     let symbols = language
-        .map(|lang| extract_symbols_with_parser(&text, lang, parser))
+        .map(|lang| {
+            extract_symbols_with_parser(&text, lang, parser)
+                .into_iter()
+                .map(Symbol::from)
+                .collect()
+        })
         .unwrap_or_default();
     Some(MappedFile {
         path: clean_path(path),
@@ -288,178 +304,15 @@ fn render_json<W: Write>(
     Ok(())
 }
 
-/// Extract structural declarations from source using the language grammar.
-fn extract_symbols(source: &str, language: LanguageId) -> Vec<Symbol> {
-    let mut parser = Parser::new();
-    extract_symbols_with_parser(source, language, &mut parser)
-}
-
-fn extract_symbols_with_parser(
-    source: &str,
-    language: LanguageId,
-    parser: &mut Parser,
-) -> Vec<Symbol> {
-    let Some(tree) = language.parse_with_parser(parser, source) else {
-        return Vec::new();
-    };
-    let mut symbols = Vec::new();
-    visit_node(tree.root_node(), source, &mut symbols);
-    symbols
-}
-
-fn visit_node(node: Node<'_>, source: &str, symbols: &mut Vec<Symbol>) {
-    let kind = node.kind();
-
-    if matches!(kind, "export_statement") {
-        visit_export(node, source, symbols);
-        return;
-    }
-
-    if let Some(symbol_kind) = symbol_kind(node, source) {
-        symbols.push(make_symbol(node, source, symbol_kind));
-    }
-
-    let mut cursor = node.walk();
-    for child in node.named_children(&mut cursor) {
-        visit_node(child, source, symbols);
-    }
-}
-
-/// Handle JavaScript/TypeScript `export` wrappers so declarations keep their
-/// export prefix and re-exports count as imports.
-fn visit_export(node: Node<'_>, source: &str, symbols: &mut Vec<Symbol>) {
-    if let Some(declaration) = node.child_by_field_name("declaration") {
-        if let Some(kind) = symbol_kind_for_declaration(declaration, source) {
-            let symbol = make_symbol_span(node, declaration, source, kind);
-            symbols.push(symbol);
-            // Recurse into the wrapped declaration's children (methods etc.)
-            // without emitting the declaration itself a second time.
-            let mut cursor = declaration.walk();
-            for child in declaration.named_children(&mut cursor) {
-                visit_node(child, source, symbols);
-            }
-            return;
-        }
-        // Unrecognized declaration (e.g. `export const ...`): traverse it.
-        let mut cursor = node.walk();
-        for child in node.named_children(&mut cursor) {
-            visit_node(child, source, symbols);
-        }
-        return;
-    }
-
-    if node.child_by_field_name("source").is_some() {
-        let signature = normalize_import_signature(node_text(node, source));
-        if !signature.is_empty() {
-            symbols.push(Symbol {
-                kind: "import",
-                line: node.start_position().row + 1,
-                name: None,
-                signature,
-            });
-        }
-    }
-}
-
-fn symbol_kind(node: Node<'_>, source: &str) -> Option<&'static str> {
-    symbol_kind_for_declaration(node, source)
-}
-
-fn symbol_kind_for_declaration(node: Node<'_>, source: &str) -> Option<&'static str> {
-    let kind = node.kind();
-    match kind {
-        "use_declaration" | "import_declaration" | "import_statement" | "import_from_statement" => {
-            Some("import")
-        }
-        "class_declaration"
-        | "abstract_class_declaration"
-        | "record_declaration"
-        | "class_definition" => Some("class"),
-        "interface_declaration" => Some("interface"),
-        "struct_item" => Some("struct"),
-        "enum_item" | "enum_declaration" => Some("enum"),
-        "trait_item" => Some("trait"),
-        "impl_item" => Some("impl"),
-        "function_item"
-        | "function_signature_item"
-        | "function_declaration"
-        | "generator_function_declaration"
-        | "function_signature"
-        | "function_definition" => {
-            if is_method_context(node, source) {
-                Some("method")
-            } else {
-                Some("function")
-            }
-        }
-        "method_declaration"
-        | "constructor_declaration"
-        | "compact_constructor_declaration"
-        | "method_definition"
-        | "method_signature"
-        | "abstract_method_signature" => Some("method"),
-        _ => None,
-    }
-}
-
-fn is_method_context(node: Node<'_>, _source: &str) -> bool {
-    let mut current = node.parent();
-    while let Some(parent) = current {
-        match parent.kind() {
-            "impl_item" | "trait_item" | "class_definition" | "class_body" => return true,
-            _ => current = parent.parent(),
-        }
-    }
-    false
-}
-
-fn symbol_body(node: Node<'_>) -> Option<Node<'_>> {
-    node.child_by_field_name("body")
-}
-
-fn make_symbol(node: Node<'_>, source: &str, kind: &'static str) -> Symbol {
-    make_symbol_span(node, node, source, kind)
-}
-
-/// Build a symbol whose line starts at `outer` but whose body/header is read
-/// from `declaration` (used for `export` wrappers).
-fn make_symbol_span(
-    outer: Node<'_>,
-    declaration: Node<'_>,
-    source: &str,
-    kind: &'static str,
-) -> Symbol {
-    let line = outer.start_position().row + 1;
-    let name = declaration
-        .child_by_field_name("name")
-        .map(|name_node| node_text(name_node, source).to_string());
-    let signature = if kind == "import" {
-        normalize_import_signature(node_text(declaration, source))
-    } else if let Some(body) = symbol_body(declaration) {
-        let start = outer.start_byte();
-        let end = body.start_byte().max(start).min(declaration.end_byte());
-        normalize_signature(&source[start..end])
-    } else {
-        normalize_signature(node_text(declaration, source))
-    };
-    Symbol {
-        kind,
-        line,
-        name,
-        signature,
-    }
-}
-
-fn node_text<'a>(node: Node<'_>, source: &'a str) -> &'a str {
-    &source[node.start_byte()..node.end_byte()]
-}
-
 /// Map file paths to symbols for tests and callers that want the structured
 /// result without rendering CLI output.
 #[doc(hidden)]
 pub fn map_source(path: &Path, source: &str) -> Option<(String, Vec<Symbol>)> {
     let language = LanguageId::from_path(path)?;
-    let symbols = extract_symbols(source, language);
+    let symbols = crate::ast::syntax::extract_symbols(source, language)
+        .into_iter()
+        .map(Symbol::from)
+        .collect();
     Some((language.name().to_string(), symbols))
 }
 
@@ -469,7 +322,10 @@ mod tests {
 
     fn symbols_for(path: &str, source: &str) -> Vec<Symbol> {
         let language = LanguageId::from_path(Path::new(path)).expect("supported");
-        extract_symbols(source, language)
+        crate::ast::syntax::extract_symbols(source, language)
+            .into_iter()
+            .map(Symbol::from)
+            .collect()
     }
 
     fn signatures(symbols: &[Symbol]) -> Vec<&str> {
