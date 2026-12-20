@@ -1,0 +1,762 @@
+//! Zero-copy index schema, validation, and CSR call-graph construction.
+//!
+//! The same owned [`Index`] is serialized with `rkyv` and accessed through
+//! [`ArchivedIndex`] after safe `bytecheck` validation. Both directions of the
+//! call graph are stored as CSR arrays:
+//!
+//! * `callee_offsets` / `callee_targets`: forward (`callees`) adjacency.
+//! * `caller_offsets` / `caller_sources`: reverse (`callers`) adjacency.
+
+use rkyv::{Archive, Deserialize, Serialize};
+use std::collections::HashMap;
+
+/// Current on-disk schema version (stored in the binary header).
+pub const SCHEMA_VERSION: u32 = 1;
+
+/// Declaration kinds retained in the symbol table.
+pub const SUPPORTED_SYMBOL_KINDS: &[&str] = &[
+    "function",
+    "method",
+    "class",
+    "struct",
+    "enum",
+    "trait",
+    "interface",
+    "impl",
+];
+
+/// One indexed source file.
+#[derive(Archive, Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct FileEntry {
+    /// Normalized path relative to the indexed root (forward slashes).
+    pub path: String,
+    /// Language ID such as `rust`, `java`, `python`, `typescript`,
+    /// `tsx`, or `javascript`.
+    pub language: String,
+    /// Number of lines in the file.
+    pub line_count: u32,
+    /// Lowercase SHA-256 hex digest of the file bytes.
+    pub hash: String,
+}
+
+/// One declaration stub.
+#[derive(Archive, Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct SymbolEntry {
+    /// Stable zero-based symbol ID (equal to the symbol's table index).
+    pub id: u32,
+    /// Index into [`Index::files`].
+    pub file_id: u32,
+    /// Declaration kind (one of [`SUPPORTED_SYMBOL_KINDS`]).
+    pub kind: String,
+    /// Declared name (derived from the signature for unnamed `impl` blocks).
+    pub name: String,
+    /// Normalized declaration signature.
+    pub signature: String,
+    /// 1-indexed inclusive start line.
+    pub start_line: u32,
+    /// 1-indexed inclusive end line.
+    pub end_line: u32,
+}
+
+/// One import declaration attached to a file.
+#[derive(Archive, Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct ImportEntry {
+    /// Index into [`Index::files`].
+    pub file_id: u32,
+    /// 1-indexed line where the import starts.
+    pub line: u32,
+    /// Normalized import statement text.
+    pub signature: String,
+}
+
+/// Root archived index value.
+#[derive(Archive, Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct Index {
+    pub files: Vec<FileEntry>,
+    pub symbols: Vec<SymbolEntry>,
+    pub imports: Vec<ImportEntry>,
+    /// CSR row offsets into [`Index::raw_call_names`], one row per symbol.
+    pub raw_call_offsets: Vec<u32>,
+    /// Packed raw call/reference identifier names extracted from symbol bodies.
+    pub raw_call_names: Vec<String>,
+    /// Forward CSR offsets (`callees`), one row per symbol.
+    pub callee_offsets: Vec<u32>,
+    /// Forward CSR target symbol IDs (`callees`).
+    pub callee_targets: Vec<u32>,
+    /// Reverse CSR offsets (`callers`), one row per symbol.
+    pub caller_offsets: Vec<u32>,
+    /// Reverse CSR source symbol IDs (`callers`).
+    pub caller_sources: Vec<u32>,
+}
+
+impl Index {
+    /// Construct an index from tables and raw calls; CSR edges start empty.
+    pub fn new(
+        files: Vec<FileEntry>,
+        symbols: Vec<SymbolEntry>,
+        imports: Vec<ImportEntry>,
+        raw_call_offsets: Vec<u32>,
+        raw_call_names: Vec<String>,
+    ) -> Self {
+        Self {
+            files,
+            symbols,
+            imports,
+            raw_call_offsets,
+            raw_call_names,
+            callee_offsets: Vec::new(),
+            callee_targets: Vec::new(),
+            caller_offsets: Vec::new(),
+            caller_sources: Vec::new(),
+        }
+    }
+
+    /// Total number of resolved directed call/reference edges.
+    pub fn edge_count(&self) -> usize {
+        self.callee_targets.len()
+    }
+
+    /// Raw call/reference names extracted from a symbol's body.
+    pub fn raw_calls(&self, symbol_id: usize) -> Option<&[String]> {
+        raw_call_slice(
+            &self.raw_call_offsets,
+            &self.raw_call_names,
+            self.symbols.len(),
+            symbol_id,
+        )
+    }
+
+    /// Forward adjacency slice (`callees`) for a symbol ID.
+    pub fn callees(&self, symbol_id: usize) -> Option<&[u32]> {
+        edge_slice(
+            &self.callee_offsets,
+            &self.callee_targets,
+            self.symbols.len(),
+            symbol_id,
+        )
+    }
+
+    /// Reverse adjacency slice (`callers`) for a symbol ID.
+    pub fn callers(&self, symbol_id: usize) -> Option<&[u32]> {
+        edge_slice(
+            &self.caller_offsets,
+            &self.caller_sources,
+            self.symbols.len(),
+            symbol_id,
+        )
+    }
+
+    /// Resolve raw call names to symbol IDs and rebuild both CSR directions.
+    ///
+    /// Resolution is best-effort and deterministic: an identifier resolves to
+    /// same-file definitions when any exist, otherwise to every matching
+    /// definition in the repository. Per-source targets are sorted/deduplicated
+    /// and reverse adjacency preserves ascending source order.
+    pub fn rebuild_edges(&mut self) -> Result<(), String> {
+        let symbol_count = self.symbols.len();
+        u32::try_from(symbol_count).map_err(|_| "index has too many symbols".to_string())?;
+        validate_offset_values(
+            self.raw_call_offsets.len(),
+            self.raw_call_offsets.iter().copied(),
+            self.raw_call_names.len(),
+            symbol_count,
+            "raw call",
+        )?;
+
+        let mut by_name: HashMap<&str, Vec<u32>> = HashMap::new();
+        for (index, symbol) in self.symbols.iter().enumerate() {
+            let id = index as u32;
+            if symbol.id != id {
+                return Err(format!(
+                    "symbol {index} has id {}, expected {id}",
+                    symbol.id
+                ));
+            }
+            if !symbol.name.is_empty() {
+                by_name.entry(symbol.name.as_str()).or_default().push(id);
+            }
+        }
+
+        let mut callee_offsets = Vec::with_capacity(symbol_count + 1);
+        let mut callee_targets = Vec::new();
+        callee_offsets.push(0u32);
+
+        for source in 0..symbol_count {
+            let start = self.raw_call_offsets[source] as usize;
+            let end = self.raw_call_offsets[source + 1] as usize;
+            let source_file = self.symbols[source].file_id;
+            let mut targets = Vec::new();
+            for name in &self.raw_call_names[start..end] {
+                let Some(candidates) = by_name.get(name.as_str()) else {
+                    continue;
+                };
+                let same_file: Vec<u32> = candidates
+                    .iter()
+                    .copied()
+                    .filter(|&id| self.symbols[id as usize].file_id == source_file)
+                    .collect();
+                if same_file.is_empty() {
+                    targets.extend(candidates.iter().copied());
+                } else {
+                    targets.extend(same_file);
+                }
+            }
+            targets.sort_unstable();
+            targets.dedup();
+            callee_targets.extend(targets);
+            let edge_len = u32::try_from(callee_targets.len())
+                .map_err(|_| "index has too many edges".to_string())?;
+            callee_offsets.push(edge_len);
+        }
+
+        let mut caller_offsets = vec![0u32; symbol_count + 1];
+        for &target in &callee_targets {
+            let slot = target as usize + 1;
+            caller_offsets[slot] = caller_offsets[slot]
+                .checked_add(1)
+                .ok_or_else(|| "index has too many edges".to_string())?;
+        }
+        for index in 0..symbol_count {
+            caller_offsets[index + 1] = caller_offsets[index]
+                .checked_add(caller_offsets[index + 1])
+                .ok_or_else(|| "index has too many edges".to_string())?;
+        }
+
+        let mut next = caller_offsets.clone();
+        let mut caller_sources = vec![0u32; callee_targets.len()];
+        for source in 0..symbol_count {
+            let source_id = source as u32;
+            for &target_id in &callee_targets
+                [callee_offsets[source] as usize..callee_offsets[source + 1] as usize]
+            {
+                let target = target_id as usize;
+                let slot = next[target] as usize;
+                caller_sources[slot] = source_id;
+                next[target] = next[target]
+                    .checked_add(1)
+                    .ok_or_else(|| "index has too many edges".to_string())?;
+            }
+        }
+
+        self.callee_offsets = callee_offsets;
+        self.callee_targets = callee_targets;
+        self.caller_offsets = caller_offsets;
+        self.caller_sources = caller_sources;
+        Ok(())
+    }
+
+    /// Validate table bounds, CSR offsets, and semantic cross-references.
+    pub fn validate(&self) -> Result<(), String> {
+        for (index, file) in self.files.iter().enumerate() {
+            if file.path.is_empty() {
+                return Err(format!("file {index} has an empty path"));
+            }
+            if file.language.is_empty() {
+                return Err(format!("file {} has an empty language", file.path));
+            }
+            if file.hash.len() != 64 || !file.hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                return Err(format!("file {} has an invalid SHA-256 hash", file.path));
+            }
+        }
+
+        let symbol_count = self.symbols.len();
+        for (index, symbol) in self.symbols.iter().enumerate() {
+            let expected_id =
+                u32::try_from(index).map_err(|_| "index has too many symbols".to_string())?;
+            if symbol.id != expected_id {
+                return Err(format!(
+                    "symbol {index} has id {}, expected {expected_id}",
+                    symbol.id
+                ));
+            }
+            let Some(file) = self.files.get(symbol.file_id as usize) else {
+                return Err(format!(
+                    "symbol {} references missing file {}",
+                    symbol.name, symbol.file_id
+                ));
+            };
+            if !SUPPORTED_SYMBOL_KINDS.contains(&symbol.kind.as_str()) {
+                return Err(format!(
+                    "symbol {} has unsupported kind '{}'",
+                    symbol.name, symbol.kind
+                ));
+            }
+            if symbol.start_line == 0 || symbol.end_line < symbol.start_line {
+                return Err(format!(
+                    "symbol {} has invalid line span {}..={}",
+                    symbol.name, symbol.start_line, symbol.end_line
+                ));
+            }
+            if symbol.end_line > file.line_count {
+                return Err(format!(
+                    "symbol {} ends at line {}, beyond file {} line count {}",
+                    symbol.name, symbol.end_line, file.path, file.line_count
+                ));
+            }
+        }
+
+        for (index, import) in self.imports.iter().enumerate() {
+            let Some(file) = self.files.get(import.file_id as usize) else {
+                return Err(format!(
+                    "import {index} references missing file {}",
+                    import.file_id
+                ));
+            };
+            if import.signature.is_empty() {
+                return Err(format!("import {index} has an empty signature"));
+            }
+            if import.line == 0 || import.line > file.line_count {
+                return Err(format!(
+                    "import {index} has line {}, outside file {} lines 1..={}",
+                    import.line, file.path, file.line_count
+                ));
+            }
+        }
+
+        validate_offset_values(
+            self.raw_call_offsets.len(),
+            self.raw_call_offsets.iter().copied(),
+            self.raw_call_names.len(),
+            symbol_count,
+            "raw call",
+        )?;
+        validate_offset_values(
+            self.callee_offsets.len(),
+            self.callee_offsets.iter().copied(),
+            self.callee_targets.len(),
+            symbol_count,
+            "callee",
+        )?;
+        validate_offset_values(
+            self.caller_offsets.len(),
+            self.caller_offsets.iter().copied(),
+            self.caller_sources.len(),
+            symbol_count,
+            "caller",
+        )?;
+
+        if self.callee_targets.len() != self.caller_sources.len() {
+            return Err(format!(
+                "callee edge count {} does not match caller edge count {}",
+                self.callee_targets.len(),
+                self.caller_sources.len()
+            ));
+        }
+        for (index, &target) in self.callee_targets.iter().enumerate() {
+            if target as usize >= symbol_count {
+                return Err(format!(
+                    "callee target {target} at edge {index} is out of bounds"
+                ));
+            }
+        }
+        for (index, &source) in self.caller_sources.iter().enumerate() {
+            if source as usize >= symbol_count {
+                return Err(format!(
+                    "caller source {source} at edge {index} is out of bounds"
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Convenience zero-copy adjacency helpers on the validated archived schema.
+impl ArchivedIndex {
+    pub fn file_count(&self) -> usize {
+        self.files.len()
+    }
+
+    pub fn symbol_count(&self) -> usize {
+        self.symbols.len()
+    }
+
+    pub fn import_count(&self) -> usize {
+        self.imports.len()
+    }
+
+    pub fn raw_call_count(&self) -> usize {
+        self.raw_call_names.len()
+    }
+
+    pub fn edge_count(&self) -> usize {
+        self.callee_targets.len()
+    }
+
+    /// Forward adjacency (`callees`) for a symbol ID.
+    pub fn callees(&self, symbol_id: usize) -> Option<Vec<u32>> {
+        if symbol_id.checked_add(1)? >= self.callee_offsets.len() {
+            return None;
+        }
+        let offsets = self.callee_offsets.as_slice();
+        let start = offsets[symbol_id].to_native() as usize;
+        let end = offsets[symbol_id + 1].to_native() as usize;
+        let targets = self.callee_targets.as_slice();
+        if start > end || end > targets.len() {
+            return None;
+        }
+        Some(
+            targets[start..end]
+                .iter()
+                .map(|id| id.to_native())
+                .collect(),
+        )
+    }
+
+    /// Reverse adjacency (`callers`) for a symbol ID.
+    pub fn callers(&self, symbol_id: usize) -> Option<Vec<u32>> {
+        if symbol_id.checked_add(1)? >= self.caller_offsets.len() {
+            return None;
+        }
+        let offsets = self.caller_offsets.as_slice();
+        let start = offsets[symbol_id].to_native() as usize;
+        let end = offsets[symbol_id + 1].to_native() as usize;
+        let sources = self.caller_sources.as_slice();
+        if start > end || end > sources.len() {
+            return None;
+        }
+        Some(
+            sources[start..end]
+                .iter()
+                .map(|id| id.to_native())
+                .collect(),
+        )
+    }
+}
+
+fn raw_call_slice<'a>(
+    offsets: &[u32],
+    names: &'a [String],
+    symbol_count: usize,
+    symbol_id: usize,
+) -> Option<&'a [String]> {
+    let end_index = symbol_id.checked_add(1)?;
+    if symbol_id >= symbol_count || end_index >= offsets.len() {
+        return None;
+    }
+    let start = offsets[symbol_id] as usize;
+    let end = offsets[end_index] as usize;
+    if start > end || end > names.len() {
+        return None;
+    }
+    Some(&names[start..end])
+}
+
+fn edge_slice<'a>(
+    offsets: &[u32],
+    targets: &'a [u32],
+    symbol_count: usize,
+    symbol_id: usize,
+) -> Option<&'a [u32]> {
+    let end_index = symbol_id.checked_add(1)?;
+    if symbol_id >= symbol_count || end_index >= offsets.len() {
+        return None;
+    }
+    let start = offsets[symbol_id] as usize;
+    let end = offsets[end_index] as usize;
+    if start > end || end > targets.len() {
+        return None;
+    }
+    Some(&targets[start..end])
+}
+
+fn validate_offset_values<I>(
+    offset_count: usize,
+    values: I,
+    target_count: usize,
+    symbol_count: usize,
+    label: &str,
+) -> Result<(), String>
+where
+    I: IntoIterator<Item = u32>,
+{
+    let expected_offsets = symbol_count
+        .checked_add(1)
+        .ok_or_else(|| format!("{label} offset count overflow"))?;
+    if offset_count != expected_offsets {
+        return Err(format!(
+            "{label} offsets length {offset_count} does not match {symbol_count} symbols"
+        ));
+    }
+    let mut previous = 0u32;
+    let mut count = 0usize;
+    for (index, offset) in values.into_iter().enumerate() {
+        count += 1;
+        if index == 0 && offset != 0 {
+            return Err(format!("{label} offsets must start at 0"));
+        }
+        if offset < previous {
+            return Err(format!("{label} offsets are not monotonic at {index}"));
+        }
+        if offset as usize > target_count {
+            return Err(format!(
+                "{label} offset {index} ({offset}) exceeds {target_count} entries"
+            ));
+        }
+        previous = offset;
+    }
+    if count != offset_count {
+        return Err(format!(
+            "{label} offsets yielded {count} values, expected {offset_count}"
+        ));
+    }
+    if previous as usize != target_count {
+        return Err(format!(
+            "{label} offsets end at {previous} but found {target_count} entries"
+        ));
+    }
+    Ok(())
+}
+
+/// Validate the archived schema after safe `bytecheck` validation.
+pub fn validate_archived(index: &ArchivedIndex) -> Result<(), String> {
+    let file_count = index.files.len();
+    for (file_index, file) in index.files.as_slice().iter().enumerate() {
+        let path = file.path.as_str();
+        if path.is_empty() {
+            return Err(format!("file {file_index} has an empty path"));
+        }
+        if file.language.as_str().is_empty() {
+            return Err(format!("file {path} has an empty language"));
+        }
+        let hash = file.hash.as_str();
+        if hash.len() != 64 || !hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err(format!("file {path} has an invalid SHA-256 hash"));
+        }
+    }
+
+    let symbols = index.symbols.as_slice();
+    let symbol_count = symbols.len();
+    for (symbol_index, symbol) in symbols.iter().enumerate() {
+        let expected_id =
+            u32::try_from(symbol_index).map_err(|_| "index has too many symbols".to_string())?;
+        let id = symbol.id.to_native();
+        if id != expected_id {
+            return Err(format!(
+                "symbol {symbol_index} has id {id}, expected {expected_id}"
+            ));
+        }
+        let file_id = symbol.file_id.to_native() as usize;
+        if file_id >= file_count {
+            return Err(format!(
+                "symbol {} references missing file {file_id}",
+                symbol.name.as_str()
+            ));
+        }
+        let file = &index.files.as_slice()[file_id];
+        let kind = symbol.kind.as_str();
+        if !SUPPORTED_SYMBOL_KINDS.contains(&kind) {
+            return Err(format!(
+                "symbol {} has unsupported kind '{kind}'",
+                symbol.name.as_str()
+            ));
+        }
+        let start_line = symbol.start_line.to_native();
+        let end_line = symbol.end_line.to_native();
+        if start_line == 0 || end_line < start_line {
+            return Err(format!(
+                "symbol {} has invalid line span {start_line}..={end_line}",
+                symbol.name.as_str()
+            ));
+        }
+        if end_line > file.line_count.to_native() {
+            return Err(format!(
+                "symbol {} ends at line {end_line}, beyond file {} line count {}",
+                symbol.name.as_str(),
+                file.path.as_str(),
+                file.line_count.to_native()
+            ));
+        }
+    }
+
+    for (import_index, import) in index.imports.as_slice().iter().enumerate() {
+        let file_id = import.file_id.to_native() as usize;
+        if file_id >= file_count {
+            return Err(format!(
+                "import {import_index} references missing file {file_id}"
+            ));
+        }
+        let file = &index.files.as_slice()[file_id];
+        if import.signature.as_str().is_empty() {
+            return Err(format!("import {import_index} has an empty signature"));
+        }
+        let line = import.line.to_native();
+        if line == 0 || line > file.line_count.to_native() {
+            return Err(format!(
+                "import {import_index} has line {line}, outside file {} lines 1..={}",
+                file.path.as_str(),
+                file.line_count.to_native()
+            ));
+        }
+    }
+
+    validate_offset_values(
+        index.raw_call_offsets.len(),
+        index
+            .raw_call_offsets
+            .as_slice()
+            .iter()
+            .map(|value| value.to_native()),
+        index.raw_call_names.len(),
+        symbol_count,
+        "raw call",
+    )?;
+    validate_offset_values(
+        index.callee_offsets.len(),
+        index
+            .callee_offsets
+            .as_slice()
+            .iter()
+            .map(|value| value.to_native()),
+        index.callee_targets.len(),
+        symbol_count,
+        "callee",
+    )?;
+    validate_offset_values(
+        index.caller_offsets.len(),
+        index
+            .caller_offsets
+            .as_slice()
+            .iter()
+            .map(|value| value.to_native()),
+        index.caller_sources.len(),
+        symbol_count,
+        "caller",
+    )?;
+
+    if index.callee_targets.len() != index.caller_sources.len() {
+        return Err(format!(
+            "callee edge count {} does not match caller edge count {}",
+            index.callee_targets.len(),
+            index.caller_sources.len()
+        ));
+    }
+    for (edge_index, target) in index.callee_targets.as_slice().iter().enumerate() {
+        let target = target.to_native() as usize;
+        if target >= symbol_count {
+            return Err(format!(
+                "callee target {target} at edge {edge_index} is out of bounds"
+            ));
+        }
+    }
+    for (edge_index, source) in index.caller_sources.as_slice().iter().enumerate() {
+        let source = source.to_native() as usize;
+        if source >= symbol_count {
+            return Err(format!(
+                "caller source {source} at edge {edge_index} is out of bounds"
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn file(path: &str, line_count: u32) -> FileEntry {
+        FileEntry {
+            path: path.to_string(),
+            language: "rust".to_string(),
+            line_count,
+            hash: "a".repeat(64),
+        }
+    }
+
+    fn symbol(id: u32, file_id: u32, name: &str, start: u32, end: u32) -> SymbolEntry {
+        SymbolEntry {
+            id,
+            file_id,
+            kind: "function".to_string(),
+            name: name.to_string(),
+            signature: format!("fn {name}()"),
+            start_line: start,
+            end_line: end,
+        }
+    }
+
+    fn build_test_index(
+        files: Vec<FileEntry>,
+        symbols: Vec<SymbolEntry>,
+        raw_calls_per_symbol: Vec<Vec<&str>>,
+    ) -> Index {
+        let mut offsets = Vec::with_capacity(symbols.len() + 1);
+        let mut names = Vec::new();
+        offsets.push(0u32);
+        for calls in raw_calls_per_symbol {
+            names.extend(calls.into_iter().map(str::to_string));
+            offsets.push(u32::try_from(names.len()).expect("fits"));
+        }
+        let mut index = Index::new(files, symbols, Vec::new(), offsets, names);
+        index.rebuild_edges().expect("rebuild edges");
+        index
+    }
+
+    #[test]
+    fn csr_forward_and_reverse_adjacency_are_consistent() {
+        let index = build_test_index(
+            vec![file("src/lib.rs", 20)],
+            vec![
+                symbol(0, 0, "helper", 1, 2),
+                symbol(1, 0, "main", 4, 8),
+                symbol(2, 0, "caller", 10, 14),
+            ],
+            vec![vec![], vec!["helper"], vec!["helper", "main"]],
+        );
+
+        assert_eq!(index.edge_count(), 3);
+        assert_eq!(index.callees(0), Some(&[][..]));
+        assert_eq!(index.callees(1), Some(&[0u32][..]));
+        assert_eq!(index.callees(2), Some(&[0u32, 1][..]));
+        assert_eq!(index.callers(0), Some(&[1u32, 2][..]));
+        assert_eq!(index.callers(1), Some(&[2u32][..]));
+        assert_eq!(index.callers(2), Some(&[][..]));
+        assert_eq!(index.callees(3), None);
+        assert_eq!(index.callers(usize::MAX), None);
+        assert_eq!(index.raw_calls(2).expect("raw calls"), ["helper", "main"]);
+        assert!(index.validate().is_ok());
+    }
+
+    #[test]
+    fn same_file_definitions_take_precedence_over_cross_file_namesakes() {
+        let index = build_test_index(
+            vec![file("a.rs", 20), file("b.rs", 20)],
+            vec![
+                symbol(0, 0, "helper", 1, 2),
+                symbol(1, 0, "main", 4, 8),
+                symbol(2, 1, "helper", 1, 2),
+                symbol(3, 1, "other", 4, 8),
+            ],
+            vec![vec![], vec!["helper", "unknown"], vec![], vec!["helper"]],
+        );
+
+        assert_eq!(index.callees(1), Some(&[0u32][..]));
+        assert_eq!(index.callees(3), Some(&[2u32][..]));
+        assert_eq!(index.callers(0), Some(&[1u32][..]));
+        assert_eq!(index.callers(2), Some(&[3u32][..]));
+        assert!(index.validate().is_ok());
+    }
+
+    #[test]
+    fn validation_rejects_out_of_bounds_csr_targets() {
+        let mut index = build_test_index(
+            vec![file("src/lib.rs", 20)],
+            vec![symbol(0, 0, "helper", 1, 2)],
+            vec![vec!["helper"]],
+        );
+        index.callee_targets[0] = 99;
+        let error = index.validate().expect_err("must reject bad target");
+        assert!(error.contains("out of bounds"), "{error}");
+    }
+
+    #[test]
+    fn validation_rejects_mismatched_offsets() {
+        let mut index = build_test_index(
+            vec![file("src/lib.rs", 20)],
+            vec![symbol(0, 0, "helper", 1, 2)],
+            vec![vec![]],
+        );
+        index.caller_offsets = vec![0];
+        let error = index.validate().expect_err("must reject bad offsets");
+        assert!(error.contains("offsets length"), "{error}");
+    }
+}
