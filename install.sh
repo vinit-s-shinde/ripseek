@@ -44,6 +44,14 @@ mv -f "$tmp" "$BINARY"
 echo "Installed ripseek to ${BINARY}"
 "$BINARY" --version
 
+# Automatically configure installed AI agents to use ripseek.
+# Only touches agent config directories that already exist (never creates new ones).
+if "$BINARY" setup --global --yes >/dev/null 2>&1; then
+    echo "Configured installed AI agents to use ripseek (run 'ripseek setup --dry-run' to preview)."
+else
+    echo "Note: ripseek setup did not modify any agent config (no installed agent dirs found)."
+fi
+
 case ":${PATH:-}:" in
     *":${INSTALL_DIR}:"*)
         ;;
