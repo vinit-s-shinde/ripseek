@@ -66,6 +66,8 @@ pub fn execute(mut cli: Cli) -> Result<i32, String> {
                 Ok(0)
             }
             Commands::Index(args) => index::run(args),
+            Commands::Impact(args) => index::impact::run(args),
+            Commands::Pack(args) => index::pack::run(args),
         }
     } else {
         run_search(&cli)?;

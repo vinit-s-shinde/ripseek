@@ -184,6 +184,12 @@ pub enum Commands {
     Memory(MemoryArgs),
     /// Build or inspect the memory-mapped call-graph index
     Index(IndexArgs),
+    /// Analyze blast radius, linked tests, and API/schema contracts for a symbol
+    #[command(alias = "graph", alias = "deps")]
+    Impact(ImpactArgs),
+    /// Pack the densest relevant context slice under a hard token budget
+    #[command(alias = "budget")]
+    Pack(PackArgs),
 }
 
 /// Arguments for `ripseek map [PATH]`.
@@ -232,6 +238,80 @@ pub struct IndexArgs {
     pub check: bool,
 
     /// Emit a single structured JSON summary record
+    #[arg(long = "json")]
+    pub json: bool,
+}
+
+/// Arguments for `ripseek impact <SYMBOL> [PATH]` (aliases `graph`/`deps`).
+#[derive(Args, Debug, Clone)]
+pub struct ImpactArgs {
+    /// Symbol name to analyze (exact match)
+    pub symbol: String,
+
+    /// Indexed repository root containing .ripseek/index.bin (default: .)
+    #[arg(default_value = ".")]
+    pub path: PathBuf,
+
+    /// Disambiguate a symbol defined in this file
+    #[arg(long = "file", value_name = "PATH")]
+    pub file: Option<String>,
+
+    /// Maximum caller/callee traversal depth (1-64, default 4)
+    #[arg(
+        long = "depth",
+        alias = "max-depth",
+        value_name = "N",
+        default_value = "4",
+        value_parser = parse_depth
+    )]
+    pub depth: usize,
+
+    /// Heat-kernel diffusion time t (default 2.0)
+    #[arg(
+        long = "time",
+        alias = "diffusion-time",
+        value_name = "T",
+        default_value = "2.0",
+        value_parser = parse_positive_f64
+    )]
+    pub time: f64,
+
+    /// Diffusion tail tolerance epsilon (default 0.0001)
+    #[arg(
+        long = "epsilon",
+        alias = "tol",
+        value_name = "EPS",
+        default_value = "0.0001",
+        value_parser = parse_positive_f64
+    )]
+    pub epsilon: f64,
+
+    /// Emit a single structured JSON record
+    #[arg(long = "json")]
+    pub json: bool,
+}
+
+/// Arguments for `ripseek pack --query <TEXT> --max-tokens <N> [PATH]`.
+#[derive(Args, Debug, Clone)]
+pub struct PackArgs {
+    /// Natural-language or symbol query describing the context slice to pack
+    #[arg(long = "query", value_name = "TEXT", required = true)]
+    pub query: String,
+
+    /// Indexed repository root containing .ripseek/index.bin (default: .)
+    #[arg(default_value = ".")]
+    pub path: PathBuf,
+
+    /// Hard output token budget (default 4000)
+    #[arg(
+        long = "max-tokens",
+        value_name = "N",
+        default_value = "4000",
+        value_parser = parse_positive_usize
+    )]
+    pub max_tokens: usize,
+
+    /// Emit a single structured JSON record
     #[arg(long = "json")]
     pub json: bool,
 }
@@ -495,6 +575,42 @@ pub fn parse_size(raw: &str) -> Result<u64, String> {
     number
         .checked_mul(multiplier)
         .ok_or_else(|| format!("invalid size '{raw}': value is too large"))
+}
+
+/// Parse a positive integer option such as `--max-tokens`.
+pub fn parse_positive_usize(raw: &str) -> Result<usize, String> {
+    let value: usize = raw
+        .trim()
+        .parse()
+        .map_err(|_| format!("invalid value '{raw}': expected a positive integer"))?;
+    if value == 0 {
+        return Err("value '0' must be at least 1".to_string());
+    }
+    Ok(value)
+}
+
+/// Parse a traversal depth in the inclusive range 1..=64.
+pub fn parse_depth(raw: &str) -> Result<usize, String> {
+    let depth = parse_positive_usize(raw)?;
+    if depth > 64 {
+        return Err(format!("invalid depth '{raw}': maximum is 64"));
+    }
+    Ok(depth)
+}
+
+/// Parse a positive finite floating-point option such as `--time` or
+/// `--epsilon`.
+pub fn parse_positive_f64(raw: &str) -> Result<f64, String> {
+    let value: f64 = raw
+        .trim()
+        .parse()
+        .map_err(|_| format!("invalid value '{raw}': expected a positive number"))?;
+    if !value.is_finite() || value <= 0.0 {
+        return Err(format!(
+            "invalid value '{raw}': must be positive and finite"
+        ));
+    }
+    Ok(value)
 }
 
 /// Canonical names accepted by `--type`.
@@ -1045,5 +1161,105 @@ mod tests {
         assert!(Cli::try_parse_from(["ripseek", "index", "--rebuild", "--stats"]).is_err());
         assert!(Cli::try_parse_from(["ripseek", "index", "--rebuild", "--check"]).is_err());
         assert!(Cli::try_parse_from(["ripseek", "index", "--stats", "--check"]).is_err());
+    }
+
+    #[test]
+    fn impact_and_pack_flags_aliases_and_parsers() {
+        let default_impact =
+            Cli::try_parse_from(["ripseek", "impact", "helper"]).expect("impact default");
+        match default_impact.command {
+            Some(Commands::Impact(args)) => {
+                assert_eq!(args.symbol, "helper");
+                assert_eq!(args.path, PathBuf::from("."));
+                assert!(args.file.is_none());
+                assert_eq!(args.depth, 4);
+                assert_eq!(args.time, 2.0);
+                assert!((args.epsilon - 0.0001).abs() < 1e-12);
+                assert!(!args.json);
+            }
+            other => panic!("expected impact command, got {other:?}"),
+        }
+        for alias in ["graph", "deps"] {
+            let parsed = Cli::try_parse_from([
+                "ripseek",
+                alias,
+                "helper",
+                "src",
+                "--file",
+                "src/lib.rs",
+                "--max-depth",
+                "3",
+                "--diffusion-time",
+                "1.5",
+                "--tol",
+                "0.001",
+                "--json",
+            ])
+            .expect("impact alias");
+            match parsed.command {
+                Some(Commands::Impact(args)) => {
+                    assert_eq!(args.symbol, "helper");
+                    assert_eq!(args.path, PathBuf::from("src"));
+                    assert_eq!(args.file.as_deref(), Some("src/lib.rs"));
+                    assert_eq!(args.depth, 3);
+                    assert_eq!(args.time, 1.5);
+                    assert_eq!(args.epsilon, 0.001);
+                    assert!(args.json);
+                }
+                other => panic!("expected impact alias {alias}, got {other:?}"),
+            }
+        }
+        assert!(Cli::try_parse_from(["ripseek", "impact", "helper", "--depth", "0"]).is_err());
+        assert!(Cli::try_parse_from(["ripseek", "impact", "helper", "--depth", "65"]).is_err());
+        assert!(Cli::try_parse_from(["ripseek", "impact", "helper", "--time", "0"]).is_err());
+        assert!(Cli::try_parse_from(["ripseek", "impact", "helper", "--time", "NaN"]).is_err());
+        assert!(Cli::try_parse_from(["ripseek", "impact", "helper", "--epsilon", "-1"]).is_err());
+
+        let default_pack = Cli::try_parse_from(["ripseek", "pack", "--query", "auth middleware"])
+            .expect("pack default");
+        match default_pack.command {
+            Some(Commands::Pack(args)) => {
+                assert_eq!(args.query, "auth middleware");
+                assert_eq!(args.path, PathBuf::from("."));
+                assert_eq!(args.max_tokens, 4000);
+                assert!(!args.json);
+            }
+            other => panic!("expected pack command, got {other:?}"),
+        }
+        for alias in ["pack", "budget"] {
+            let parsed = Cli::try_parse_from([
+                "ripseek",
+                alias,
+                "--query",
+                "auth middleware",
+                "--max-tokens",
+                "512",
+                "src",
+                "--json",
+            ])
+            .expect("pack alias");
+            match parsed.command {
+                Some(Commands::Pack(args)) => {
+                    assert_eq!(args.query, "auth middleware");
+                    assert_eq!(args.path, PathBuf::from("src"));
+                    assert_eq!(args.max_tokens, 512);
+                    assert!(args.json);
+                }
+                other => panic!("expected pack alias {alias}, got {other:?}"),
+            }
+        }
+        assert!(Cli::try_parse_from(["ripseek", "pack"]).is_err());
+        assert!(
+            Cli::try_parse_from(["ripseek", "pack", "--query", "x", "--max-tokens", "0"]).is_err()
+        );
+
+        assert_eq!(parse_positive_usize("7").unwrap(), 7);
+        assert!(parse_positive_usize("0").is_err());
+        assert!(parse_positive_usize("-1").is_err());
+        assert_eq!(parse_depth("64").unwrap(), 64);
+        assert!(parse_depth("65").is_err());
+        assert_eq!(parse_positive_f64("0.25").unwrap(), 0.25);
+        assert!(parse_positive_f64("inf").is_err());
+        assert!(parse_positive_f64("abc").is_err());
     }
 }

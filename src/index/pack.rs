@@ -1,0 +1,1144 @@
+//! Token-budgeted context packing for `ripseek pack` (alias `budget`).
+//!
+//! Candidates are selected from lexical query matches plus a bounded graph
+//! neighborhood around the top lexical seeds, then scored with shaped spans,
+//! clone/density signals, graph edges, and local `hk-relax` diffusion. An
+//! Ising/QUBO-style objective is solved deterministically with greedy filling
+//! plus 2-opt swaps under a hard token budget.
+
+use crate::cli::PackArgs;
+use crate::index::build;
+use crate::index::graph as index_graph;
+use crate::index::hk::{self, DiffusionConfig, DiffusionDirection};
+use crate::index::schema::ArchivedIndex;
+use crate::index::store;
+use crate::search::dedup;
+use crate::search::shape;
+use serde_json::{json, Map, Value};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::fs;
+use std::io::{self, BufWriter, Write};
+use std::path::{Path, PathBuf};
+
+/// Default output token budget for `ripseek pack`.
+pub const DEFAULT_MAX_TOKENS: usize = 4000;
+/// Maximum number of candidate snippets considered by the QUBO solver.
+pub const MAX_CANDIDATES: usize = 200;
+/// Default diffusion epsilon used to rank candidates.
+pub const PACK_DIFFUSION_EPSILON: f64 = 1e-4;
+/// Default diffusion time used to rank candidates.
+pub const PACK_DIFFUSION_TIME: f64 = 2.0;
+
+const MAX_SOURCE_FILE_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_LEXICAL_CANDIDATES: usize = 80;
+const MAX_LEXICAL_SEEDS: usize = 8;
+const MAX_DIFFUSION_SEEDS: usize = 3;
+const MAX_DIFFUSION_CANDIDATES: usize = 40;
+const MAX_POOL: usize = 260;
+const MAX_SWAPS: usize = 512;
+const DUPLICATE_PENALTY: f64 = -1000.0;
+const PAIR_GRAPH_BONUS: f64 = 0.18;
+const PAIR_TYPE_BONUS: f64 = 0.35;
+const RELEVANCE_WEIGHT: f64 = 2.0;
+const MOVE_EPSILON: f64 = 1e-12;
+
+const QUERY_STOPWORDS: &[&str] = &[
+    "the", "a", "an", "and", "or", "for", "to", "of", "in", "on", "with", "by", "from", "how",
+    "what", "where", "when", "which", "is", "are", "be", "this", "that", "it", "as", "at", "into",
+    "about", "please", "show", "find", "code", "file", "files", "me", "my",
+];
+
+/// How much of a selected symbol is rendered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SnippetMode {
+    Full,
+    Signature,
+}
+
+impl SnippetMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Full => "full",
+            Self::Signature => "signature",
+        }
+    }
+}
+
+/// Approximate token count at four characters per token, including a trailing
+/// newline. Empty text counts as zero tokens.
+pub fn estimate_tokens(text: &str) -> usize {
+    if text.is_empty() {
+        0
+    } else {
+        (text.chars().count() + 1).div_ceil(4)
+    }
+}
+
+/// Binary QUBO/Ising objective:
+/// `sum_i unary[i] * x_i + sum_{i<j} pair[i][j] * x_i * x_j`.
+#[derive(Debug, Clone)]
+pub struct QuboProblem {
+    pub unary: Vec<f64>,
+    pub pair: Vec<Vec<f64>>,
+    pub costs: Vec<usize>,
+}
+
+impl QuboProblem {
+    /// Evaluate the objective for a boolean selection vector.
+    pub fn objective(&self, selected: &[bool]) -> f64 {
+        let mut value = 0.0;
+        for i in 0..self.unary.len() {
+            if !selected.get(i).copied().unwrap_or(false) {
+                continue;
+            }
+            value += self.unary[i];
+            for (j, &pair_weight) in self.pair[i].iter().enumerate().skip(i + 1) {
+                if selected.get(j).copied().unwrap_or(false) {
+                    value += pair_weight;
+                }
+            }
+        }
+        value
+    }
+}
+
+/// Deterministic local-search solution to a QUBO problem.
+#[derive(Debug, Clone)]
+pub struct QuboSolution {
+    pub selected: Vec<usize>,
+    pub objective: f64,
+    pub used_tokens: usize,
+    pub swaps: usize,
+}
+
+/// Solve a QUBO objective with greedy adds plus improving 2-opt swaps while
+/// enforcing the hard capacity `sum(costs[i] * x_i) <= budget`.
+pub fn solve_qubo(problem: &QuboProblem, budget: usize) -> QuboSolution {
+    let k = problem.unary.len();
+    assert_eq!(problem.costs.len(), k, "cost vector length mismatch");
+    assert_eq!(problem.pair.len(), k, "pair matrix row count mismatch");
+    for row in &problem.pair {
+        assert_eq!(row.len(), k, "pair matrix column count mismatch");
+    }
+
+    let mut selected = vec![false; k];
+    let mut used = 0usize;
+    let mut swaps = 0usize;
+
+    loop {
+        // Greedy fill: add the best positive-marginal candidate that fits.
+        loop {
+            let mut best: Option<(usize, f64)> = None;
+            for j in 0..k {
+                if selected[j] || used.saturating_add(problem.costs[j]) > budget {
+                    continue;
+                }
+                let gain = marginal_gain(problem, &selected, j);
+                if gain <= MOVE_EPSILON {
+                    continue;
+                }
+                if better_candidate(gain, j, best) {
+                    best = Some((j, gain));
+                }
+            }
+            let Some((j, _)) = best else {
+                break;
+            };
+            selected[j] = true;
+            used += problem.costs[j];
+        }
+
+        // 2-opt exchange: flip one selected bit off and one unselected bit on.
+        let mut best_swap: Option<(usize, usize, f64)> = None;
+        for i in 0..k {
+            if !selected[i] {
+                continue;
+            }
+            let without_i = used.saturating_sub(problem.costs[i]);
+            let remove_gain = marginal_gain(problem, &selected, i);
+            for j in 0..k {
+                if selected[j] || without_i.saturating_add(problem.costs[j]) > budget {
+                    continue;
+                }
+                let add_gain = marginal_gain_without(problem, &selected, j, i);
+                let delta = -remove_gain + add_gain;
+                if delta <= MOVE_EPSILON {
+                    continue;
+                }
+                let improves = match best_swap {
+                    None => true,
+                    Some((best_i, best_j, best_delta)) => {
+                        delta > best_delta + MOVE_EPSILON
+                            || ((delta - best_delta).abs() <= MOVE_EPSILON
+                                && (i, j) < (best_i, best_j))
+                    }
+                };
+                if improves {
+                    best_swap = Some((i, j, delta));
+                }
+            }
+        }
+        if let Some((i, j, _)) = best_swap {
+            selected[i] = false;
+            selected[j] = true;
+            used = used - problem.costs[i] + problem.costs[j];
+            swaps += 1;
+            if swaps >= MAX_SWAPS {
+                break;
+            }
+            continue;
+        }
+
+        // Removal fallback in case a negative-marginal bit remains.
+        let mut best_remove: Option<(usize, f64)> = None;
+        for i in 0..k {
+            if !selected[i] {
+                continue;
+            }
+            let gain = marginal_gain(problem, &selected, i);
+            if gain >= -MOVE_EPSILON {
+                continue;
+            }
+            let improves = match best_remove {
+                None => true,
+                Some((best_i, best_gain)) => {
+                    gain < best_gain - MOVE_EPSILON
+                        || ((gain - best_gain).abs() <= MOVE_EPSILON && i < best_i)
+                }
+            };
+            if improves {
+                best_remove = Some((i, gain));
+            }
+        }
+        if let Some((i, _)) = best_remove {
+            selected[i] = false;
+            used = used.saturating_sub(problem.costs[i]);
+            swaps += 1;
+            if swaps >= MAX_SWAPS {
+                break;
+            }
+            continue;
+        }
+        break;
+    }
+
+    let selected_indices: Vec<usize> = (0..k).filter(|&index| selected[index]).collect();
+    QuboSolution {
+        selected: selected_indices,
+        objective: problem.objective(&selected),
+        used_tokens: used,
+        swaps,
+    }
+}
+
+fn marginal_gain(problem: &QuboProblem, selected: &[bool], candidate: usize) -> f64 {
+    let mut gain = problem.unary[candidate];
+    for (other, &is_selected) in selected.iter().enumerate() {
+        if is_selected && other != candidate {
+            gain += problem.pair[candidate][other];
+        }
+    }
+    gain
+}
+
+fn marginal_gain_without(
+    problem: &QuboProblem,
+    selected: &[bool],
+    candidate: usize,
+    excluded: usize,
+) -> f64 {
+    let mut gain = problem.unary[candidate];
+    for (other, &is_selected) in selected.iter().enumerate() {
+        if is_selected && other != candidate && other != excluded {
+            gain += problem.pair[candidate][other];
+        }
+    }
+    gain
+}
+
+fn better_candidate(score: f64, index: usize, best: Option<(usize, f64)>) -> bool {
+    match best {
+        None => true,
+        Some((best_index, best_score)) => {
+            score > best_score + MOVE_EPSILON
+                || ((score - best_score).abs() <= MOVE_EPSILON && index < best_index)
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct CandidateRole {
+    lexical: bool,
+    force_full: bool,
+}
+
+#[derive(Debug, Clone)]
+struct Candidate {
+    id: u32,
+    name: String,
+    kind: String,
+    path: String,
+    line: u32,
+    end_line: u32,
+    signature: String,
+    content: String,
+    mode: SnippetMode,
+    tokens: BTreeSet<String>,
+    lexical: f64,
+    diffusion: f64,
+    relevance: f64,
+    noisy: bool,
+    token_cost: usize,
+    content_tokens: usize,
+}
+
+#[derive(Debug, Clone)]
+struct PackStats {
+    candidates: usize,
+    dropped_boilerplate: usize,
+    duplicate_pairs: usize,
+    swaps: usize,
+    lexical_seeds: Vec<String>,
+    diffusion_iterations: usize,
+    diffusion_visited: usize,
+    diffusion_truncated: bool,
+}
+
+#[derive(Debug, Default)]
+struct DiffusionTotals {
+    iterations: usize,
+    visited: usize,
+    truncated: bool,
+}
+
+struct SourceCache {
+    root: PathBuf,
+    files: HashMap<String, Option<Vec<String>>>,
+}
+
+impl SourceCache {
+    fn new(root: &Path) -> Self {
+        Self {
+            root: root.to_path_buf(),
+            files: HashMap::new(),
+        }
+    }
+
+    fn body(&mut self, path: &str, start_line: u32, end_line: u32, signature: &str) -> String {
+        if !self.files.contains_key(path) {
+            let loaded = read_source_lines(&self.root, path);
+            self.files.insert(path.to_string(), loaded);
+        }
+        if let Some(Some(lines)) = self.files.get(path) {
+            return body_from_lines(lines, start_line, end_line, signature);
+        }
+        signature.to_string()
+    }
+}
+
+fn body_from_lines(lines: &[String], start_line: u32, end_line: u32, signature: &str) -> String {
+    let start = (start_line as usize).saturating_sub(1);
+    let end = (end_line as usize).min(lines.len());
+    if start < end {
+        let body = lines[start..end].join("\n");
+        let trimmed = body.trim_end();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    signature.to_string()
+}
+
+fn read_source_body(
+    root: &Path,
+    path: &str,
+    start_line: u32,
+    end_line: u32,
+    signature: &str,
+) -> String {
+    read_source_lines(root, path)
+        .map(|lines| body_from_lines(&lines, start_line, end_line, signature))
+        .unwrap_or_else(|| signature.to_string())
+}
+
+fn read_source_lines(root: &Path, path: &str) -> Option<Vec<String>> {
+    let full_path = root.join(path);
+    let metadata = fs::metadata(&full_path).ok()?;
+    if !metadata.is_file() || metadata.len() > MAX_SOURCE_FILE_BYTES {
+        return None;
+    }
+    let bytes = fs::read(&full_path).ok()?;
+    if bytes.len() as u64 > MAX_SOURCE_FILE_BYTES || memchr::memchr(0, &bytes).is_some() {
+        return None;
+    }
+    let source = String::from_utf8(bytes).ok()?;
+    Some(source.lines().map(str::to_string).collect())
+}
+
+fn query_tokens(query: &str) -> Vec<String> {
+    dedup::tokenize(query)
+        .into_iter()
+        .filter(|token| !QUERY_STOPWORDS.contains(&token.as_str()))
+        .collect()
+}
+
+fn match_quality(query: &str, token: &str) -> f64 {
+    if token == query {
+        1.0
+    } else if token.starts_with(query) || query.starts_with(token) {
+        if token.len().min(query.len()) >= 2 {
+            0.75
+        } else {
+            0.0
+        }
+    } else if token.contains(query) || (query.len() >= 4 && query.contains(token)) {
+        0.45
+    } else {
+        0.0
+    }
+}
+
+fn best_match(query: &str, tokens: &BTreeSet<String>) -> f64 {
+    tokens
+        .iter()
+        .map(|token| match_quality(query, token))
+        .fold(0.0, f64::max)
+}
+
+fn lexical_raw(
+    query_tokens: &[String],
+    name_tokens: &BTreeSet<String>,
+    signature_tokens: &BTreeSet<String>,
+    path_tokens: &BTreeSet<String>,
+    import_tokens: &BTreeSet<String>,
+) -> f64 {
+    if query_tokens.is_empty() {
+        return 0.0;
+    }
+    let mut sum = 0.0;
+    for query in query_tokens {
+        let mut best = best_match(query, name_tokens);
+        best = best.max(best_match(query, signature_tokens) * 0.55);
+        best = best.max(best_match(query, path_tokens) * 0.4);
+        best = best.max(best_match(query, import_tokens) * 0.2);
+        sum += best;
+    }
+    sum / query_tokens.len() as f64
+}
+
+fn density_score(content: &str, tokens: &BTreeSet<String>, noisy: bool) -> (f64, bool) {
+    if dedup::is_low_entropy(content) {
+        return (0.05, true);
+    }
+    let words = content.split_whitespace().count().max(1) as f64;
+    let unique_ratio = (tokens.len() as f64 / words).clamp(0.0, 1.0);
+    let mut density = 0.45 + 0.55 * unique_ratio;
+    if tokens.is_empty() {
+        density *= 0.5;
+    }
+    if noisy {
+        density *= 0.6;
+    }
+    (density.clamp(0.0, 1.0), false)
+}
+
+fn jaccard(left: &BTreeSet<String>, right: &BTreeSet<String>) -> f64 {
+    if left.is_empty() || right.is_empty() {
+        return 0.0;
+    }
+    let intersection = left.intersection(right).count() as f64;
+    let union = left.union(right).count() as f64;
+    if union == 0.0 {
+        0.0
+    } else {
+        intersection / union
+    }
+}
+
+fn are_clones(left: &Candidate, right: &Candidate) -> bool {
+    if left.id == right.id || left.mode != right.mode {
+        return false;
+    }
+    if left.content.trim().is_empty() || right.content.trim().is_empty() {
+        return false;
+    }
+    if left.content.trim() == right.content.trim() {
+        return true;
+    }
+    jaccard(&left.tokens, &right.tokens) >= dedup::JACCARD_THRESHOLD
+}
+
+fn connected(index: &ArchivedIndex, left: u32, right: u32) -> bool {
+    if let Some(callees) = index.callees(left as usize) {
+        if callees.contains(&right) {
+            return true;
+        }
+    }
+    if let Some(callees) = index.callees(right as usize) {
+        if callees.contains(&left) {
+            return true;
+        }
+    }
+    false
+}
+
+fn type_reference_pair(type_candidate: &Candidate, other: &Candidate) -> bool {
+    if !index_graph::is_type_declaration(&type_candidate.kind) {
+        return false;
+    }
+    let type_tokens = dedup::tokenize(&type_candidate.name);
+    if type_tokens.is_empty() {
+        return false;
+    }
+    type_tokens.iter().any(|token| other.tokens.contains(token))
+}
+
+fn type_pair_bonus(left: &Candidate, right: &Candidate) -> bool {
+    type_reference_pair(left, right) || type_reference_pair(right, left)
+}
+
+fn build_pair_matrix(candidates: &[Candidate], index: &ArchivedIndex) -> (Vec<Vec<f64>>, usize) {
+    let k = candidates.len();
+    let mut pair = vec![vec![0.0; k]; k];
+    let mut duplicate_pairs = 0usize;
+    for i in 0..k {
+        for j in (i + 1)..k {
+            let mut weight = 0.0;
+            if are_clones(&candidates[i], &candidates[j]) {
+                weight += DUPLICATE_PENALTY;
+                duplicate_pairs += 1;
+            } else {
+                if connected(index, candidates[i].id, candidates[j].id) {
+                    weight += PAIR_GRAPH_BONUS;
+                }
+                if type_pair_bonus(&candidates[i], &candidates[j]) {
+                    weight += PAIR_TYPE_BONUS;
+                }
+            }
+            pair[i][j] = weight;
+            pair[j][i] = weight;
+        }
+    }
+    (pair, duplicate_pairs)
+}
+
+fn round_output_relevance(relevance: f64) -> f64 {
+    (relevance * 10_000.0).round() / 10_000.0
+}
+
+fn candidate_json(candidate: &Candidate) -> Value {
+    let mut map = Map::new();
+    map.insert("name".to_string(), Value::from(candidate.name.clone()));
+    map.insert("kind".to_string(), Value::from(candidate.kind.clone()));
+    map.insert("path".to_string(), Value::from(candidate.path.clone()));
+    map.insert("start_line".to_string(), Value::from(candidate.line));
+    map.insert("end_line".to_string(), Value::from(candidate.end_line));
+    map.insert(
+        "mode".to_string(),
+        Value::from(candidate.mode.as_str().to_string()),
+    );
+    map.insert(
+        "relevance".to_string(),
+        json!(round_output_relevance(candidate.relevance)),
+    );
+    map.insert(
+        "signature".to_string(),
+        Value::from(candidate.signature.clone()),
+    );
+    if candidate.mode == SnippetMode::Full {
+        map.insert("body".to_string(), Value::from(candidate.content.clone()));
+    }
+    map.insert("tokens".to_string(), Value::from(candidate.content_tokens));
+    Value::Object(map)
+}
+
+fn human_block(candidate: &Candidate) -> String {
+    format!(
+        "{}:{}-{} {} {} [{}] rel={:.3}\n{}\n",
+        candidate.path,
+        candidate.line,
+        candidate.end_line,
+        candidate.kind,
+        candidate.name,
+        candidate.mode.as_str(),
+        candidate.relevance,
+        candidate.content.trim_end()
+    )
+}
+
+fn candidate_block_cost(candidate: &Candidate, json_output: bool) -> usize {
+    let text = if json_output {
+        format!("{}\n", candidate_json(candidate))
+    } else {
+        human_block(candidate)
+    };
+    estimate_tokens(&text).max(1)
+}
+
+fn sanitize_query_header(query: &str) -> String {
+    query
+        .replace(['\n', '\r'], " ")
+        .replace('"', "'")
+        .trim()
+        .to_string()
+}
+
+fn render_human(
+    query: &str,
+    max_tokens: usize,
+    snippets: &[Candidate],
+    stats: &PackStats,
+) -> String {
+    let mut out = format!(
+        "pack: query=\"{}\" max_tokens={} snippets={} candidates={}\n",
+        sanitize_query_header(query),
+        max_tokens,
+        snippets.len(),
+        stats.candidates
+    );
+    for snippet in snippets {
+        out.push_str(&human_block(snippet));
+    }
+    out
+}
+
+fn render_json(
+    query: &str,
+    max_tokens: usize,
+    snippets: &[Candidate],
+    stats: &PackStats,
+) -> String {
+    let record = json!({
+        "type": "pack",
+        "query": query,
+        "max_tokens": max_tokens,
+        "snippets": snippets.iter().map(candidate_json).collect::<Vec<_>>(),
+        "stats": {
+            "candidates": stats.candidates,
+            "selected": snippets.len(),
+            "dropped_boilerplate": stats.dropped_boilerplate,
+            "duplicate_pairs": stats.duplicate_pairs,
+            "swaps": stats.swaps,
+            "lexical_seeds": stats.lexical_seeds.clone(),
+            "diffusion": {
+                "iterations": stats.diffusion_iterations,
+                "visited": stats.diffusion_visited,
+                "truncated": stats.diffusion_truncated,
+            },
+        },
+    });
+    format!("{record}\n")
+}
+
+/// Entry point for `ripseek pack --query <TEXT> --max-tokens <N> [PATH]`.
+pub fn run(args: PackArgs) -> Result<i32, String> {
+    let query = args.query.trim();
+    if query.is_empty() {
+        return Err("query must not be empty".to_string());
+    }
+    let tokens = query_tokens(query);
+    if tokens.is_empty() {
+        return Err("query must contain at least one searchable term".to_string());
+    }
+    if args.max_tokens == 0 {
+        return Err("max tokens must be at least 1".to_string());
+    }
+    build::validate_root(&args.path)?;
+    let index_file = store::index_path(&args.path);
+    let mapped = store::load_index(&index_file).map_err(load_error)?;
+    let archived = mapped.archived().map_err(|err| {
+        format!("failed to validate index: {err} (run 'ripseek index --rebuild' to rebuild it)")
+    })?;
+    let output = pack_output(
+        archived,
+        &args.path,
+        query,
+        &tokens,
+        args.max_tokens,
+        args.json,
+    )?;
+    let stdout = io::stdout();
+    let mut out = BufWriter::new(stdout.lock());
+    out.write_all(output.as_bytes())
+        .map_err(|err| format!("failed to write output: {err}"))?;
+    out.flush()
+        .map_err(|err| format!("failed to write output: {err}"))?;
+    Ok(0)
+}
+
+fn load_error(err: store::StoreError) -> String {
+    if err.is_missing() {
+        format!("{err} (run 'ripseek index' to build it)")
+    } else {
+        format!("{err} (run 'ripseek index --rebuild' to rebuild it)")
+    }
+}
+
+fn pack_output(
+    index: &ArchivedIndex,
+    root: &Path,
+    query: &str,
+    query_tokens: &[String],
+    max_tokens: usize,
+    json_output: bool,
+) -> Result<String, String> {
+    let files = index.files.as_slice();
+    let mut path_tokens: Vec<BTreeSet<String>> = Vec::with_capacity(files.len());
+    for file in files {
+        path_tokens.push(dedup::tokenize(file.path.as_str()));
+    }
+    let mut import_tokens: Vec<BTreeSet<String>> = vec![BTreeSet::new(); files.len()];
+    for import in index.imports.as_slice() {
+        let file_id = import.file_id.to_native() as usize;
+        if let Some(set) = import_tokens.get_mut(file_id) {
+            for token in dedup::tokenize(import.signature.as_str()) {
+                set.insert(token);
+            }
+        }
+    }
+
+    let mut lexical_hits: Vec<(u32, f64)> = Vec::new();
+    for (idx, symbol) in index.symbols.as_slice().iter().enumerate() {
+        let file_id = symbol.file_id.to_native() as usize;
+        let Some(path_tokens) = path_tokens.get(file_id) else {
+            continue;
+        };
+        let import_tokens = import_tokens.get(file_id).cloned().unwrap_or_default();
+        let name_tokens = dedup::tokenize(symbol.name.as_str());
+        let signature_tokens = dedup::tokenize(symbol.signature.as_str());
+        let raw = lexical_raw(
+            query_tokens,
+            &name_tokens,
+            &signature_tokens,
+            path_tokens,
+            &import_tokens,
+        );
+        if raw > 0.0 {
+            lexical_hits.push((u32::try_from(idx).unwrap_or(u32::MAX), raw));
+        }
+    }
+    let max_lexical = lexical_hits
+        .iter()
+        .map(|(_, score)| *score)
+        .fold(0.0, f64::max);
+    if max_lexical > 0.0 {
+        for (_, score) in &mut lexical_hits {
+            *score /= max_lexical;
+        }
+    }
+    lexical_hits.sort_by(|left, right| {
+        right
+            .1
+            .total_cmp(&left.1)
+            .then_with(|| left.0.cmp(&right.0))
+    });
+    let lexical_scores: HashMap<u32, f64> = lexical_hits.iter().copied().collect();
+    let is_generated_symbol = |id: u32| -> bool {
+        index
+            .symbols
+            .as_slice()
+            .get(id as usize)
+            .and_then(|symbol| files.get(symbol.file_id.to_native() as usize))
+            .is_some_and(|file| shape::is_generated_path(Path::new(file.path.as_str())))
+    };
+    let seeds: Vec<u32> = lexical_hits
+        .iter()
+        .filter(|(id, _)| !is_generated_symbol(*id))
+        .take(MAX_LEXICAL_SEEDS)
+        .map(|(id, _)| *id)
+        .collect();
+
+    let mut diffusion_scores: HashMap<u32, f64> = HashMap::new();
+    let mut diffusion_totals = DiffusionTotals::default();
+    let mut diffusion_visited: HashSet<u32> = HashSet::new();
+    if !seeds.is_empty() {
+        let config = DiffusionConfig::new(DiffusionDirection::Both)
+            .with_time(PACK_DIFFUSION_TIME)
+            .with_epsilon(PACK_DIFFUSION_EPSILON);
+        for &seed in seeds.iter().take(MAX_DIFFUSION_SEEDS) {
+            let diffusion = hk::diffuse_archived(index, seed, &config)?;
+            diffusion_totals.iterations = diffusion_totals.iterations.max(diffusion.iterations);
+            diffusion_totals.truncated |= diffusion.truncated;
+            let max_score = diffusion
+                .scores
+                .iter()
+                .map(|(_, score)| *score)
+                .fold(0.0, f64::max);
+            for (id, score) in diffusion.scores {
+                diffusion_visited.insert(id);
+                let normalized = if max_score > 0.0 {
+                    score / max_score
+                } else {
+                    0.0
+                };
+                let entry = diffusion_scores.entry(id).or_insert(0.0);
+                if normalized > *entry {
+                    *entry = normalized;
+                }
+            }
+        }
+        diffusion_totals.visited = diffusion_visited.len();
+    }
+
+    let mut roles: HashMap<u32, CandidateRole> = HashMap::new();
+    let hot_ids: HashSet<u32> = lexical_hits
+        .iter()
+        .filter(|(id, _)| !is_generated_symbol(*id))
+        .take(MAX_DIFFUSION_SEEDS)
+        .map(|(id, _)| *id)
+        .collect();
+    for &(id, _) in lexical_hits.iter().take(MAX_LEXICAL_CANDIDATES) {
+        let role = roles.entry(id).or_default();
+        role.lexical = true;
+        if hot_ids.contains(&id) {
+            role.force_full = true;
+        }
+    }
+    let mut caller_queue: VecDeque<(u32, usize)> = VecDeque::new();
+    let mut callee_queue: VecDeque<(u32, usize)> = VecDeque::new();
+    let mut seen_callers: HashSet<u32> = seeds.iter().copied().collect();
+    let mut seen_callees: HashSet<u32> = seeds.iter().copied().collect();
+    for &seed in &seeds {
+        if let Some(callers) = index.callers(seed as usize) {
+            for id in callers {
+                if roles.len() >= MAX_POOL && !roles.contains_key(&id) {
+                    continue;
+                }
+                roles.entry(id).or_default();
+                if seen_callers.insert(id) {
+                    caller_queue.push_back((id, 1));
+                }
+            }
+        }
+        if let Some(callees) = index.callees(seed as usize) {
+            for id in callees {
+                if roles.len() >= MAX_POOL && !roles.contains_key(&id) {
+                    continue;
+                }
+                roles.entry(id).or_default().force_full = true;
+                if seen_callees.insert(id) {
+                    callee_queue.push_back((id, 1));
+                }
+            }
+        }
+    }
+    while let Some((node, depth)) = caller_queue.pop_front() {
+        if depth >= 2 || roles.len() >= MAX_POOL {
+            continue;
+        }
+        if let Some(callers) = index.callers(node as usize) {
+            for id in callers {
+                if roles.len() >= MAX_POOL && !roles.contains_key(&id) {
+                    continue;
+                }
+                roles.entry(id).or_default();
+                if seen_callers.insert(id) {
+                    caller_queue.push_back((id, depth + 1));
+                }
+            }
+        }
+    }
+    while let Some((node, depth)) = callee_queue.pop_front() {
+        if depth >= 2 || roles.len() >= MAX_POOL {
+            continue;
+        }
+        if let Some(callees) = index.callees(node as usize) {
+            for id in callees {
+                if roles.len() >= MAX_POOL && !roles.contains_key(&id) {
+                    continue;
+                }
+                roles.entry(id).or_default().force_full = true;
+                if seen_callees.insert(id) {
+                    callee_queue.push_back((id, depth + 1));
+                }
+            }
+        }
+    }
+    let mut diffused: Vec<(u32, f64)> = diffusion_scores.iter().map(|(&id, &s)| (id, s)).collect();
+    diffused.sort_by(|left, right| {
+        right
+            .1
+            .total_cmp(&left.1)
+            .then_with(|| left.0.cmp(&right.0))
+    });
+    for (id, _) in diffused.into_iter().take(MAX_DIFFUSION_CANDIDATES) {
+        if roles.len() >= MAX_POOL && !roles.contains_key(&id) {
+            continue;
+        }
+        let Some(meta) = index_graph::symbol_meta(index, id) else {
+            continue;
+        };
+        let role = roles.entry(id).or_default();
+        if index_graph::is_type_declaration(&meta.kind) {
+            role.force_full = true;
+        }
+    }
+
+    let mut dropped_boilerplate = 0usize;
+    let mut source_cache = SourceCache::new(root);
+    let mut candidates: Vec<Candidate> = Vec::new();
+    for (id, role) in roles {
+        let Some(meta) = index_graph::symbol_meta(index, id) else {
+            continue;
+        };
+        let noisy = shape::is_noisy_path(Path::new(&meta.path));
+        if shape::is_generated_path(Path::new(&meta.path)) {
+            dropped_boilerplate += 1;
+            continue;
+        }
+        let mode = if role.force_full {
+            SnippetMode::Full
+        } else {
+            SnippetMode::Signature
+        };
+        let content = match mode {
+            SnippetMode::Full => {
+                source_cache.body(&meta.path, meta.start_line, meta.end_line, &meta.signature)
+            }
+            SnippetMode::Signature => {
+                if role.lexical {
+                    let body = read_source_body(
+                        root,
+                        &meta.path,
+                        meta.start_line,
+                        meta.end_line,
+                        &meta.signature,
+                    );
+                    if dedup::is_low_entropy(&body) {
+                        dropped_boilerplate += 1;
+                        continue;
+                    }
+                }
+                meta.signature.clone()
+            }
+        };
+        if content.trim().is_empty() {
+            dropped_boilerplate += 1;
+            continue;
+        }
+        let tokens = dedup::tokenize(&content);
+        let (density, boilerplate) = density_score(&content, &tokens, noisy);
+        if boilerplate {
+            dropped_boilerplate += 1;
+            continue;
+        }
+        let lexical = lexical_scores.get(&id).copied().unwrap_or(0.0);
+        let diffusion = diffusion_scores.get(&id).copied().unwrap_or(0.0);
+        let relevance = (lexical * 0.62 + diffusion * 0.28 + density * 0.10).clamp(0.0, 1.0);
+        let content_tokens = estimate_tokens(&content);
+        let mut candidate = Candidate {
+            id,
+            name: meta.name,
+            kind: meta.kind,
+            path: meta.path,
+            line: meta.start_line,
+            end_line: meta.end_line,
+            signature: meta.signature,
+            content,
+            mode,
+            tokens,
+            lexical,
+            diffusion,
+            relevance,
+            noisy,
+            token_cost: 0,
+            content_tokens,
+        };
+        candidate.token_cost = candidate_block_cost(&candidate, json_output);
+        candidates.push(candidate);
+    }
+    candidates.sort_by(|left, right| {
+        right
+            .relevance
+            .total_cmp(&left.relevance)
+            .then_with(|| right.lexical.total_cmp(&left.lexical))
+            .then_with(|| right.diffusion.total_cmp(&left.diffusion))
+            .then_with(|| left.path.cmp(&right.path))
+            .then_with(|| left.line.cmp(&right.line))
+            .then_with(|| left.name.cmp(&right.name))
+            .then_with(|| left.id.cmp(&right.id))
+    });
+    if candidates.len() > MAX_CANDIDATES {
+        candidates.truncate(MAX_CANDIDATES);
+    }
+
+    let (pair, duplicate_pairs) = build_pair_matrix(&candidates, index);
+    let unary: Vec<f64> = candidates
+        .iter()
+        .map(|candidate| {
+            let noisy_penalty = if candidate.noisy { 0.22 } else { 0.0 };
+            let generic_penalty =
+                if candidate.lexical <= 0.0 && hk::is_generic_name(&candidate.name) {
+                    0.5
+                } else {
+                    0.0
+                };
+            candidate.relevance * RELEVANCE_WEIGHT - noisy_penalty - generic_penalty
+        })
+        .collect();
+    let costs: Vec<usize> = candidates
+        .iter()
+        .map(|candidate| candidate.token_cost)
+        .collect();
+    let problem = QuboProblem { unary, pair, costs };
+
+    let lexical_seeds: Vec<String> = seeds
+        .iter()
+        .take(MAX_DIFFUSION_SEEDS)
+        .filter_map(|&id| index_graph::symbol_meta(index, id))
+        .map(|meta| meta.name)
+        .collect();
+    let mut stats = PackStats {
+        candidates: candidates.len(),
+        dropped_boilerplate,
+        duplicate_pairs,
+        swaps: 0,
+        lexical_seeds,
+        diffusion_iterations: diffusion_totals.iterations,
+        diffusion_visited: diffusion_totals.visited,
+        diffusion_truncated: diffusion_totals.truncated,
+    };
+
+    let empty_output = if json_output {
+        render_json(query, max_tokens, &[], &stats)
+    } else {
+        render_human(query, max_tokens, &[], &stats)
+    };
+    let overhead = estimate_tokens(&empty_output);
+    let solver_budget = max_tokens.saturating_sub(overhead);
+    let solution = solve_qubo(&problem, solver_budget);
+    stats.swaps = solution.swaps;
+
+    let mut selected: Vec<Candidate> = solution
+        .selected
+        .iter()
+        .filter_map(|&index| candidates.get(index).cloned())
+        .collect();
+    selected.sort_by(|left, right| {
+        right
+            .relevance
+            .total_cmp(&left.relevance)
+            .then_with(|| left.path.cmp(&right.path))
+            .then_with(|| left.line.cmp(&right.line))
+            .then_with(|| left.name.cmp(&right.name))
+            .then_with(|| left.id.cmp(&right.id))
+    });
+    let mut deduped: Vec<Candidate> = Vec::with_capacity(selected.len());
+    for candidate in selected {
+        if deduped.iter().any(|kept| are_clones(kept, &candidate)) {
+            continue;
+        }
+        deduped.push(candidate);
+    }
+    let mut selected = deduped;
+
+    let mut output = if json_output {
+        render_json(query, max_tokens, &selected, &stats)
+    } else {
+        render_human(query, max_tokens, &selected, &stats)
+    };
+    while estimate_tokens(&output) > max_tokens && !selected.is_empty() {
+        selected.pop();
+        output = if json_output {
+            render_json(query, max_tokens, &selected, &stats)
+        } else {
+            render_human(query, max_tokens, &selected, &stats)
+        };
+    }
+    if estimate_tokens(&output) > max_tokens {
+        output.clear();
+    }
+    Ok(output)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn estimates_tokens_with_trailing_newline_convention() {
+        assert_eq!(estimate_tokens(""), 0);
+        assert_eq!(estimate_tokens("abc"), 1);
+        assert_eq!(estimate_tokens("abcd"), 2);
+        assert_eq!(estimate_tokens("abcde"), 2);
+        assert_eq!(estimate_tokens(&"x".repeat(400)), 101);
+    }
+
+    #[test]
+    fn qubo_enforces_budget_and_rewards_pairs() {
+        let problem = QuboProblem {
+            unary: vec![0.9, 0.2, 0.75],
+            pair: vec![
+                vec![0.0, 0.8, 0.0],
+                vec![0.8, 0.0, 0.0],
+                vec![0.0, 0.0, 0.0],
+            ],
+            costs: vec![4, 4, 4],
+        };
+        let budgeted = solve_qubo(&problem, 8);
+        assert_eq!(budgeted.selected, vec![0, 1]);
+        assert!(budgeted.used_tokens <= 8);
+        let objective = problem.objective(&[true, true, false]);
+        assert!((budgeted.objective - objective).abs() < 1e-9);
+        assert!(budgeted.objective > problem.objective(&[true, false, true]));
+
+        let tight = solve_qubo(&problem, 4);
+        assert_eq!(tight.selected, vec![0]);
+        assert!(tight.used_tokens <= 4);
+    }
+
+    #[test]
+    fn qubo_penalizes_duplicate_candidates() {
+        let problem = QuboProblem {
+            unary: vec![0.9, 0.8],
+            pair: vec![vec![0.0, DUPLICATE_PENALTY], vec![DUPLICATE_PENALTY, 0.0]],
+            costs: vec![4, 4],
+        };
+        let solution = solve_qubo(&problem, 8);
+        assert_eq!(solution.selected, vec![0]);
+        assert!(solution.objective > 0.0);
+    }
+
+    #[test]
+    fn qubo_two_opt_swap_improves_greedy_selection() {
+        // Greedy takes A (0.9) then B (0.8), but swapping A for D unlocks the
+        // strong B-D pair: 0.8 + 0.1 + 1.0 = 1.9 > 1.7.
+        let problem = QuboProblem {
+            unary: vec![0.9, 0.8, 0.1],
+            pair: vec![
+                vec![0.0, 0.0, 0.0],
+                vec![0.0, 0.0, 1.0],
+                vec![0.0, 1.0, 0.0],
+            ],
+            costs: vec![5, 5, 5],
+        };
+        let solution = solve_qubo(&problem, 10);
+        assert_eq!(solution.selected, vec![1, 2]);
+        assert_eq!(solution.swaps, 1);
+        assert!(solution.used_tokens <= 10);
+        assert!((solution.objective - 1.9).abs() < 1e-9);
+    }
+
+    #[test]
+    fn qubo_never_exceeds_capacity_for_oversized_candidates() {
+        let problem = QuboProblem {
+            unary: vec![2.0, 1.0],
+            pair: vec![vec![0.0, 0.0], vec![0.0, 0.0]],
+            costs: vec![10, 20],
+        };
+        let solution = solve_qubo(&problem, 9);
+        assert!(solution.selected.is_empty());
+        assert_eq!(solution.used_tokens, 0);
+    }
+
+    #[test]
+    fn query_tokens_drop_stopwords_and_clone_detection_matches_tokens() {
+        let tokens = query_tokens("show the auth middleware");
+        assert_eq!(tokens, vec!["auth".to_string(), "middleware".to_string()]);
+        assert!(query_tokens("the of and").is_empty());
+
+        let left_tokens = dedup::tokenize("let user = make_user(1);");
+        let right_tokens = dedup::tokenize("let user = make_user(2);");
+        assert!((jaccard(&left_tokens, &right_tokens) - 1.0).abs() < 1e-9);
+    }
+}
