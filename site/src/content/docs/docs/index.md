@@ -1,23 +1,23 @@
 ---
 title: Overview & Quick Start
-description: Install ripseek from GitHub Releases or Cargo, add it to your PATH, and use all five commands — search, map, read, edit, and err — on Windows, macOS, and Linux.
+description: Install ripseek from GitHub Releases, install scripts, or Cargo, add it to your PATH, and use the search and coding toolkit — including the warm MCP server — on Windows, macOS, and Linux.
 ---
 
-**ripseek** is a multi-core Rust CLI for code search and a 5-in-1 toolkit for AI coding agents: `search`, `map`, `read`, `edit`, and `err`. It combines parallel ignore-aware traversal, SIMD-backed literal matching, and automatic memory-mapped scanning with compact, agent-first output.
+**ripseek** is a multi-core Rust CLI and coding toolkit for developers and AI coding agents: fast `search` plus `index`, `impact`, `pack`, `map`, `sym`, `read`, `edit`, `undo`, `memory`, `err`, `report`, `diff`, `blame`, `setup`, and a warm native MCP server (`serve --mcp`). It combines parallel ignore-aware traversal, SIMD-backed literal matching, and automatic memory-mapped scanning with compact, agent-first output.
 
 - **Startup:** 9.28 ms warm startup on the measured Windows machine (vs 418.75 ms for `pwsh` and 1,440.64 ms for Windows PowerShell 5.1).
 - **Memory:** 4.84 MB peak working set at startup, 6.4–23.6 MB during search, and 5.07 MB for batch `read` on the measured Windows run.
 - **Speed:** 133.07 ms full literal count search across 1,931 files / 66.7 MB — 19.2× faster than `findstr` and 441.8× faster than PowerShell `Select-String`. Batch `read` of 12 targets takes 10.23 ms vs 569.10 ms for PowerShell.
-- **Zero configuration:** behavior is entirely determined by flags and the files on disk — one binary, no config files.
+- **Zero required configuration:** works out of the box from flags and files on disk; optional workspace features (`index.bin`, `hooks.json`, `facts.json`, `sessions/`, `undo/`) live explicitly under `.ripseek/`.
 - **Three-OS benchmark workflow:** Windows is measured locally; macOS and Linux rows are pending the manual `windows-latest` / `macos-latest` / `ubuntu-latest` GitHub Actions workflow, which auto-commits merged results.
 
 See [Benchmarks](/benchmarks/) for the full tables, methodology, and clearly labeled historical 100k-file results.
 
 ## Install
 
-### Windows: prebuilt release (v1.0.0)
+### Windows: prebuilt release (v1.0.1)
 
-Download the Windows binary from the [v1.0.0 GitHub Release](https://github.com/vinit-s-shinde/ripseek/releases/tag/v1.0.0):
+Download the Windows binary from the [v1.0.1 GitHub Release](https://github.com/vinit-s-shinde/ripseek/releases/tag/v1.0.1), or run the one-line installer `irm https://raw.githubusercontent.com/vinit-s-shinde/ripseek/main/install.ps1 | iex` (see [Installation & Platform Setup](/docs/installation/)):
 
 1. Download `ripseek.exe` from the release assets.
 2. Move it to a directory on your `PATH`, for example `C:\Users\<you>\.cargo\bin` or a custom `C:\tools\ripseek` folder.
@@ -31,9 +31,9 @@ if ($userPath -notlike '*C:\tools\ripseek*') {
 }
 ```
 
-### macOS: prebuilt binary (v1.0.0)
+### macOS: prebuilt binary (v1.0.1)
 
-Download the macOS binary from the [v1.0.0 GitHub Release](https://github.com/vinit-s-shinde/ripseek/releases/tag/v1.0.0), make it executable, and place it on your `PATH`:
+Download the macOS binary from the [v1.0.1 GitHub Release](https://github.com/vinit-s-shinde/ripseek/releases/tag/v1.0.1), make it executable, and place it on your `PATH` (or use `curl -fsSL https://raw.githubusercontent.com/vinit-s-shinde/ripseek/main/install.sh | sh`):
 
 ```bash
 chmod +x ./ripseek
@@ -41,9 +41,15 @@ sudo mv ./ripseek /usr/local/bin/ripseek
 ripseek --version
 ```
 
-### Linux: build from source
+### Linux
 
-The v1.0.0 release assets target Windows and macOS. On Linux, install with Cargo from a checkout or directly from GitHub (the cross-platform benchmark workflow also runs on `ubuntu-latest`):
+Install with the one-line script or the prebuilt `ripseek-linux` asset from the [v1.0.1 GitHub Release](https://github.com/vinit-s-shinde/ripseek/releases/tag/v1.0.1):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/vinit-s-shinde/ripseek/main/install.sh | sh
+```
+
+Or build/install from source with Cargo (the cross-platform benchmark workflow also runs on `ubuntu-latest`):
 
 ```bash
 # Debian / Ubuntu: Rust toolchain plus a C compiler for tree-sitter grammars
@@ -95,10 +101,21 @@ ripseek --help
 `ripseek --help` lists the search flags, and each subcommand has its own help:
 
 ```bash
+ripseek index --help
+ripseek impact --help
+ripseek pack --help
 ripseek map --help
+ripseek sym --help
 ripseek read --help
 ripseek edit --help
+ripseek undo --help
+ripseek memory --help
+ripseek diff --help
+ripseek blame --help
 ripseek err --help
+ripseek report --help
+ripseek setup --help
+ripseek serve --help
 ```
 
 ## Quick start
@@ -250,6 +267,15 @@ ripseek err --warnings -- npm test
 
 `err` combines stdout and stderr, strips ANSI escape sequences, removes progress bars and download/build noise, removes repetitive warning blocks unless `--warnings` is passed, recognizes actionable anchors (`error[E...]`, `ERROR`, `TS####`, `Exception`, and `file:line:col`), groups each with two lines of context, deduplicates output, and prints to stdout. The wrapped command's exit code is preserved (on Unix, signals map to `128 + signal`). Spawn failures exit with code `2`.
 
+### 6. Beyond the basics — index, impact, pack, sym, undo, and MCP
+
+- Build the local zero-copy CSR index and query blast radius or token-budgeted context: `ripseek index .`, `ripseek impact <SYMBOL>`, `ripseek pack --query "<text>" --max-tokens 3000`.
+- Extract exact symbol definitions directly: `ripseek sym <NAME> src [--signature-only]`.
+- Group/collapse noisy search matches: `ripseek -a --shape --dedup "needle" src tests`.
+- Roll back or gate edits: `ripseek undo --list`, `ripseek undo --dry-run`, or configure `.ripseek/hooks.json`.
+- Record scoped repo rules and compact git context: `ripseek memory add "<glob>" "<fact>"`, `ripseek diff --staged`, `ripseek blame src/lib.rs:1-40`.
+- Run the persistent warm MCP `stdio` server for AI clients: `ripseek serve --mcp --root .`.
+
 ## Platform shell notes
 
 | Task | Windows PowerShell | macOS / Linux shell |
@@ -257,15 +283,15 @@ ripseek err --warnings -- npm test
 | Regex pattern | `ripseek -a "fn\s+main" src` | `ripseek -a 'fn\s+main' src` |
 | Literal with regex chars | `ripseek -a -F "foo.bar(" .` | `ripseek -a -F 'foo.bar(' .` |
 | Literal subcommand word | `ripseek -a -- "map" .` | `ripseek -a -- map .` |
-| Search root | `.` or `src` (one path per call) | `.` or `src` (one path per call) |
+| Search root | `.`, `src`, or multiple files/dirs | `.`, `src`, or multiple files/dirs |
 | Err with npm | `ripseek err -- npm.cmd run build` | `ripseek err -- npm run build` |
 | Read Windows path + range | `ripseek read "C:\work\app\main.rs:2-4"` | n/a |
 | Multiple statements / pipeline | `;` or separate lines | `&&` or `;` |
 
 Notes:
 
-- `ripseek` takes **one `PATH` per invocation** in search mode. Run separate searches per root or pass a common parent.
-- Use `--` before a literal subcommand word (`map`, `read`, `edit`, `err`) so Clap searches for it instead of running the subcommand.
+- `ripseek` accepts **multiple `PATHS...`** in search mode (files and directories can be mixed); use a common parent or pass several roots to one call.
+- Use `--` before a literal subcommand word (`map`, `read`, `edit`, `err`, `serve`, etc.) so Clap searches for it instead of running the subcommand.
 - On Windows, `.cmd` batch shims (`npm`, `npx`, `yarn`, etc.) are not directly spawnable without their extension in some shells; pass `npm.cmd` to `ripseek err`.
 - Quote paths containing spaces. On Windows, drive-letter paths with `read` ranges work as `"C:\work\app\main.rs:2-4"` because the suffix parser only treats a trailing `:digits` / `:START-END` as a range.
 - Python in docs/CI: use `python` on Windows and `python3` on macOS/Linux.
@@ -276,9 +302,14 @@ Notes:
 | --- | --- |
 | `ripseek [OPTIONS] [PATTERN] [PATH]` | Multi-core content, file-name, count, and list search. `-a` is the agent-first mode. |
 | `ripseek map [PATH]` | Parallel tree-sitter structure map with imports, symbols, and signatures. |
-| `ripseek read <TARGETS>...` | Batch file and line-range reader with `--json` output. |
-| `ripseek edit (--stdin \| --patch-file <PATH>)` | Uniqueness-checked, atomic batch edits with diffs and syntax warnings. |
+| `ripseek read <TARGETS>...` | Batch file and line-range reader with `--json`, `--session`, and `--delta`. |
+| `ripseek edit (--stdin \| --patch-file <PATH>)` | Uniqueness-checked, atomic batch edits with checkpoints, hooks, diffs, and syntax warnings. |
+| `ripseek undo` | List, preview, or restore automatic edit checkpoints. |
 | `ripseek err [--warnings] -- <COMMAND>...` | Wraps build/test commands and condenses errors with context. |
+| `ripseek index` / `impact` / `pack` | Incremental call-graph index, blast-radius analysis, and token-budgeted context packing. |
+| `ripseek sym` / `diff` / `blame` / `report` | Exact symbol extraction, compact git context, and redacted bug-report drafts. |
+| `ripseek memory` / `setup` | Scoped repository facts and safe AI-agent instruction setup. |
+| `ripseek serve --mcp [--root PATH]` | Warm native MCP `stdio` server exposing 13 typed, workspace-confined tools. |
 
 ## Next steps
 

@@ -1,17 +1,17 @@
 ---
 title: Design Decisions
-description: Architecture decision records for ripseek — why it is offline and config-free, parallel with deterministic sorting, byte-oriented and memory-mapped, agent-first, tree-sitter powered, atomically edited, and reproducibly benchmarked.
+description: Architecture decision records for ripseek — why it is offline with zero required config, parallel with deterministic sorting, byte-oriented and memory-mapped, agent-first, tree-sitter powered, atomically edited, and reproducibly benchmarked.
 ---
 
 This page records the main design choices behind `ripseek` and the trade-offs each one accepts. It complements [How It Works](/docs/how-it-works/), which describes the mechanics; here the focus is on **why** the mechanics look this way.
 
 ## 1. Single binary, zero configuration, offline by design
 
-**Decision:** Ship one native binary with no config files, environment-driven modes, network calls, daemons, or caches. Behavior is determined solely by CLI flags and the files on disk.
+**Decision:** Ship one native binary with zero required global config, no environment-driven modes, no network calls, no background daemons, and no hidden caches. Behavior is determined by CLI flags and files on disk; optional repo-local config and state under `.ripseek/` (`hooks.json`, `facts.json`, `sessions/`, `undo/`, `index.bin`) are explicit and only used by the workflows that opt in. The async runtime (`tokio`) exists only inside `src/mcp/` for the local MCP `stdio` transport, with no HTTP/network capability.
 
-**Why:** Agents and CI need deterministic, reproducible tool calls that work in air-gapped containers and on any OS without onboarding. A config file or persistent index adds hidden state, precedence rules, and failure modes that differ across machines. Keeping the dependency set free of async runtimes, HTTP clients, and TLS stacks also keeps the audit surface small.
+**Why:** Agents and CI need deterministic, reproducible tool calls that work in air-gapped containers and on any OS without onboarding. A config file or hidden persistent index adds hidden state, precedence rules, and failure modes that differ across machines. Keeping the dependency set free of HTTP clients and TLS stacks — and confining the async runtime to the local MCP transport — keeps the audit surface small while still enabling a warm native MCP server.
 
-**Trade-off:** There are no user preferences or project overrides; discoverability relies on `--help` and this documentation. Common choices must be passed explicitly on each invocation (or baked into agent instructions).
+**Trade-off:** There are no user preferences or project overrides; discoverability relies on `--help` and this documentation. Common choices must be passed explicitly on each invocation (or baked into agent instructions). Users who opt into `.ripseek/index.bin`, facts, hooks, undo, or read sessions get explicit repo-local state to manage or ignore via `.gitignore`.
 
 ## 2. Parallel traversal with a bounded queue and per-file atomic output
 
@@ -111,7 +111,7 @@ This page records the main design choices behind `ripseek` and the trade-offs ea
 
 ## 14. Security and CI guardrails are part of the build
 
-**Decision:** Enforce a warning-free Clippy build, weekly `cargo audit` against RustSec, and a static scan forbidding `build.rs`, banned network/async crates, network APIs and `include_bytes!` in `src/`, `Command::new` outside `src/err.rs`, unapproved `unsafe`, accidental secret patterns, and Trojan Source bidirectional control characters. Allowlist only the reviewed `unsafe` sites (memory mapping in `searcher.rs`/`read.rs` and the outline regex literal in `matcher.rs`).
+**Decision:** Enforce a warning-free Clippy build, weekly `cargo audit` against RustSec, and a static scan forbidding `build.rs`, banned network/HTTP crates, network APIs and `include_bytes!` in `src/`, `Command::new` outside `src/tools/err.rs`, `src/tools/git.rs`, and `src/tools/hooks.rs`, `tokio` usage outside `src/mcp/`, unapproved `unsafe`, accidental secret patterns, and Trojan Source bidirectional control characters. Allowlist only the reviewed `unsafe` sites (`MmapOptions::map` in `searcher.rs`/`read.rs`/`index/store.rs`, `rkyv::access_unchecked` in `index/store.rs` after full load validation, and the outline regex literal in `matcher.rs`).
 
 **Why:** The project's value proposition depends on being safe to put in agent loops and CI. Most of its trust comes from absence of capabilities (no network, no config, minimal deps), which is easy to erode accidentally through a new dependency or helper. Automated checks turn those architectural promises into something reviewers can verify on every pull request and weekly thereafter.
 
@@ -125,13 +125,22 @@ This page records the main design choices behind `ripseek` and the trade-offs ea
 
 **Trade-off:** Contributors need Node.js/npm to verify site changes and must remember to add new docs pages to the sidebar explicitly; a page without a sidebar entry still builds as a route but is not discoverable in navigation. The site build output and `node_modules` must stay out of commits (ignored via `.gitignore`).
 
+## 16. Native MCP server behind a single async boundary
+
+**Decision:** Ship `ripseek serve --mcp [--root PATH]` as a separate `src/mcp/` module using `rmcp` with minimal features (`base64`, `macros`, `server`, `transport-io`) and a 2-worker Tokio runtime only for newline-delimited JSON-RPC `stdio`. Bridge every CPU-bound operation to a dedicated `rayon` pool through `tokio::sync::oneshot`. Expose 13 typed tools (`search`, `read`, `map`, `sym`, `edit`, `impact`, `pack`, `index`, `diff`, `blame`, `memory`, `report`, `undo`), confine all paths to the canonical `--root`, load `.ripseek/index.bin` lazily once into an `RwLock`-guarded `Arc<MappedIndex>` cache, return expected misses as `CallToolResult::error`, and reserve protocol errors for infrastructure failures. Embed workflow instructions (including the exact safe bug-reporting rule) in the `initialize` response.
+
+**Why:** MCP hosts launch one long-lived server process and issue many small tool calls; re-launching `ripseek` and revalidating the `mmap` index on every call wastes startup time and memory. Keeping Tokio strictly at the transport edge preserves synchronous CLI engines and prevents async executor threads from blocking on file I/O, tree-sitter, diffusion, or packing. Typed `Deserialize + JsonSchema` parameters give clients accurate schemas and make bad input a correctable tool-level error rather than a transport failure. Canonical root confinement prevents a tool call from reading or editing outside the workspace even via `..` or symlinks, and capturing warnings/facts/stats into tool output keeps `stdout` reserved for JSON-RPC.
+
+**Trade-off:** `tokio`, `rmcp`, `rayon`, `serde`, and `schemars` enlarge the dependency tree and binary slightly, so the security workflow restricts Tokio to `src/mcp/` and keeps the `rmcp` feature set minimal. The server is stdio-only, single-root, and does not expose `err` or `setup`; `impact`/`pack` require an explicit `index` build instead of auto-building on first use. The warm index mapping has the same stable-file mmap caveat as the CLI and is invalidated on `index` builds.
+
 ## Summary of guiding principles
 
 - **Deterministic where it matters, parallel where it pays:** bounded queues and per-file atomic output by default; explicit single-threaded `--sort` when reproducibility is required.
 - **Bytes first, text when needed:** avoid decoding and allocation on hot paths; validate UTF-8 only where text must be rendered.
 - **Bounds everywhere:** result caps, per-file caps, token budgets, file-size limits, bounded channels, capped diff matrices, and size-checked reads.
 - **Fail loudly before writing:** `edit` validates the entire batch before staging; read warnings are separated from errors; search zero matches is a successful run.
-- **No hidden state:** offline, config-free, no telemetry, no caches, no daemons.
+- **Offline with zero required config:** no network, no telemetry, no daemons, no hidden cache; only explicit repo-local `.ripseek/` state (`index.bin`, `hooks.json`, `facts.json`, `sessions/`, `undo/`) and the in-memory MCP index mapping.
+- **One async boundary:** `tokio` stays inside `src/mcp/` for local `stdio`; CPU work runs on `rayon`, and CLI commands remain synchronous.
 - **Evidence over claims:** benchmarks come from a reproducible harness with explicit methodology and pending-platform honesty; historical data stays clearly historical.
 
 See [Security & Trust Model](/docs/security/) for how these decisions are enforced, [Comparison & When to Use ripseek](/docs/comparison/) for how they relate to IDEs and ripgrep, and [Contributing & Development](/docs/contributing/) for the checks that protect them.

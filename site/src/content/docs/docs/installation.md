@@ -199,6 +199,22 @@ ripseek edit --help
 ripseek err --help
 ```
 
+### Automatic AI agent setup (runs after install)
+
+The one-line installers (`install.sh` / `install.ps1`) run `ripseek setup --global --yes` automatically after installing the binary. This installs ripseek instructions into any AI agent config directories that already exist on your machine (`~/.claude/CLAUDE.md`, `~/.config/opencode/AGENTS.md`, `~/.gemini/GEMINI.md`, `~/.codex/AGENTS.md`) — it never creates directories for tools you haven't installed.
+
+After installation, your configured agents will know to prefer `ripseek` over shell greps and full-file reads. To preview what setup would change without modifying anything:
+
+```bash
+ripseek setup --dry-run
+```
+
+To re-run setup for just this project:
+
+```bash
+ripseek setup --project
+```
+
 ## Platform behavior checklist
 
 | Task | Windows | macOS / Linux |
@@ -213,7 +229,7 @@ More details:
 
 - **One `PATH` per search.** Search mode accepts a single directory or file. Search a common parent or invoke `ripseek` once per root.
 - **`err` on Windows needs `.cmd` shims.** Commands such as `npm`, `npx`, and `yarn` are batch shims; pass `npm.cmd` (and similar) after `err --`.
-- **`--` before literal words and leading dashes.** Without it, `map`, `read`, `edit`, and `err` are parsed as subcommands.
+- **`--` before literal words and leading dashes.** Without it, `map`, `read`, `edit`, `err`, `serve`, and the other subcommands are parsed as subcommands.
 - **`read` range parsing is suffix-based.** A Windows drive letter such as `C:\work\file.rs` stays part of the path; only a trailing `:LINE` or `:START-END` is treated as a range.
 
 ## Next steps

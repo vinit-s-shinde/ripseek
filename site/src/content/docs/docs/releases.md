@@ -1,17 +1,32 @@
 ---
 title: Releases & Changelog
-description: ripseek v1.0.1, v1.0.0, and v0.1.0 release notes, how tagged releases are built and published, and how to upgrade safely.
+description: ripseek v1.0.1, v1.0.0, and v0.1.0 tagged releases plus unreleased main-branch (1.1.0) progress, how tagged releases are built and published, and how to upgrade safely.
 ---
 
 `ripseek` uses semantic-style version numbers. Release metadata is maintained in `site/src/data/releases.ts`, which drives the [releases overview](/releases/) and per-release pages. This page summarizes those releases and explains how a version is shipped.
 
-## Current releases
+## Latest release: v1.1.0 (`main` branch)
+
+The current `main` branch is released as **v1.1.0**, published as a GitHub Release tag:
 
 | Version | Date | Theme | Release page |
 | --- | --- | --- | --- |
+| **v1.1.0** | 2026-12-20 | Warm MCP server, call-graph index & safe edits | [/releases/v1-1-0/](/releases/v1-1-0/) |
 | **v1.0.1** | 2026-12-17 | AI agent auto-setup & zero-build installers | [/releases/v1-0-1/](/releases/v1-0-1/) |
 | v1.0.0 | 2026-12-16 | 5-in-1 AI coding toolkit | [/releases/v1-0-0/](/releases/v1-0-0/) |
 | v0.1.0 | 2026-12-14 | Multi-core search & benchmarks | [/releases/v0-1-0/](/releases/v0-1-0/) |
+
+## v1.1.0 — Warm MCP Server, Call-Graph Index & Safe Edits
+
+Released 2026-12-20. This release upgrades ripseek from a search CLI into a warm, index-backed AI coding toolkit with a native MCP server:
+
+- **Warm Native MCP Server (`ripseek serve --mcp`):** 13 typed tools (`search`, `read`, `map`, `sym`, `edit`, `impact`, `pack`, `index`, `diff`, `blame`, `memory`, `report`, `undo`) over newline-delimited JSON-RPC `stdio` via `rmcp`. `err` and `setup` remain CLI-only. Every tool path is workspace-confined, tool-level failures return correctable MCP errors, and the `.ripseek/index.bin` index loads lazily on first `impact`/`pack` call and stays warm in memory.
+- **Call-Graph Index, Blast Radius & Context Packing (`index`, `impact`, `pack`):** Incremental SHA-256 `rkyv` + `memmap2` CSR index at `.ripseek/index.bin`, Heat Kernel (`hk-relax`) caller/callee/test/contract blast-radius analysis (`--depth`/`--time`/`--epsilon`/`--file`), and QUBO/greedy/2-opt token-budgeted context packing (`pack --query --max-tokens`).
+- **Delta Read Sessions & Scoped Memory Facts:** `ripseek read --session/--delta` emits unchanged stubs for repeated reads; `ripseek memory add/list/check` records scoped repository facts under `.ripseek/facts.json`.
+- **Safe Edits: Automatic Checkpoints & Undo:** `ripseek edit` saves an undo checkpoint under `.ripseek/undo/` before writing, `ripseek undo` restores checkpoints, and `.ripseek/hooks.json` pre/post gates run with optional `--rollback-on-hook-fail`.
+- **Git Context & Reporting:** `ripseek diff` and `ripseek blame` provide compact git views; `ripseek report` prepares offline redacted bug drafts (never auto-posted).
+- **Search & Symbol Improvements:** Multi-path `[PATHS]...` search, `ripseek sym <NAME>` exact symbol lookup, search `--shape` symbol framing, and search `--dedup` noise collapsing.
+- **AI Agent Auto-Setup:** `ripseek setup` installs instructions into `~/.claude/CLAUDE.md`, `~/.config/opencode/AGENTS.md`, `~/.gemini/GEMINI.md`, and `~/.codex/AGENTS.md` (or `./AGENTS.md` with `--project`), wrapping them in `<!-- ripseek:start -->` / `<!-- ripseek:end -->` markers for idempotent updates. The one-line installers now run `setup --global --yes` automatically after installing the binary.
 
 ## v1.0.1 — AI Agent Auto-Setup & Zero-Build Installers
 
@@ -68,7 +83,7 @@ For downloaded binaries, replace the old executable on `PATH` and verify with `r
 3. **Refresh performance data if needed.** Manually dispatch `.github/workflows/benchmark.yml` to run the mixed benchmark on all three operating systems and auto-commit `BENCHMARKS.md` + `site/src/data/benchmarks.json`, or re-run locally with `python benches/benchmark.py run` and regenerate with `benchmark.py merge`. Never hand-edit generated benchmark files and never remove the historical label from legacy numbers.
 4. **Verify everything.** Run the checklist in [Contributing & Development](/docs/contributing/): `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`, `cargo build --release`, `cargo bench --no-run`, and `npm run build` in `site/`. Confirm the security scan expectations are met.
 5. **Commit and tag.** Commit the version bump and notes, then create and push an annotated tag such as `v1.0.1`.
-6. **Let CI publish.** Pushing a `v*` tag triggers `.github/workflows/release.yml`, which runs the test suite and release builds on `windows-latest` and `macos-latest`, attaches the binaries to the GitHub Release, and generates release notes. `security.yml` also runs on version tags. The benchmark workflow is manual-only (`workflow_dispatch`) and is not triggered by tags; when dispatched, its merge job auto-commits the updated `BENCHMARKS.md` and `site/src/data/benchmarks.json`.
+6. **Let CI publish.** Pushing a `v*` tag triggers `.github/workflows/release.yml`, which runs the test suite and release builds on `windows-latest`, `macos-latest`, and `ubuntu-latest`, attaches `ripseek.exe`, `ripseek-macos`, and `ripseek-linux` to the GitHub Release, and generates release notes. `security.yml` also runs on version tags. The benchmark workflow is manual-only (`workflow_dispatch`) and is not triggered by tags; when dispatched, its merge job auto-commits the updated `BENCHMARKS.md` and `site/src/data/benchmarks.json`.
 7. **Post-release check.** Verify the release assets, `/releases/` listing, release detail page, docs links, and that [Project Status & Roadmap](/docs/status/) still reflects measured versus pending platforms.
 
 For the full historical report, see [BENCHMARKS.md](https://github.com/vinit-s-shinde/ripseek/blob/main/BENCHMARKS.md); for current results and methodology, see [Benchmarks](/benchmarks/).

@@ -17,6 +17,7 @@ export type OpenGraph = Partial<SEOMetadata> & {
 };
 export type Twitter = Partial<SEOMetadata> & {
 	card?: 'summary' | 'summary_large_image';
+	handle?: string;
 };
 export type Props = SEOMetadata & {
 	og?: OpenGraph;
@@ -45,7 +46,7 @@ const og = {
 	...Astro.props.og,
 } satisfies OpenGraph;
 
-const twitter = {
+const twitter: Twitter = {
 	name,
 	title,
 	description,
@@ -54,7 +55,7 @@ const twitter = {
 	locale,
 	card: 'summary_large_image',
 	...Astro.props.twitter,
-} satisfies Twitter;
+};
 
 /**
  * Enforce canonical URL formatting across the site.
@@ -108,7 +109,7 @@ const globalSchemaGraph: Record<string, unknown>[] = [
 		name: name || 'ripseek',
 		alternateName: ['ripseek CLI', 'ripseek Rust search'],
 		description:
-			'ripseek is a multi-core Rust CLI for instant code search, AST mapping, batch reading, atomic editing, and error condensing.',
+			'ripseek is a multi-core Rust CLI and warm stdio MCP server for code search, AST maps and symbol lookup, call-graph impact and context packing, delta reading, checkpointed editing, git wrappers, and error condensing.',
 		keywords: keywordsContent,
 		inLanguage: 'en-US',
 		publisher: { '@id': orgId },
@@ -123,7 +124,7 @@ const globalSchemaGraph: Record<string, unknown>[] = [
 		operatingSystem: 'Windows, macOS, Linux',
 		programmingLanguage: ['Rust'],
 		runtimePlatform: ['Windows', 'macOS', 'Linux'],
-		softwareVersion: '1.0.0',
+		softwareVersion: '1.0.1',
 		codeRepository: repoUrl,
 		license: licenseUrl,
 		offers: {
@@ -132,7 +133,7 @@ const globalSchemaGraph: Record<string, unknown>[] = [
 			priceCurrency: 'USD',
 		},
 		description:
-			'Multi-core Rust CLI and 5-in-1 AI coding toolkit: agent-first search, tree-sitter structure maps, batch line reading, atomic validated edits, and deduplicated error output.',
+			'Multi-core Rust CLI and warm stdio MCP server: agent-first search (--shape/--dedup), tree-sitter map & sym, call-graph index/impact/pack, delta line reading, checkpointed edits + undo, git diff/blame, and condensed error output.',
 		keywords: keywordsContent,
 		url: homeUrl,
 		author: { '@id': orgId },

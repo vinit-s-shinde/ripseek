@@ -3,27 +3,28 @@ title: Security & Trust Model
 description: Why ripseek is safe to put in agent loops and CI — offline by design, no configuration or telemetry, read-only defaults, validated atomic edits, bounded resource use, and supply-chain checks.
 ---
 
-`ripseek` is a local, single-binary CLI with no network code, no configuration files, and no background services. Its security model is deliberately small: behavior comes from CLI flags and the files on disk, output contracts are predictable, and only one command can write repository files — after validating the whole batch.
+`ripseek` is a local, single-binary CLI and optional warm MCP `stdio` server with no network code, no configuration files, and no background services. Its security model is deliberately small: behavior comes from CLI flags and the files on disk, output contracts are predictable, and only `edit`/`undo` modify source files after validation. State-writing helpers only touch repo-local `.ripseek/` state, and `serve --mcp` runs as a single-workspace, path-confined child of the MCP host.
 
 ## Posture at a glance
 
 | Area | Guarantee | How it is enforced |
 | --- | --- | --- |
-| Network | No network calls | No HTTP/network crates; static scan rejects network APIs in `src/` and banned crates in `Cargo.toml` |
-| Configuration | No config files, env-driven modes, or profiles | Behavior is determined by flags and files on disk |
-| Telemetry & caches | None | Nothing is written outside an explicit `edit`, and no cache or daemon exists |
-| Read-only commands | `search`, `map`, and `read` never modify target files | Files are opened for reading only; content search and `map` skip binary/invalid files where required |
-| Implicit writes | Only `ripseek edit` writes target files | Batches are validated entirely in memory before any staging or rename |
-| Child processes | Only `ripseek err` spawns a process | `Command::new` appears only in `src/err.rs` and runs the explicit command after `--` |
+| Network | No network calls | No HTTP/network crates; static scan rejects network APIs in `src/` and banned crates in `Cargo.toml`; `tokio`/`rmcp` are only for local `stdio` MCP and `tokio` usage is confined to `src/mcp/` |
+| Configuration | Zero required config, no env modes or profiles | Behavior is determined by CLI flags and files on disk; optional opt-in `.ripseek/hooks.json`, `facts.json`, `sessions/`, `undo/`, and `index.bin` live explicitly in the repo |
+| Telemetry & caches | No telemetry or background daemon | No network telemetry or persistent daemon; the only cache is the in-memory validated index mapping inside a running `serve --mcp` process, discarded on exit; `.ripseek/index.bin` is only built by explicit `index` |
+| Read-only commands | `search`, `map`, and read-only helpers never modify target files | Files are opened for reading only; content search and `map` skip binary/invalid files where required |
+| State-writing helpers | Only `read --session`/`--delta`, `memory add`, `edit`, `undo`, `index`, and `setup` write state | Session JSON, `.ripseek/facts.json`, undo checkpoints, and `.ripseek/index.bin` are written by their explicit workflows; `edit` validates the entire batch before staging or renaming |
+| MCP server | Single-root `stdio`, confined paths, no stdout/stderr pollution | `--root` is canonicalized; tool paths are normalized and checked via the filesystem (including symlink/nearest-ancestor escapes); expected misses are MCP tool errors; handlers capture warnings/facts/stats |
+| Child processes | Only allowlisted sites spawn processes | `Command::new` is restricted to `src/tools/err.rs` (explicit command after `--`), `src/tools/git.rs` (`git diff`/`git blame`), and `src/tools/hooks.rs` (opt-in `.ripseek/hooks.json`) |
 | Build scripts | No `build.rs` | Enforced by the repository security scan |
-| `unsafe` code | Minimal, reviewed allowlist | Only memory-map calls in `searcher.rs`/`read.rs` and the generated outline regex literal in `matcher.rs` |
-| Diagnostics | stdout is data; diagnostics go to stderr | Errors, warnings, `--stats`, and `edit` syntax warnings never mix into stdout |
+| `unsafe` code | Minimal, reviewed allowlist | Only memory-map calls in `searcher.rs`/`read.rs`/`index/store.rs`, reviewed `rkyv::access_unchecked` in `index/store.rs` after full load-time validation, and the generated outline regex literal in `matcher.rs` |
+| Diagnostics | stdout is data; diagnostics go to stderr (or captured in MCP tool output) | Errors, warnings, `--stats`, and `edit` syntax warnings never mix into stdout; MCP handlers return them as tool text |
 
-## Offline, config-free, and deterministic
+## Offline, zero required config, and deterministic
 
-- **No config files or hidden state.** There is no `.ripseekrc`, environment variable mode switch, project config, or persisted index. Two runs with the same flags and files behave the same way (parallel output order aside, which `--sort` makes deterministic).
+- **Zero required config or hidden state.** There is no global `.ripseekrc` or environment-driven mode switch; behavior is determined by CLI flags and files on disk. Optional workspace features live explicitly under `.ripseek/` (`index.bin`, `hooks.json`, `facts.json`, `sessions/`, `undo/`) and are only created or loaded when used. The MCP warm index cache is in-memory per server process and is not persisted.
 - **No telemetry or update checks.** The binary never phones home.
-- **Minimal direct dependencies.** `Cargo.toml` uses `clap`, `ignore`, `memchr`, `memmap2`, `regex`, `serde_json`, `tree-sitter`, and the tree-sitter grammar crates for Rust, Java, Python, TypeScript/TSX, and JavaScript. There is no async runtime, HTTP client, TLS stack, or web framework.
+- **Minimal direct dependencies.** `Cargo.toml` uses `clap`, `ignore`, `memchr`, `memmap2`, `regex`, `serde`, `serde_json`, `schemars`, `tree-sitter`, the tree-sitter grammar crates for Rust, Java, Python, TypeScript/TSX, and JavaScript, `rkyv`, `rmcp`, `tokio`, and `rayon`. There is no HTTP client, TLS stack, or web framework. `tokio` is used only for the local `stdio` MCP transport and is statically restricted to `src/mcp/`; `rmcp` is built with minimal features (`base64`, `macros`, `server`, `transport-io`).
 
 This makes `ripseek` easy to audit and safe to drop into containers, air-gapped CI runners, and agent sandboxes where outbound network access is unavailable.
 
@@ -31,9 +32,11 @@ This makes `ripseek` easy to audit and safe to drop into containers, air-gapped 
 
 - **Search** (`ripseek [OPTIONS] [PATTERN] [PATH]`) only opens candidate files for reading and writes output to stdout/stderr.
 - **`map`** walks the tree, reads files within `--max-filesize`, parses supported sources with tree-sitter, and writes an outline. It never edits files or writes parser caches.
-- **`read`** memory-maps or buffers requested files and prints selected lines. It does not create temp files.
-- **`err`** is the only subcommand that launches another process. It does not modify repository files itself, but the child command can write build outputs or anything else your user account can write. Treat commands passed to `err` as normal command execution: review them before granting an agent permission to run them.
-- **`edit`** is the only `ripseek` command that writes target files, and only after every edit in the batch validates.
+- **`read`** memory-maps or buffers requested files and prints selected lines. Without `--session`/`--delta` it writes nothing; with those flags it stores content hashes and covered ranges under `.ripseek/sessions/`.
+- **`err`**, **`diff`**, and **`blame`** launch child processes: `err` runs the explicit command after `--`, while `diff`/`blame` run the local `git` CLI read-only. The `err` child can write build outputs or anything else your user account can write; treat commands passed to `err` as normal command execution and review them before granting an agent permission to run them.
+- **`edit`** validates every edit in the batch before writing target files; it also writes undo checkpoints under `.ripseek/undo/` and runs opt-in `.ripseek/hooks.json` commands unless `--no-hooks` is passed. **`undo`** restores checkpointed target files after validating paths, sizes, and hashes.
+- **`index`** writes `.ripseek/index.bin`; `--stats` and `--check` are read-only. **`memory add`** writes `.ripseek/facts.json`; `memory list`/`check` are read-only. **`setup`** only updates agent instruction files and never creates missing agent directories.
+- **`serve --mcp`** serves 13 tools over `stdio` for one canonical workspace root. It does not expose `err` or `setup`; every tool path is confined to `--root` (including symlink/nearest-ancestor checks), `edit` honors `.ripseek/hooks.json` unless `no_hooks` is set, and handlers never write diagnostics to process stdout/stderr. The server runs with the same user privileges as the MCP host that launches it and keeps a lazy validated `.ripseek/index.bin` mapping warm in memory; it never builds the index implicitly.
 
 ## `err` child-process contract
 
@@ -76,6 +79,7 @@ See [JSON Output & Tooling Schemas](/docs/json-schemas/) for the exact input and
 | `read` | Memory-maps non-empty files with a buffered fallback and stops ranged scans at `END`; invalid targets are isolated per target |
 | `map` | Reused per-worker parser, size cap, NUL/UTF-8 rejection, and hard skips of `.git`, `target`, `node_modules`, `build`, `.gradle` below the root |
 | `edit` diff | LCS matrix capped at 250,000 cells, falling back to linear all-removals-then-all-additions rendering |
+| MCP workspace | One canonical `--root` per process; path arguments reject empty/NUL/`..`/outside-root/symlink escapes; index cache holds one lazily validated read-only mapping checked by file length + modification time |
 
 These are output and memory-safety bounds, not a full sandbox. `--hidden`, `--no-ignore`, and `--follow` deliberately widen the scan; `--follow` can traverse outside the search root, and memory-mapped scans assume files are not truncated or rewritten concurrently (the same caveat as other mmap-based grep tools). Scope roots and options deliberately, especially when an agent chooses them.
 
@@ -95,10 +99,11 @@ Two workflows guard the repository:
 The static scan checks for:
 
 - No root `build.rs` (arbitrary compile-time execution).
-- No banned network/async crates in `Cargo.toml`: `reqwest`, `ureq`, `hyper`, `tokio`, `curl`, `socket2`, `winhttp`, `openssl`.
+- No banned network/HTTP crates in `Cargo.toml`: `reqwest`, `ureq`, `hyper`, `curl`, `socket2`, `winhttp`, `openssl`.
+- `tokio` usage is restricted to `src/mcp/` (the scan rejects `tokio::`/`use tokio` outside that module); `rmcp` features are minimal (`base64`, `macros`, `server`, `transport-io`).
 - No Trojan Source bidirectional control characters and no accidental hardcoded secret patterns.
-- In `src/`: no network APIs (`std::net`, `TcpStream`, `TcpListener`, `UdpSocket`), no `include_bytes!`, and `Command::new` only in `src/err.rs`.
-- `unsafe` usages are limited to the reviewed allowlist (`MmapOptions::new().map` in `searcher.rs` and `read.rs`, plus the `OUTLINE_PATTERN` regex literal in `matcher.rs`); comments are ignored.
+- In `src/`: no network APIs (`std::net`, `TcpStream`, `TcpListener`, `UdpSocket`), no `include_bytes!`, and `Command::new` only in `src/tools/err.rs`, `src/tools/git.rs`, and `src/tools/hooks.rs`.
+- `unsafe` usages are limited to the reviewed allowlist (`MmapOptions::new().map` in `src/search/searcher.rs`, `src/tools/read.rs`, and `src/index/store.rs`; `rkyv::access_unchecked` in `src/index/store.rs` after full header/checksum/`bytecheck`/semantic validation; and the `OUTLINE_PATTERN` regex literal in `src/search/matcher.rs`); comments are ignored.
 
 ## Hardening checklist for agents and CI
 
@@ -108,7 +113,8 @@ The static scan checks for:
 4. **Treat `edit` as a code review event.** Inspect the printed unified diff and any stderr syntax warnings, then run tests. Keep edit batches small enough to review.
 5. **Treat `err` as command execution.** Grant agents only commands they should already be allowed to run; never interpolate untrusted text into the command after `--`.
 6. **Parse structured output.** Read JSONL with a real JSON parser and remember that zero matches exits `0`; do not rely on grep-style exit `1`. Expect stats and warnings on stderr.
-7. **Re-audit dependency changes.** Any new crate must pass `cargo audit`, Clippy, and the static scan; update this page and the allowlist only with explicit review.
+7. **Scope MCP servers.** Launch `ripseek serve --mcp --root <repo>` with one repository per process and an explicit root; remember that `edit`, `undo`, `index`, `memory`, and `read` sessions write the same files as their CLI equivalents, and that MCP tool paths cannot leave the root.
+8. **Re-audit dependency changes.** Any new crate must pass `cargo audit`, Clippy, and the static scan; update this page and the allowlist only with explicit review. `tokio`/`rmcp` are approved only for the local `stdio` MCP server under `src/mcp/`.
 
 ## Reporting vulnerabilities
 

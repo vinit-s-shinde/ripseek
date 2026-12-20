@@ -1,6 +1,6 @@
 ---
 title: Troubleshooting & FAQ
-description: Fix ripseek install, build, search, map, read, edit, err, and benchmark issues with symptom-driven answers.
+description: Fix ripseek install, build, search, map, read, edit, err, index, impact, pack, MCP, and benchmark issues with symptom-driven answers.
 ---
 
 Most `ripseek` surprises come from one of four things: an ignored or hidden file that was skipped on purpose, an agent-mode default cap, a shell quoting/path quirk, or an exit-code convention that differs from `grep`. Use this page to diagnose by symptom.
@@ -29,9 +29,9 @@ The tree-sitter grammar crates compile small C sources.
 - If you installed with `cargo install --path .`, run the command from a shell where Cargo's bin directory is on `PATH`, or invoke `./target/release/ripseek` directly.
 - On Windows, use `ripseek.exe` if your shell does not resolve extensionless names.
 
-### There is no Linux prebuilt binary on the v1.0.0 release
+### The v1.0.0 release has no Linux prebuilt binary
 
-The v1.0.0 release assets target Windows and macOS. Build from source on Linux with Cargo and a C compiler; see [Installation & Platform Setup](/docs/installation/#linux).
+v1.0.0 release assets target Windows and macOS. Starting with v1.0.1, releases include `ripseek-linux` and `install.sh`; on older releases, build from source on Linux with Cargo and a C compiler. See [Installation & Platform Setup](/docs/installation/#linux).
 
 ## Search issues
 
@@ -51,7 +51,7 @@ If you expected matches, check:
 
 ### `ripseek` says a subcommand cannot be used with search flags
 
-`map`, `read`, `edit`, and `err` are subcommands and cannot be combined with flat search flags. To search for the literal word `map` (or another subcommand name), use `--`:
+`map`, `read`, `edit`, `undo`, `err`, `index`, `impact`, `pack`, `memory`, `report`, `sym`, `diff`, `blame`, `setup`, and `serve` are subcommands (along with their aliases) and cannot be combined with flat search flags. To search for the literal word `map` (or another subcommand name), use `--`:
 
 ```bash
 ripseek -a -- "map" .
@@ -201,23 +201,59 @@ Also ensure the command is placed after `--`. Running `ripseek err` with no comm
 
 `err` returns the wrapped command's exit code as reported by the OS. On Unix, signal termination maps to `128 + signal`. Spawn failures, wait failures, and an empty command exit `2`.
 
+## `index`, `impact`, and `pack` issues
+
+### `index not found: ... (run 'ripseek index' to build it)`
+
+`impact` and `pack` only read `.ripseek/index.bin` and never build it implicitly. Run `ripseek index [PATH]` first. The MCP server behaves the same way: call the `index` tool once, then retry `impact`/`pack`. The warm index is reloaded automatically when the file's length or modification time changes.
+
+### `index` is corrupt, truncated, or reports an unsupported schema
+
+A normal `ripseek index [PATH]` build (or `ripseek index --rebuild`) recovers from a corrupt, truncated, checksum-mismatched, or old-schema index by falling back to a full rebuild. `--stats` and `--check` load the existing index read-only, so they exit `2` instead of overwriting it; run a default build to repair it. See the [CLI Reference](/docs/cli-reference/) for `index` options.
+
+### `impact` or `pack` reports an unknown or ambiguous symbol/query
+
+`impact <SYMBOL>` resolves declarations by name; qualify or narrow the lookup when the same name exists in multiple files (`--file` is available for ambiguous names). `pack --query` requires a non-empty query and `--max-tokens` must be positive. Invalid `--depth`, `--time`, or `--epsilon` values exit `2`.
+
+### `--check` exits `2` when the index is fresh
+
+`--check` is designed as a CI gate: it exits `0` for `fresh` and `2` for `stale`, `missing`, or `corrupt` without writing anything, and reports counts either way. Run `ripseek index [PATH]` to update a stale index.
+
+## MCP server troubleshooting
+
+### MCP tools say the index is missing or stale
+
+The server never auto-builds `.ripseek/index.bin`. Call the `index` tool (or run `ripseek index --root <PATH>` in the workspace), then retry `impact` or `pack`. A normal `index` build invalidates and reloads the warm cache.
+
+### A tool path is rejected as outside the workspace
+
+Over MCP, `--root` is canonicalized at startup and every path must stay inside it. Use workspace-relative paths (`.` for the root); `..` traversals, absolute paths outside the root, symlinks that resolve outside the root, and empty or NUL-containing paths are rejected as tool-level errors. Run one server per repository and pass an absolute `--root` when the MCP host might launch the server from another directory.
+
+### The MCP client cannot connect or the server exits `2`
+
+`ripseek serve --mcp [--root PATH]` is `stdio`-only and requires `--mcp`; there is no HTTP/SSE port to connect to and no daemon to start in the background. Confirm `ripseek` is on the `PATH` the MCP host sees, that `--root` names an existing directory, and that the host launches the process with `serve --mcp`. Client configuration examples are in [AI Agent Integration](/docs/ai-agents/). If the host displays a tool error (`isError: true`) instead of a transport error, the server is working — read the message and correct the arguments.
+
+### Tool output contains extra warning lines
+
+MCP handlers never write diagnostics to process stdout or stderr because that channel carries JSON-RPC. Warnings, matching facts, stats, and edit/undo/rollback notices are appended to the returned tool text instead. Invalid inputs and expected misses return tool-level errors for self-correction; protocol errors indicate a transport/server failure.
+
 ## `edit`, `read`, and safety FAQ
 
 ### Does any command edit files implicitly?
 
-No. Flat search, `map`, `read`, and `err` are read-only from `ripseek`'s side. `edit` is the only command that writes files, and only after validating the entire batch. (`err` runs the command you explicitly pass after `--`; that child command may write build outputs.)
+No. Flat search, `edit` validation failures, `err`, `map`, `sym`, `report`, `diff`, `blame`, `impact`, and `pack` never modify source files. `edit` is the only command that writes source files, and only after validating the entire batch; `undo` restores checkpointed files. Explicit state-writing helpers may write under `.ripseek/`: `read --session`/`--delta` (sessions), `memory add` (facts), `edit` (undo checkpoints), and `index` (`.ripseek/index.bin`). `setup` only updates agent instruction files. (`err` runs the command you explicitly pass after `--`; that child command may write build outputs.)
 
-### Does `ripseek` make network calls or read config files?
+### Does `ripseek` make network calls or require config files?
 
-No. There are no network calls, no config files, no daemons, and no background caches. Behavior is determined by CLI flags and the files on disk. See [Security & Trust Model](/docs/security/).
+No. There are no network calls, no required global config files (no `.ripseekrc`), no telemetry, and no background daemons. Optional repo-local configuration and state under `.ripseek/` (`hooks.json`, `facts.json`, `sessions/`, `undo/`, `index.bin`) are only created or loaded by the workflows that use them, and the MCP server's only in-memory cache is a validated index mapping discarded on exit. Behavior is determined by CLI flags and files on disk. See [Security & Trust Model](/docs/security/).
 
 ### How do I get machine-readable output?
 
-Use `--json` for search, `map`, and `read`. Each stdout line is a standalone JSON object (JSONL). `edit` emits unified diff text and takes JSON input; `err` emits filtered text. Field-by-field schemas and exit codes are in [JSON Output & Tooling Schemas](/docs/json-schemas/).
+Use `--json` for `search`, `map`, `sym`, `read`, `blame`, `index`, `impact`, `pack`, `memory`, and `report`. `edit` emits unified diff text and takes JSON input; `err`, `diff`, and `undo` emit compact text. Field-by-field schemas and exit codes are in [JSON Output & Tooling Schemas](/docs/json-schemas/).
 
 ### Why is exit code `2` used instead of `1`?
 
-`1` is reserved for non-error "did not find" conventions in tools like `grep`, but `ripseek` treats a completed search with zero matches as success (`0`). CLI validation, regex/glob errors, missing `map` paths, and target/runtime failures use `2`. Wrapper `err` returns the child's exit code.
+`1` is reserved for non-error "did not find" conventions in tools like `grep`, but `ripseek` treats a completed search with zero matches as success (`0`). CLI validation, regex/glob errors, missing `map` paths, invalid/stale/missing indexes, MCP startup failures, and other target/runtime failures use `2`. Wrapper `err` returns the child's exit code.
 
 ## Benchmark and CI FAQ
 

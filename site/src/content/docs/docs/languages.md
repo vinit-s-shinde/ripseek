@@ -1,14 +1,14 @@
 ---
 title: Supported Languages & Symbol Maps
-description: All 22 ripseek language presets, the six tree-sitter grammar variants behind map and edit checks, symbol kinds, extraction rules, supported text/config files, and what gets skipped.
+description: All 22 ripseek language presets, the six tree-sitter grammar variants behind map, sym, search --shape, index/impact/pack, and edit checks, symbol kinds, extraction rules, supported text/config files, and what gets skipped.
 ---
 
 `ripseek` has two language-aware systems that serve different purposes:
 
 1. **Search presets (`-t, --type`)** filter candidate files by extension so searches stay fast and focused. There are **22 canonical presets** with aliases.
-2. **Tree-sitter parsing (`map` and `edit` syntax checks)** understands six grammar variants across five language families: Rust, Java, Python, TypeScript, TSX, and JavaScript. `map` turns those parse trees into structural outlines.
+2. **Tree-sitter parsing (`map`, `sym`, `search --shape`, `index`/`impact`/`pack`, and `edit` syntax checks)** understands six grammar variants across five language families: Rust, Java, Python, TypeScript, TSX, and JavaScript. `map` turns those parse trees into structural outlines, `sym` extracts exact definitions, `--shape` annotates enclosing symbols, and `index` extracts symbol/import/call nodes into `.ripseek/index.bin`.
 
-Neither system is a full semantic index or language server. Presets are extension-based (not content or shebang sniffing), and `map` extracts outline-level declarations rather than resolving references.
+Presets are extension-based (not content or shebang sniffing). For deeper type-aware navigation (such as full trait resolution or dynamic dispatch), pair `ripseek` with your language server or compiler.
 
 ## Search language presets
 
@@ -58,7 +58,7 @@ ripseek -a -t go "func main" .
 
 ## What `map` parses with tree-sitter
 
-`src/syntax.rs` shares one grammar registry between `map` and `edit`. The variants are:
+`src/ast/syntax.rs` shares one grammar registry across `map`, `sym`, search `--shape`, `index` extraction, and `edit`. The variants are:
 
 | Variant | Extensions (case-insensitive) | Tree-sitter crate | JSON `language` |
 | --- | --- | --- | --- |
@@ -158,6 +158,6 @@ ripseek map src/lib.rs
 ripseek map . --json --max-filesize 2M
 ```
 
-The same `syntax.rs` grammar registry powers `edit`'s advisory check: after applying edits to a supported source file, `edit` reparses original and updated text and warns on stderr about **newly introduced** tree-sitter `ERROR` lines. That check is heuristic and does not replace the compiler.
+The same `src/ast/syntax.rs` grammar registry powers `edit`'s advisory check: after applying edits to a supported source file, `edit` reparses original and updated text and warns on stderr about **newly introduced** tree-sitter `ERROR` lines. That check is heuristic and does not replace the compiler. It also powers exact symbol extraction in `ripseek sym`, enclosing-symbol attribution in `ripseek --shape`, and AST symbol/call graph extraction for `.ripseek/index.bin`.
 
 For output fields and machine-readable examples, see [JSON Output & Tooling Schemas](/docs/json-schemas/). For why `map` is separate from the regex-based `--outline` filter, see [Design Decisions](/docs/design-decisions/). For the CLI flags, see [CLI Reference](/docs/cli-reference/).

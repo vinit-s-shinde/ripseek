@@ -1,9 +1,9 @@
 ---
 title: JSON Output & Tooling Schemas
-description: Exact JSONL schemas for search, map, and read, the edit JSON input and diff output, --stats stderr format, exit codes, and parsing recipes for PowerShell, jq, and Python.
+description: Exact JSON and JSONL schemas for search, map, read, sym, blame, index, impact, pack, memory, report, edit, stats, .ripseek state files, and exit codes.
 ---
 
-`ripseek` emits newline-delimited JSON (JSONL) for `search`, `map`, and `read` when `--json` is passed, consumes JSON for `edit`, and prints text for `err`. The contract is intentionally small: **one standalone JSON object per stdout line**, no surrounding array, no summary footer, and diagnostics on stderr.
+`ripseek` emits newline-delimited JSON (JSONL) or single-line JSON when `--json` is passed across `search`, `map`, `read`, `sym`, `blame`, `index`, `impact`, `pack`, `memory`, and `report`, consumes JSON for `edit` and `.ripseek/` config files, and prints condensed text for `diff`, `undo`, and `err`. The stdout contract is consistent: **one standalone JSON object per stdout line**, no surrounding array, no summary footer, and diagnostics on stderr.
 
 Rules that apply across all commands:
 
@@ -15,12 +15,13 @@ Rules that apply across all commands:
 
 ## Search JSONL (`ripseek --json`)
 
-Each stdout line is one of four record types:
+Each stdout line is one of five record types:
 
 | `type` | Fields | Field types | Emitted by |
 | --- | --- | --- | --- |
-| `match` | `path`, `line`, `text`, `type` | string, number (1-based), string, `"match"` | Content searches |
-| `context` | `path`, `line`, `text`, `type` | string, number (1-based), string, `"context"` | Content searches with `-C N` where `N > 0` |
+| `match` | `path`, `line`, `text`, `type` (plus `--shape`/`--dedup` fields below) | string, number (1-based), string, `"match"` | Content searches |
+| `context` | `path`, `line`, `text`, `type` | string, number (1-based), string, `"context"` | Content searches with `-C N` where `N > 0` (omitted under `--shape` / `--dedup`) |
+| `group_summary` | `group`, `hits`, `files`, `type` | `"test_or_generated"`, number, number, `"group_summary"` | Content searches with `--shape` when test/mock/generated hits exist |
 | `file` | `path`, `type` | string, `"file"` | `-f` (file-name search), `-l` (files-with-matches), `--files-without-match` |
 | `count` | `path`, `count`, `type` | string, number, `"count"` | `-c` (matching lines per file) |
 
@@ -30,6 +31,10 @@ Each stdout line is one of four record types:
 {"path":"src/main.rs","type":"file"}
 {"path":"src/main.rs","count":1,"type":"count"}
 ```
+
+When `--shape` or `--dedup` is passed:
+- `match` objects also include `group` (`"production"` or `"test_or_generated"`), optional `symbol` (`{kind, name?, signature, start_line, end_line}`), optional `similar_count` and `similar` (`[{"path": ..., "line": ...}]`) for collapsed near-duplicates, and optional `low_signal: true` on low-signal/generated lines.
+- Context lines (`-C`) are suppressed whenever `--shape` or `--dedup` is active.
 
 - **`text` is the full source line** with the trailing newline (and a CRLF carriage return) removed. JSON mode does not apply agent-mode 200-character truncation or whitespace trimming; passing `-a --json` still sets the agent default cap of 100 results unless `-m` is supplied, but `text` remains complete.
 - **`line`** is 1-based. Content mode validates UTF-8 and skips files containing NUL bytes or invalid UTF-8; count/list modes work on raw bytes with binary detection.
@@ -61,23 +66,75 @@ Each stdout line is one file object; `--max-lines` caps the number of **file obj
 
 ## Read JSONL (`ripseek read --json`)
 
-Each stdout line is one selected line. `--json` omits `== target ==` headers and blank separators.
+Each stdout line is a `line` record, an `unchanged` delta stub (with `--session` / `--delta`), or an attached `fact` record from `.ripseek/facts.json`. `--json` omits `== target ==` headers and blank separators.
 
 | Field | Type | Description |
 | --- | --- | --- |
-| `type` | `"line"` | Record type. |
-| `path` | string | Displayed path with any range suffix removed. |
-| `line` | number | 1-based line number. |
-| `text` | string | Decoded line text. Invalid UTF-8 is decoded lossily; a trailing `\r` is trimmed from CRLF-terminated lines. A final line without a newline keeps any trailing `\r`, matching `str::lines`. |
+| `type` | `"line"` \| `"unchanged"` \| `"fact"` | Record type. |
+| `path` | string | Displayed path (`line`, `unchanged`) with any range suffix removed. |
+| `line` | number | 1-based line number (`line`). |
+| `text` | string | Decoded line text or unchanged stub text (`line`, `unchanged`). |
+| `total_lines` | number | Total line count in the file (`line`). |
+| `hash` / `short_hash` | string | Full SHA-256 hex / 12-char short hash (`unchanged`). |
+| `glob` / `fact` | string | Matched rule glob and fact text (`fact`). |
 
 ```json
-{"type":"line","path":"src/main.rs","line":1,"text":"fn main() {"}
-{"type":"line","path":"src/main.rs","line":2,"text":"    run();"}
+{"type":"line","path":"src/main.rs","line":1,"text":"fn main() {","total_lines":48}
+{"type":"line","path":"src/main.rs","line":2,"text":"    run();","total_lines":48}
+{"type":"unchanged","path":"src/main.rs","hash":"e3b0c44298fc...","short_hash":"e3b0c44298fc","text":"unchanged @e3b0c44298fc"}
 ```
 
-Targets are parsed by looking at the **last** `:`: a non-empty suffix consisting only of ASCII digits and `-` is a line or range selector (`path:LINE` or `path:START-END`). Otherwise the whole argument is a path, so `C:\work\file.rs` works; quote `"C:\work\app\main.rs:2-4"` on Windows for a drive path plus range.
+Targets are parsed by looking at the **last** `:`: a non-empty suffix of ASCII digits with `-` or `..` is a line or range selector (`path:LINE`, `path:START-END`, or `path:START..END`). Otherwise the whole argument is treated as a path, so `C:\work\file.rs` works; quote `"C:\work\app\main.rs:2-4"` on Windows for a drive path plus range. Whole-file targets also accept `--skip` (`--offset`) and `--limit` (`--first`), or `--lines START-END`.
 
-Warnings (empty file, start beyond EOF, end clamped) go to stderr and still exit `0`. Invalid, missing, unreadable, or directory targets print `error:` to stderr, skip that target, continue with valid targets, and make the command exit `2`. Partial JSONL from valid targets may still be on stdout, so check the exit code as well as parsing.
+Warnings (empty file, start beyond EOF, end clamped, malformed `facts.json`) go to stderr and still exit `0`. Invalid, missing, unreadable, directory, or malformed-session targets print `error:` to stderr, skip that target, continue with valid targets, and make the command exit `2`. Partial JSONL from valid targets may still be on stdout, so check the exit code as well as parsing.
+
+## Sym JSONL (`ripseek sym --json`)
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `type` | `"symbol"` | Record type. |
+| `path`, `name`, `kind`, `signature` | string | File path, exact symbol name, AST symbol kind, and collapsed signature. |
+| `start_line`, `end_line` | number | 1-indexed inclusive line span. |
+| `body` | string (optional) | Full symbol body; omitted when `--signature-only` is passed. |
+
+## Index JSON (`ripseek index --json`)
+
+- **Build (`ripseek index --json`):** `{"type":"index","files_indexed","files_reused","files_removed","files_total","files_added","files_modified","symbols","imports","edges","index_size","elapsed_ms","schema_version","rebuilt","full_rebuild"}`
+- **Stats (`ripseek index --stats --json`):** `{"type":"index_stats","files","symbols","imports","raw_calls","edges","schema_version","index_size"}`
+- **Freshness check (`ripseek index --check --json`):** `{"type":"index_check","status":"fresh|stale|missing|corrupt","added","modified","removed","files_total","schema_version","index_size","message"}`
+
+## Impact JSON (`ripseek impact <SYMBOL> --json`)
+
+Single JSON object:
+
+| Field | Description |
+| --- | --- |
+| `type` | `"impact"` |
+| `target` | `{id, name, kind, path, line, end_line, signature, public}` |
+| `direct_callers`, `transitive_callers`, `callees`, `transitive_callees` | Arrays of `{id, name, kind, path, line, end_line, distance, score}` (scores formatted to 6 decimals). |
+| `linked_tests` | Array of `{path, symbols: [{name, kind, line, distance, direct}]}` grouped by path. |
+| `contracts` | Array of `{kind: "public_api" \| "type_declaration" \| "import", name: string \| null, path, line, signature}`. |
+| `diffusion` | `{time, epsilon, iterations, visited, truncated}` |
+| `counts` | `{direct_callers, transitive_callers, callees, transitive_callees, linked_tests, contracts}` |
+
+## Pack JSON (`ripseek pack --query ... --json`)
+
+Single JSON object:
+
+| Field | Description |
+| --- | --- |
+| `type` | `"pack"` |
+| `query` | Sanitized query string. |
+| `max_tokens` | Positive rendered output token budget. |
+| `snippets` | Array of `{name, kind, path, start_line, end_line, mode: "full" \| "signature", relevance, signature, body?, tokens}` (`body` included only when `mode == "full"`). |
+| `stats` | `{candidates, selected, dropped_boilerplate, duplicate_pairs, swaps, lexical_seeds, diffusion: {iterations, visited, truncated}}` |
+
+## Blame, Memory, and Report JSON
+
+- **`ripseek blame --json` (JSONL):** `{"type":"blame","path","line","sha","author","date","text"}` (`date` uses `YYYY-MM-DD` adjusted by the author's timezone).
+- **`ripseek memory list --json` (JSONL):** `{"type":"fact","glob","fact"}`
+- **`ripseek memory check --json`:** With no paths, emits `{"type":"check","valid":true,"facts":N}`; with paths, emits `{"type":"fact_match","path","glob","fact"}` records (`glob` and `fact` are `null` when a path has no matching facts).
+- **`ripseek report --json`:** Single object `{"type":"report","title","body","url","version","os","arch"}` with secrets and home paths redacted.
 
 ## Stats on stderr (`--stats`)
 
@@ -143,17 +200,26 @@ On success, changed files print a compact unified diff to stdout; unchanged file
 - One hunk covers the changed middle between the common line prefix and suffix. The header uses `@@ -oldStart,oldLen +newStart,newLen @@` (1-based when that side is non-empty).
 - Lines start with ` ` (context), `-` (removed), or `+` (added). Very large changed middles (more than 250,000 LCS cells) switch to a linear all-removals-then-all-additions rendering.
 - Newly introduced tree-sitter syntax errors for supported files print `warning: <file>: edit introduced syntax error(s) at line(s) ...` to stderr; they do not block the write. Warnings are advisory — run your compiler and tests.
+- Matched scoped facts from `.ripseek/facts.json` print to stderr as `fact [<glob>] <fact>`. Hook status and compressed hook output print to stderr as `hook[phase:name] PASS|FAIL (exit=n, strict=bool)`.
+
+## Workspace state & config files (`.ripseek/`)
+
+- **`.ripseek/index.bin`:** 64-byte binary header (`RIPIDX\0\0` magic, schema version `1`, flags `0`, payload length, reserved `0`, SHA-256 checksum) followed by a zero-copy `rkyv`-archived symbol and CSR call-graph payload mapped via `memmap2`.
+- **`.ripseek/hooks.json`:** `{ "rollback_on_fail": false, "max_output_chars": 2000, "pre": [...], "post": [...] }` where each hook object is `{ "name"?: string, "command": string | string[], "strict"?: true }`. `max_output_chars` allows `1..=1,000,000`.
+- **`.ripseek/facts.json`:** `{ "version": 1, "facts": [{ "glob": string, "fact": string }] }`.
+- **`.ripseek/sessions/<ID>.json`:** Pretty JSON `{ "version": 1, "session": "<ID>", "files": { "<key>": { "hash": "<sha256>", "full": bool, "ranges": [[start, end]] } } }`.
+- **`.ripseek/undo/<batch-id>/`:** Stores `manifest.json` (version `1`, batch timestamp, file records with original relative paths, permissions, sizes, and SHA-256 digests) alongside `files/NNNN.snapshot`.
 
 ## Err output (`ripseek err`)
 
-`err` has no JSON mode. It writes condensed, filtered text to stdout (possibly empty) and preserves the wrapped command's exit code. If the spawned command fails to start or the command list is empty, it exits `2` with an error. See [CLI Reference](/docs/cli-reference/#err) for the filtering rules.
+`err` has no JSON mode. It writes condensed, filtered text to stdout (possibly empty) and preserves the wrapped command's exit code. If the spawned command fails to start or the command list is empty, it exits `2` with an error. See [err, diff & blame](/docs/commands/err-and-git/) for the filtering rules.
 
 ## Exit codes
 
 | Code | Meaning |
 | --- | --- |
-| `0` | Search completed (including zero matches); `map`, `read`, or `edit` succeeded (warnings do not change the exit code); `err` wrapped a command that exited `0` |
-| `2` | CLI parsing/validation errors (unknown flags, conflicts, invalid regex/glob/type/size/threads), missing `map` path, `map`/search output failure, `read` target errors, `edit` parse/schema/path/conflict/commit failure, `err` empty command or spawn failure |
+| `0` | Command succeeded (`search` including zero matches; `map`; `read` with optional warnings; empty/no-op or applied `edit`; `sym` including zero matches; `diff`/`blame`; `index` build/stats/`--check` fresh; `impact`; `pack` including too-small budget; `undo`; `memory`; `report`; `setup`; `err` wrapping `0`). |
+| `2` | CLI parsing/validation error, invalid regex/glob/type/size/threads, missing/corrupt index (`index`, `impact`, `pack`), unknown/ambiguous symbol, `read` target or malformed session error, `edit` conflict or strict hook failure, `diff`/`blame` missing `git`/non-repo, `undo`/`memory` tamper or schema error, `serve` startup failure, or `err` spawn failure. |
 | Child code | `err` returns the wrapped command's exit code as reported by the OS (Windows: full process exit code; Unix: signal termination maps to `128 + signal`) |
 
 Unlike `grep`, zero matches does **not** exit `1`. Scripts and agents should parse stdout (or JSONL) and reserve exit `2` for “the command could not complete as requested.”

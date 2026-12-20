@@ -27,17 +27,20 @@ type SiteInfo = {
 
 const siteInfo: SiteInfo = {
 	name: 'ripseek',
-	title: 'Fast Code Search & AI Agent Toolkit',
+	title: 'Fast Code Search, Call-Graph Context & MCP Server',
 	description:
-		'ripseek is a multi-core Rust CLI for instant code search, AST mapping, batch reading, atomic editing, and error condensing — built for developers and AI coding agents.',
+		'ripseek is a multi-core Rust CLI and warm stdio MCP server for code search, AST maps and symbol lookup, call-graph impact and context packing, delta reading, checkpointed atomic editing, git wrappers, and error condensing.',
 	keywords: [
 		'ripseek',
 		'ripseek CLI',
+		'ripseek MCP',
 		'Rust code search',
 		'code search for AI agents',
 		'multi-core code search',
 		'agent-first CLI',
 		'tree-sitter code map',
+		'call graph impact',
+		'context packing',
 		'batch file reader',
 		'atomic code edit',
 		'error condenser',
