@@ -182,6 +182,8 @@ pub enum Commands {
     Undo(UndoArgs),
     /// Manage scoped repository facts attached to matching reads and edits
     Memory(MemoryArgs),
+    /// Build or inspect the memory-mapped call-graph index
+    Index(IndexArgs),
 }
 
 /// Arguments for `ripseek map [PATH]`.
@@ -206,6 +208,30 @@ pub struct MapArgs {
     pub max_filesize: u64,
 
     /// Emit newline-delimited JSON records
+    #[arg(long = "json")]
+    pub json: bool,
+}
+
+/// Arguments for `ripseek index [PATH]`.
+#[derive(Args, Debug, Clone)]
+pub struct IndexArgs {
+    /// Directory to index with .ripseek/index.bin
+    #[arg(default_value = ".")]
+    pub path: PathBuf,
+
+    /// Ignore any existing index and rebuild from scratch
+    #[arg(long = "rebuild", conflicts_with_all = ["stats", "check"])]
+    pub rebuild: bool,
+
+    /// Inspect the existing index counts, schema version, and size without rebuilding
+    #[arg(long = "stats", conflicts_with = "check")]
+    pub stats: bool,
+
+    /// Check whether the existing index is fresh (exit 0) or stale/missing/corrupt (exit 2)
+    #[arg(long = "check")]
+    pub check: bool,
+
+    /// Emit a single structured JSON summary record
     #[arg(long = "json")]
     pub json: bool,
 }
@@ -981,5 +1007,43 @@ mod tests {
             other => panic!("expected memory command, got {other:?}"),
         }
         assert!(Cli::try_parse_from(["ripseek", "memory", "add"]).is_err());
+    }
+
+    #[test]
+    fn index_flags_and_subcommand_parse() {
+        let default_index = Cli::try_parse_from(["ripseek", "index"]).expect("index default");
+        match default_index.command {
+            Some(Commands::Index(args)) => {
+                assert_eq!(args.path, PathBuf::from("."));
+                assert!(!args.rebuild);
+                assert!(!args.stats);
+                assert!(!args.check);
+                assert!(!args.json);
+            }
+            other => panic!("expected index command, got {other:?}"),
+        }
+        let rebuild = Cli::try_parse_from(["ripseek", "index", "src", "--rebuild", "--json"])
+            .expect("index rebuild");
+        match rebuild.command {
+            Some(Commands::Index(args)) => {
+                assert_eq!(args.path, PathBuf::from("src"));
+                assert!(args.rebuild);
+                assert!(args.json);
+            }
+            other => panic!("expected index command, got {other:?}"),
+        }
+        let stats = Cli::try_parse_from(["ripseek", "index", "--stats", "--json"]).unwrap();
+        assert!(matches!(
+            stats.command,
+            Some(Commands::Index(args)) if args.stats && !args.check && !args.rebuild
+        ));
+        let check = Cli::try_parse_from(["ripseek", "index", "--check", "--json"]).unwrap();
+        assert!(matches!(
+            check.command,
+            Some(Commands::Index(args)) if args.check && !args.stats && !args.rebuild
+        ));
+        assert!(Cli::try_parse_from(["ripseek", "index", "--rebuild", "--stats"]).is_err());
+        assert!(Cli::try_parse_from(["ripseek", "index", "--rebuild", "--check"]).is_err());
+        assert!(Cli::try_parse_from(["ripseek", "index", "--stats", "--check"]).is_err());
     }
 }
