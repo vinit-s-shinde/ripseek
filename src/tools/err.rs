@@ -245,7 +245,7 @@ fn normalize_line(raw: &str) -> String {
     last_segment.trim_end().to_string()
 }
 
-fn render_output(raw: &str, include_warnings: bool) -> String {
+pub(crate) fn render_output(raw: &str, include_warnings: bool) -> String {
     let cleaned = strip_ansi(raw);
     let raw_lines: Vec<&str> = cleaned.as_ref().split('\n').collect();
     let mut lines: Vec<String> = Vec::new();
