@@ -1,24 +1,22 @@
+pub mod ast;
 pub mod cli;
-pub mod edit;
-pub mod err;
-pub mod map;
-pub mod matcher;
-pub mod output;
-pub mod read;
-pub mod searcher;
-pub mod setup;
-pub mod syntax;
-pub mod walker;
+pub mod search;
+pub mod tools;
+
+// Keep the original flat module paths working for library and bench callers.
+pub use ast::{map, sym, syntax};
+pub use search::{dedup, matcher, output, searcher, shape, walker};
+pub use tools::{edit, err, git, read, report, setup};
 
 pub use cli::{Cli, Commands};
-pub use searcher::{
+pub use search::searcher::{
     SearchConfig, SearchContext, SearchHit, SearchMode, SearchStats, StatsSnapshot,
 };
 
-use crate::matcher::{build_matcher, wants_case_insensitive, OUTLINE_PATTERN};
-use crate::output::Renderer;
-use crate::searcher::{process_entry, Scratch};
-use crate::walker::{build_walker, run_walk};
+use crate::search::matcher::{build_matcher, wants_case_insensitive, OUTLINE_PATTERN};
+use crate::search::output::Renderer;
+use crate::search::searcher::{process_entry, Scratch};
+use crate::search::walker::{build_walker, run_walk};
 use std::io::{self, BufWriter};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
@@ -40,6 +38,22 @@ pub fn execute(mut cli: Cli) -> Result<i32, String> {
             Commands::Err(args) => err::run(args),
             Commands::Setup(args) => {
                 setup::run(args)?;
+                Ok(0)
+            }
+            Commands::Report(args) => {
+                report::run(args)?;
+                Ok(0)
+            }
+            Commands::Sym(args) => {
+                sym::run(args)?;
+                Ok(0)
+            }
+            Commands::Diff(args) => {
+                git::run_diff(args)?;
+                Ok(0)
+            }
+            Commands::Blame(args) => {
+                git::run_blame(args)?;
                 Ok(0)
             }
         }
@@ -135,9 +149,10 @@ fn run_search(cli: &Cli) -> Result<(), String> {
     let match_count = AtomicUsize::new(0);
     let stop = AtomicBool::new(false);
 
-    if cli.sort {
-        // Sorting needs every hit in memory anyway, so an unbounded channel
-        // keeps this path simple without affecting the bounded parallel path.
+    if cli.sort || cli.shape || cli.dedup {
+        // Sorting and post-processing need every hit in memory anyway, so an
+        // unbounded channel keeps this path simple without affecting the
+        // bounded parallel path used for plain searches.
         let (tx, rx) = mpsc::channel::<Vec<SearchHit>>();
         let ctx = SearchContext {
             config: &config,
@@ -149,7 +164,7 @@ fn run_search(cli: &Cli) -> Result<(), String> {
 
         run_walk(
             builder,
-            true,
+            cli.sort,
             worker_threads,
             Scratch::new,
             |entry, scratch| process_entry(entry, &ctx, scratch),
@@ -157,11 +172,19 @@ fn run_search(cli: &Cli) -> Result<(), String> {
         drop(tx);
 
         let mut hits: Vec<SearchHit> = rx.into_iter().flatten().collect();
-        hits.sort_by(|a, b| {
-            a.path()
-                .cmp(b.path())
-                .then_with(|| a.line_num().cmp(&b.line_num()))
-        });
+        if cli.sort {
+            hits.sort_by(|a, b| {
+                a.path()
+                    .cmp(b.path())
+                    .then_with(|| a.line_num().cmp(&b.line_num()))
+            });
+        }
+        if cli.dedup {
+            hits = dedup::dedup_hits(hits);
+        }
+        if cli.shape {
+            hits = shape::shape_hits(hits);
+        }
 
         let stdout = io::stdout();
         let mut renderer = Renderer::new(
@@ -239,7 +262,10 @@ fn run_search(cli: &Cli) -> Result<(), String> {
     }
 
     if cli.stats {
-        crate::output::print_stats(&stats.snapshot(), start.elapsed().as_secs_f64() * 1000.0);
+        crate::search::output::print_stats(
+            &stats.snapshot(),
+            start.elapsed().as_secs_f64() * 1000.0,
+        );
     }
 
     Ok(())
