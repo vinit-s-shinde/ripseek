@@ -1,0 +1,852 @@
+//! MCP server definition and tool handlers.
+//!
+//! Tool calls are validated here, executed on the rayon CPU pool through
+//! [`CpuBridge`], and returned as captured text. Expected tool-level failures
+//! (bad input, missing files, engine misses) become `CallToolResult::error` so
+//! the AI client can correct course; only infrastructure failures surface as
+//! protocol errors.
+
+use super::bridge::CpuBridge;
+use super::cache::IndexCache;
+use super::instructions::INSTRUCTIONS;
+use super::params::{
+    BlameParams, DiffParams, EditParams, ImpactParams, IndexParams, MapParams, MemoryActionParam,
+    MemoryParams, PackParams, ReadParams, ReportParams, SearchParams, SymParams, UndoParams,
+};
+use super::paths::Workspace;
+use crate::ast::{map, sym};
+use crate::cli::{
+    BlameArgs, DiffArgs, MemoryAction, MemoryAddArgs, MemoryArgs, MemoryCheckArgs, MemoryListArgs,
+    ReadArgs, ReportArgs, UndoArgs,
+};
+use crate::index::impact::{self, ImpactOptions};
+use crate::index::{self, pack};
+use crate::tools::{edit, git, memory, read, report, undo};
+use crate::SearchRequest;
+use rmcp::handler::server::router::tool::ToolRouter;
+use rmcp::handler::server::wrapper::Parameters;
+use rmcp::model::{
+    CallToolResult, ContentBlock, ErrorData as McpError, Implementation, ServerCapabilities,
+    ServerConfig,
+};
+use rmcp::{tool, tool_handler, tool_router, ServerHandler};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+/// Warm, single-workspace MCP server exposing ripseek tools over stdio.
+#[derive(Clone)]
+pub struct RipseekServer {
+    workspace: Arc<Workspace>,
+    bridge: Arc<CpuBridge>,
+    cache: Arc<IndexCache>,
+    tool_router: ToolRouter<Self>,
+}
+
+impl RipseekServer {
+    /// Create a server rooted at `root` (canonicalized and confined).
+    pub fn new(root: &Path) -> Result<Self, String> {
+        let workspace = Workspace::new(root)?;
+        let bridge = CpuBridge::new()?;
+        let cache = IndexCache::new(workspace.root().to_path_buf());
+        Ok(Self {
+            workspace: Arc::new(workspace),
+            bridge: Arc::new(bridge),
+            cache: Arc::new(cache),
+            tool_router: Self::tool_router(),
+        })
+    }
+
+    /// Run one engine closure on the CPU pool, mapping tool errors to MCP tool
+    /// results and bridge failures to protocol errors.
+    async fn run_cpu<F>(&self, work: F) -> Result<CallToolResult, McpError>
+    where
+        F: FnOnce() -> Result<String, String> + Send + 'static,
+    {
+        match self.bridge.run(work).await? {
+            Ok(output) => Ok(CallToolResult::success(vec![ContentBlock::text(output)])),
+            Err(message) => Ok(CallToolResult::error(vec![ContentBlock::text(message)])),
+        }
+    }
+}
+
+#[tool_router]
+impl RipseekServer {
+    /// Search files and contents with the same engine and options as the CLI.
+    #[tool(
+        name = "search",
+        description = "Search file contents or file names inside the workspace. Supports regex or literal patterns, language/extension filters, globs, context lines, agent/JSON output, outlines, shapes, and deduplication.",
+        annotations(
+            title = "Search",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn search(
+        &self,
+        Parameters(params): Parameters<SearchParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let workspace = Arc::clone(&self.workspace);
+        self.run_cpu(move || search_impl(&workspace, params)).await
+    }
+
+    /// Read one or more files or line ranges, with optional delta sessions.
+    #[tool(
+        name = "read",
+        description = "Read files or 1-indexed line ranges in a batch. Returns numbered lines, captures warnings, emits facts for matching paths, and supports session/delta stubs for unchanged content.",
+        annotations(
+            title = "Read files",
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = false
+        )
+    )]
+    async fn read(
+        &self,
+        Parameters(params): Parameters<ReadParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let workspace = Arc::clone(&self.workspace);
+        self.run_cpu(move || read_impl(&workspace, params)).await
+    }
+
+    /// Outline code structure with tree-sitter.
+    #[tool(
+        name = "map",
+        description = "Render a tree-sitter structural outline of a file or directory (symbols, imports, and signatures) without function bodies.",
+        annotations(
+            title = "Map structure",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn map(
+        &self,
+        Parameters(params): Parameters<MapParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let workspace = Arc::clone(&self.workspace);
+        self.run_cpu(move || map_impl(&workspace, params)).await
+    }
+
+    /// Extract a symbol definition by exact name.
+    #[tool(
+        name = "sym",
+        description = "Find a symbol definition by exact name across a workspace path and return its signature and body (or signature only).",
+        annotations(
+            title = "Find symbol",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn sym(
+        &self,
+        Parameters(params): Parameters<SymParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let workspace = Arc::clone(&self.workspace);
+        self.run_cpu(move || sym_impl(&workspace, params)).await
+    }
+
+    /// Apply validated atomic search/replace edits.
+    #[tool(
+        name = "edit",
+        description = "Apply a validated, atomic batch of search/replace edits. Refuses overlapping or ambiguous matches, saves an undo checkpoint, and returns the unified diff, warnings, and matching facts.",
+        annotations(
+            title = "Edit files",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = false,
+            open_world_hint = false
+        )
+    )]
+    async fn edit(
+        &self,
+        Parameters(params): Parameters<EditParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let workspace = Arc::clone(&self.workspace);
+        self.run_cpu(move || edit_impl(&workspace, params)).await
+    }
+
+    /// Analyze the blast radius of a symbol using the warm index.
+    #[tool(
+        name = "impact",
+        description = "Analyze direct and transitive callers/callees, linked tests, and API/schema contracts for a symbol using the warm .ripseek/index.bin index.",
+        annotations(
+            title = "Analyze impact",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn impact(
+        &self,
+        Parameters(params): Parameters<ImpactParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let workspace = Arc::clone(&self.workspace);
+        let cache = Arc::clone(&self.cache);
+        self.run_cpu(move || impact_impl(&workspace, &cache, params))
+            .await
+    }
+
+    /// Pack the densest relevant context slice under a token budget.
+    #[tool(
+        name = "pack",
+        description = "Select and pack the most relevant symbols and snippets for a query under a hard token budget using the warm graph index and heat-kernel diffusion.",
+        annotations(
+            title = "Pack context",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn pack(
+        &self,
+        Parameters(params): Parameters<PackParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let workspace = Arc::clone(&self.workspace);
+        let cache = Arc::clone(&self.cache);
+        self.run_cpu(move || pack_impl(&workspace, &cache, params))
+            .await
+    }
+
+    /// Build, rebuild, inspect, or check the workspace index.
+    #[tool(
+        name = "index",
+        description = "Build or rebuild the workspace .ripseek/index.bin index, show index statistics, or check whether the index is fresh. The warm cache is invalidated around builds.",
+        annotations(
+            title = "Manage index",
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = false
+        )
+    )]
+    async fn index(
+        &self,
+        Parameters(params): Parameters<IndexParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let workspace = Arc::clone(&self.workspace);
+        let cache = Arc::clone(&self.cache);
+        self.run_cpu(move || index_impl(&workspace, &cache, params))
+            .await
+    }
+
+    /// Show a compact summary of uncommitted git changes.
+    #[tool(
+        name = "diff",
+        description = "Show a compact summary of uncommitted git changes, optionally staged or limited to a workspace path.",
+        annotations(
+            title = "Git diff",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn diff(
+        &self,
+        Parameters(params): Parameters<DiffParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let workspace = Arc::clone(&self.workspace);
+        self.run_cpu(move || diff_impl(&workspace, params)).await
+    }
+
+    /// Show compact line ownership from git blame.
+    #[tool(
+        name = "blame",
+        description = "Show compact line ownership for a workspace file, optionally limited to a 1-indexed line range.",
+        annotations(
+            title = "Git blame",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn blame(
+        &self,
+        Parameters(params): Parameters<BlameParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let workspace = Arc::clone(&self.workspace);
+        self.run_cpu(move || blame_impl(&workspace, params)).await
+    }
+
+    /// Manage scoped repository facts.
+    #[tool(
+        name = "memory",
+        description = "Add, list, or check scoped repository facts stored in .ripseek/facts.json. Facts are surfaced when matching files are read or edited.",
+        annotations(
+            title = "Repository memory",
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = false
+        )
+    )]
+    async fn memory(
+        &self,
+        Parameters(params): Parameters<MemoryParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let workspace = Arc::clone(&self.workspace);
+        self.run_cpu(move || memory_impl(&workspace, params)).await
+    }
+
+    /// Generate a safe, redacted bug report draft.
+    #[tool(
+        name = "report",
+        description = "Generate a redacted bug report draft and prefilled GitHub issue URL without contacting the network. Ask the human developer for permission before opening or submitting an issue.",
+        annotations(
+            title = "Draft bug report",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn report(
+        &self,
+        Parameters(params): Parameters<ReportParams>,
+    ) -> Result<CallToolResult, McpError> {
+        self.run_cpu(move || report_impl(params)).await
+    }
+
+    /// List, preview, or restore an edit checkpoint.
+    #[tool(
+        name = "undo",
+        description = "List saved pre-edit checkpoints, preview a restore, or restore files from the latest or a specific checkpoint.",
+        annotations(
+            title = "Undo edits",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = false,
+            open_world_hint = false
+        )
+    )]
+    async fn undo(
+        &self,
+        Parameters(params): Parameters<UndoParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let workspace = Arc::clone(&self.workspace);
+        self.run_cpu(move || undo_impl(&workspace, params)).await
+    }
+}
+
+#[tool_handler(router = self.tool_router)]
+impl ServerHandler for RipseekServer {
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+            .with_server_info(Implementation::new("ripseek", env!("CARGO_PKG_VERSION")))
+            .with_instructions(INSTRUCTIONS)
+    }
+}
+
+fn push_line(output: &mut String, line: &str) {
+    if !output.is_empty() && !output.ends_with('\n') {
+        output.push('\n');
+    }
+    output.push_str(line);
+    if !line.ends_with('\n') {
+        output.push('\n');
+    }
+}
+
+fn utf8_output(bytes: Vec<u8>, label: &str) -> Result<String, String> {
+    String::from_utf8(bytes).map_err(|err| format!("{label} produced invalid UTF-8 output: {err}"))
+}
+
+fn search_impl(workspace: &Workspace, params: SearchParams) -> Result<String, String> {
+    params.validate()?;
+    let roots = if params.paths.is_empty() {
+        vec![PathBuf::from(".")]
+    } else {
+        params
+            .paths
+            .iter()
+            .map(|path| workspace.resolve(path).map(PathBuf::from))
+            .collect::<Result<Vec<_>, _>>()?
+    };
+    let request = SearchRequest {
+        pattern: params.pattern,
+        roots,
+        ext: params.ext,
+        types: params.types,
+        mode: params.mode.into(),
+        agent: params.agent,
+        json: params.json,
+        max_tokens: params.max_tokens,
+        outline: params.outline,
+        max_results: params.max_results,
+        max_count: params.max_count,
+        threads: params.threads,
+        fixed_strings: params.fixed_strings,
+        ignore_case: params.ignore_case,
+        case_sensitive: params.case_sensitive,
+        context: params.context,
+        max_filesize: params.max_filesize,
+        globs: params.globs,
+        hidden: params.hidden,
+        no_ignore: params.no_ignore,
+        follow: params.follow,
+        sort: params.sort,
+        shape: params.shape,
+        dedup: params.dedup,
+        stats: params.stats,
+    };
+    let output = crate::search_text(&request)?;
+    let mut text = output.rendered;
+    if let Some(stats) = output.stats {
+        push_line(&mut text, stats.trim_end());
+    }
+    Ok(text)
+}
+
+/// Split a read target into its path portion and optional range suffix while
+/// matching the read engine's `PATH:START-END` / `PATH:LINE` syntax.
+fn rewrite_read_target(workspace: &Workspace, raw: &str) -> Result<String, String> {
+    if let Some(colon) = raw.rfind(':') {
+        let suffix = &raw[colon + 1..];
+        if !suffix.is_empty()
+            && suffix
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || byte == b'-' || byte == b'.')
+        {
+            let path_part = &raw[..colon];
+            if path_part.is_empty() {
+                return Err(format!("invalid read target '{raw}': missing path"));
+            }
+            let resolved = workspace.resolve(path_part)?;
+            return Ok(format!("{resolved}:{suffix}"));
+        }
+    }
+    workspace.resolve(raw)
+}
+
+fn read_impl(workspace: &Workspace, params: ReadParams) -> Result<String, String> {
+    params.validate()?;
+    let mut targets = Vec::with_capacity(params.targets.len());
+    for raw in &params.targets {
+        targets.push(rewrite_read_target(workspace, raw)?);
+    }
+    let args = ReadArgs {
+        targets,
+        skip: params.skip,
+        limit: params.limit,
+        lines: params.lines,
+        json: params.json,
+        session: params.session,
+        delta: params.delta,
+    };
+    let outcome = read::read_text(workspace.root(), &args)?;
+    let mut text = outcome.output;
+    for warning in &outcome.warnings {
+        push_line(&mut text, warning.trim_end());
+    }
+    if outcome.had_error {
+        if text.trim().is_empty() {
+            return Err("read failed".to_string());
+        }
+        return Err(text.trim_end().to_string());
+    }
+    Ok(text)
+}
+
+fn map_impl(workspace: &Workspace, params: MapParams) -> Result<String, String> {
+    let path = match params.path.as_deref() {
+        Some(raw) => workspace.resolve(raw)?,
+        None => ".".to_string(),
+    };
+    map::map_text(
+        Path::new(&path),
+        params.max_lines,
+        params.max_filesize,
+        params.json,
+    )
+}
+
+fn sym_impl(workspace: &Workspace, params: SymParams) -> Result<String, String> {
+    params.validate()?;
+    let path = match params.path.as_deref() {
+        Some(raw) => workspace.resolve(raw)?,
+        None => ".".to_string(),
+    };
+    let rendered = sym::sym_text(
+        Path::new(&path),
+        &params.name,
+        params.json,
+        params.signature_only,
+    )?;
+    if rendered.trim().is_empty() {
+        return Err(format!("no symbol named '{}' found", params.name.trim()));
+    }
+    Ok(rendered)
+}
+
+fn edit_impl(workspace: &Workspace, params: EditParams) -> Result<String, String> {
+    let mut sanitized = Vec::with_capacity(params.operations.len());
+    for operation in &params.operations {
+        let file = workspace.resolve(&operation.file)?;
+        sanitized.push(serde_json::json!({
+            "file": file,
+            "search": operation.search,
+            "replace": operation.replace,
+        }));
+    }
+    let payload = serde_json::to_string(&sanitized)
+        .map_err(|err| format!("failed to encode edit payload: {err}"))?;
+    let outcome = edit::apply_edits(
+        workspace.root(),
+        &payload,
+        params.no_hooks,
+        params.rollback_on_hook_fail,
+    )?;
+
+    let mut text = outcome.diff.clone();
+    for warning in &outcome.warnings {
+        push_line(&mut text, warning.trim_end());
+    }
+    for fact in &outcome.facts {
+        push_line(&mut text, &format!("fact [{}] {}", fact.glob, fact.fact));
+    }
+
+    if let Some(error) = outcome.error {
+        return if text.trim().is_empty() {
+            Err(error)
+        } else {
+            push_line(&mut text, &error);
+            Err(text.trim_end().to_string())
+        };
+    }
+
+    if outcome.batch_id.is_none() && outcome.diff.is_empty() {
+        if text.trim().is_empty() {
+            return Ok("no files changed".to_string());
+        }
+        let mut message = String::from("no files changed");
+        push_line(&mut message, text.trim_end());
+        return Ok(message);
+    }
+
+    if let Some(batch_id) = outcome.batch_id {
+        push_line(&mut text, &format!("checkpoint: {batch_id}"));
+    }
+    if text.trim().is_empty() {
+        Ok("no files changed".to_string())
+    } else {
+        Ok(text)
+    }
+}
+
+fn impact_impl(
+    workspace: &Workspace,
+    cache: &IndexCache,
+    params: ImpactParams,
+) -> Result<String, String> {
+    params.validate()?;
+    let file = match params.file.as_deref() {
+        Some(raw) => Some(workspace.resolve(raw)?),
+        None => None,
+    };
+    let mapped = cache.get()?;
+    let archived = mapped.archived_validated();
+    let options = ImpactOptions {
+        file,
+        depth: params.depth,
+        time: params.time,
+        epsilon: params.epsilon,
+    };
+    let report = impact::analyze_impact_named(archived, &params.symbol, &options)?;
+    Ok(impact::render_report(&report, params.json))
+}
+
+fn pack_impl(
+    workspace: &Workspace,
+    cache: &IndexCache,
+    params: PackParams,
+) -> Result<String, String> {
+    params.validate()?;
+    let query = params.query.trim();
+    let tokens = pack::query_tokens(query);
+    if tokens.is_empty() {
+        return Err("query must contain at least one searchable term".to_string());
+    }
+    let mapped = cache.get()?;
+    let archived = mapped.archived_validated();
+    pack::pack_output(
+        archived,
+        workspace.root(),
+        query,
+        &tokens,
+        params.max_tokens,
+        params.json,
+    )
+}
+
+fn index_impl(
+    workspace: &Workspace,
+    cache: &IndexCache,
+    params: IndexParams,
+) -> Result<String, String> {
+    params.validate()?;
+    let is_build = !params.stats && !params.check;
+    if is_build {
+        cache.invalidate();
+    }
+    let mut out = Vec::new();
+    let result = index::run_at(
+        workspace.root(),
+        params.rebuild,
+        params.stats,
+        params.check,
+        params.json,
+        &mut out,
+    );
+    if is_build {
+        cache.invalidate();
+    }
+    let output = utf8_output(out, "index")?;
+    match result {
+        Ok(0) => Ok(output),
+        Ok(code) => {
+            if output.trim().is_empty() {
+                Err(format!("index exited with status {code}"))
+            } else {
+                Err(format!(
+                    "{}\nindex exited with status {code}",
+                    output.trim_end()
+                ))
+            }
+        }
+        Err(err) => {
+            if output.trim().is_empty() {
+                Err(err)
+            } else {
+                Err(format!("{}\n{err}", output.trim_end()))
+            }
+        }
+    }
+}
+
+fn diff_impl(workspace: &Workspace, params: DiffParams) -> Result<String, String> {
+    let path = match params.path.as_deref() {
+        Some(raw) => Some(PathBuf::from(workspace.resolve(raw)?)),
+        None => None,
+    };
+    let args = DiffArgs {
+        path,
+        staged: params.staged,
+        stat: params.stat,
+    };
+    git::diff_text(workspace.root(), &args)
+}
+
+/// Validate and normalize a blame target while preserving its optional range.
+fn rewrite_blame_target(workspace: &Workspace, raw: &str) -> Result<String, String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Err("blame requires a path".to_string());
+    }
+    if let Some(colon) = raw.rfind(':') {
+        let suffix = &raw[colon + 1..];
+        if !suffix.is_empty()
+            && suffix
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || byte == b'-')
+        {
+            let path_part = &raw[..colon];
+            if path_part.is_empty() {
+                return Err(format!("invalid blame target '{raw}': missing path"));
+            }
+            let resolved = workspace.resolve(path_part)?;
+            return Ok(format!("{resolved}:{suffix}"));
+        }
+    }
+    workspace.resolve(raw)
+}
+
+fn blame_impl(workspace: &Workspace, params: BlameParams) -> Result<String, String> {
+    params.validate()?;
+    let target = rewrite_blame_target(workspace, &params.target)?;
+    let args = BlameArgs {
+        target,
+        json: params.json,
+    };
+    git::blame_text(workspace.root(), &args)
+}
+
+fn memory_impl(workspace: &Workspace, params: MemoryParams) -> Result<String, String> {
+    params.validate()?;
+    let action = match params.action() {
+        MemoryActionParam::Add => {
+            let glob = params
+                .glob
+                .clone()
+                .ok_or_else(|| "memory add requires a non-empty 'glob'".to_string())?;
+            let fact = params
+                .fact
+                .clone()
+                .ok_or_else(|| "memory add requires a non-empty 'fact'".to_string())?;
+            MemoryAction::Add(MemoryAddArgs { glob, fact })
+        }
+        MemoryActionParam::List => MemoryAction::List(MemoryListArgs { json: params.json }),
+        MemoryActionParam::Check => {
+            let mut paths = Vec::with_capacity(params.paths.len());
+            for raw in &params.paths {
+                paths.push(workspace.resolve(raw)?);
+            }
+            MemoryAction::Check(MemoryCheckArgs {
+                paths,
+                json: params.json,
+            })
+        }
+    };
+    let mut out = Vec::new();
+    memory::run_at(
+        workspace.root(),
+        MemoryArgs {
+            action: Some(action),
+        },
+        &mut out,
+    )?;
+    utf8_output(out, "memory")
+}
+
+fn report_impl(params: ReportParams) -> Result<String, String> {
+    let args = ReportArgs {
+        command: params.command,
+        error: params.error,
+        notes: params.notes,
+        json: params.json,
+    };
+    Ok(report::report_text(&args))
+}
+
+fn undo_impl(workspace: &Workspace, params: UndoParams) -> Result<String, String> {
+    params.validate()?;
+    let args = UndoArgs {
+        list: params.list,
+        id: params.id,
+        dry_run: params.dry_run,
+    };
+    let mut warnings = Vec::new();
+    match undo::run_text_collecting(workspace.root(), args, &mut warnings) {
+        Ok(mut text) => {
+            for warning in &warnings {
+                push_line(&mut text, warning.trim_end());
+            }
+            Ok(text)
+        }
+        Err(mut message) => {
+            for warning in &warnings {
+                push_line(&mut message, warning.trim_end());
+            }
+            Err(message)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    fn workspace() -> (PathBuf, Workspace) {
+        let id = std::process::id();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("ripseek-mcp-server-{id}-{nanos}"));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("src/lib.rs"), "pub fn demo() { let x = 1; }\n").unwrap();
+        let workspace = Workspace::new(&root).unwrap();
+        (root, workspace)
+    }
+
+    #[test]
+    fn rewrites_read_targets_with_ranges_and_confinement() {
+        let (root, workspace) = workspace();
+        assert_eq!(
+            rewrite_read_target(&workspace, "src/lib.rs:10-20").unwrap(),
+            "src/lib.rs:10-20"
+        );
+        assert_eq!(
+            rewrite_read_target(&workspace, "./src/../src/lib.rs:7").unwrap(),
+            "src/lib.rs:7"
+        );
+        assert!(rewrite_read_target(&workspace, "../outside.rs:1-2").is_err());
+        assert!(rewrite_read_target(&workspace, ":1-2").is_err());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn rewrites_blame_targets_with_ranges_and_confinement() {
+        let (root, workspace) = workspace();
+        assert_eq!(
+            rewrite_blame_target(&workspace, "src/lib.rs:1-3").unwrap(),
+            "src/lib.rs:1-3"
+        );
+        assert_eq!(
+            rewrite_blame_target(&workspace, " src/lib.rs ").unwrap(),
+            "src/lib.rs"
+        );
+        assert!(rewrite_blame_target(&workspace, "../outside.rs").is_err());
+        assert!(rewrite_blame_target(&workspace, ":3").is_err());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn edit_noop_returns_no_files_changed() {
+        let (root, workspace) = workspace();
+        let params = EditParams {
+            operations: vec![],
+            no_hooks: true,
+            rollback_on_hook_fail: false,
+        };
+        let out = edit_impl(&workspace, params).unwrap();
+        assert_eq!(out, "no files changed");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn edit_rewrites_paths_and_applies_with_checkpoint() {
+        let (root, workspace) = workspace();
+        let params = EditParams {
+            operations: vec![super::super::params::EditOperation {
+                file: "./src/lib.rs".to_string(),
+                search: "let x = 1;".to_string(),
+                replace: "let x = 2;".to_string(),
+            }],
+            no_hooks: true,
+            rollback_on_hook_fail: false,
+        };
+        let out = edit_impl(&workspace, params).unwrap();
+        assert!(out.contains("--- src/lib.rs"), "{out}");
+        assert!(out.contains("+pub fn demo() { let x = 2; }"), "{out}");
+        assert!(out.contains("checkpoint: "), "{out}");
+        assert_eq!(
+            fs::read_to_string(root.join("src/lib.rs")).unwrap(),
+            "pub fn demo() { let x = 2; }\n"
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn sym_miss_is_tool_error() {
+        let (_root, workspace) = workspace();
+        let params = SymParams {
+            name: "definitely_missing_symbol".to_string(),
+            path: Some("src/lib.rs".to_string()),
+            json: false,
+            signature_only: false,
+        };
+        let err = sym_impl(&workspace, params).unwrap_err();
+        assert!(err.contains("no symbol named"), "{err}");
+    }
+}
