@@ -42,6 +42,16 @@ pub fn run(args: ReportArgs) -> Result<(), String> {
         .map_err(|err| format!("failed to write output: {err}"))
 }
 
+/// Render a bug report draft as JSON or Markdown without touching stdout.
+pub fn report_text(args: &ReportArgs) -> String {
+    let draft = build_draft(args);
+    if args.json {
+        render_json(&draft)
+    } else {
+        render_markdown(&draft)
+    }
+}
+
 fn build_draft(args: &ReportArgs) -> ReportDraft {
     let command = args
         .command

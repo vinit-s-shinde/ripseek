@@ -23,20 +23,34 @@ struct SymbolMatch {
 
 /// Entry point for `ripseek sym <NAME> [PATH]`.
 pub fn run(args: SymArgs) -> Result<(), String> {
-    let name = args.name.trim();
+    let rendered = sym_text(&args.path, &args.name, args.json, args.signature_only)?;
+    let stdout = io::stdout();
+    let mut out = BufWriter::new(stdout.lock());
+    out.write_all(rendered.as_bytes())
+        .map_err(|err| format!("failed to write output: {err}"))?;
+    out.flush()
+        .map_err(|err| format!("failed to write output: {err}"))
+}
+
+/// Render symbol matches without touching process streams.
+pub fn sym_text(
+    root: &Path,
+    name: &str,
+    json: bool,
+    signature_only: bool,
+) -> Result<String, String> {
+    let name = name.trim();
     if name.is_empty() {
         return Err("symbol name must not be empty".to_string());
     }
-    if !args.path.exists() {
-        return Err(format!("path does not exist: {}", args.path.display()));
+    if !root.exists() {
+        return Err(format!("path does not exist: {}", root.display()));
     }
 
-    let matches = find_matches(&args.path, name)?;
-    let stdout = io::stdout();
-    let mut out = BufWriter::new(stdout.lock());
-    write_matches(&matches, args.json, args.signature_only, &mut out)?;
-    out.flush()
-        .map_err(|err| format!("failed to write output: {err}"))
+    let matches = find_matches(root, name)?;
+    let mut out = Vec::new();
+    write_matches(&matches, json, signature_only, &mut out)?;
+    String::from_utf8(out).map_err(|err| format!("sym produced invalid UTF-8 output: {err}"))
 }
 
 fn find_matches(root: &Path, name: &str) -> Result<Vec<SymbolMatch>, String> {

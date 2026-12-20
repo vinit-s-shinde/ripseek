@@ -54,17 +54,34 @@ pub struct Manifest {
 pub fn run(args: UndoArgs) -> Result<(), String> {
     let root = std::env::current_dir()
         .map_err(|err| format!("failed to determine current directory: {err}"))?;
-    run_at(&root, args)
-}
-
-/// Testable entry point with an explicit workspace root.
-pub(crate) fn run_at(root: &Path, args: UndoArgs) -> Result<(), String> {
+    let mut warnings = Vec::new();
+    let result = run_text_collecting(&root, args, &mut warnings);
+    for warning in &warnings {
+        eprintln!("{warning}");
+    }
+    let output = result?;
     let stdout = io::stdout();
     let mut out = BufWriter::new(stdout.lock());
+    out.write_all(output.as_bytes())
+        .map_err(|err| format!("failed to write output: {err}"))?;
+    out.flush()
+        .map_err(|err| format!("failed to write output: {err}"))?;
+    Ok(())
+}
+
+/// Testable entry point with an explicit workspace root and no process
+/// stream writes. Non-fatal diagnostics are collected into `warnings` so
+/// callers can decide how to surface them (CLI stderr or MCP tool text).
+pub(crate) fn run_text_collecting(
+    root: &Path,
+    args: UndoArgs,
+    warnings: &mut Vec<String>,
+) -> Result<String, String> {
     let write_error = |err: io::Error| format!("failed to write output: {err}");
+    let mut out = Vec::new();
 
     if args.list {
-        let checkpoints = list_checkpoints(root)?;
+        let checkpoints = list_checkpoints_collecting(root, warnings)?;
         if checkpoints.is_empty() {
             writeln!(out, "no edit checkpoints").map_err(write_error)?;
         } else {
@@ -84,38 +101,40 @@ pub(crate) fn run_at(root: &Path, args: UndoArgs) -> Result<(), String> {
                 }
             }
         }
-        out.flush().map_err(write_error)?;
-        return Ok(());
+    } else {
+        let id = match args.id {
+            Some(id) => {
+                validate_batch_id(&id)?;
+                id
+            }
+            None => match list_checkpoints_collecting(root, warnings)?
+                .into_iter()
+                .next()
+            {
+                Some(manifest) => manifest.id,
+                None => return Err("no edit checkpoints available to undo".to_string()),
+            },
+        };
+        let manifest = restore_checkpoint_collecting(root, &id, args.dry_run, warnings)?;
+        let prefix = if args.dry_run {
+            "dry-run: would restore"
+        } else {
+            "restored"
+        };
+        writeln!(
+            out,
+            "{prefix} checkpoint {} ({} file(s)):",
+            manifest.id,
+            manifest.files.len()
+        )
+        .map_err(write_error)?;
+        for file in &manifest.files {
+            writeln!(out, "  {} @{}", file.path, hash::short_hash(&file.hash))
+                .map_err(write_error)?;
+        }
     }
 
-    let id = match args.id {
-        Some(id) => {
-            validate_batch_id(&id)?;
-            id
-        }
-        None => match list_checkpoints(root)?.into_iter().next() {
-            Some(manifest) => manifest.id,
-            None => return Err("no edit checkpoints available to undo".to_string()),
-        },
-    };
-    let manifest = restore_checkpoint(root, &id, args.dry_run)?;
-    let prefix = if args.dry_run {
-        "dry-run: would restore"
-    } else {
-        "restored"
-    };
-    writeln!(
-        out,
-        "{prefix} checkpoint {} ({} file(s)):",
-        manifest.id,
-        manifest.files.len()
-    )
-    .map_err(write_error)?;
-    for file in &manifest.files {
-        writeln!(out, "  {} @{}", file.path, hash::short_hash(&file.hash)).map_err(write_error)?;
-    }
-    out.flush().map_err(write_error)?;
-    Ok(())
+    String::from_utf8(out).map_err(|err| format!("undo produced invalid UTF-8 output: {err}"))
 }
 
 /// Save original contents and permissions for a batch of changed files and
@@ -250,6 +269,18 @@ fn write_checkpoint(
 
 /// List valid checkpoints, newest first.
 pub fn list_checkpoints(root: &Path) -> Result<Vec<Manifest>, String> {
+    let mut warnings = Vec::new();
+    let manifests = list_checkpoints_collecting(root, &mut warnings)?;
+    for warning in warnings {
+        eprintln!("{warning}");
+    }
+    Ok(manifests)
+}
+
+fn list_checkpoints_collecting(
+    root: &Path,
+    warnings: &mut Vec<String>,
+) -> Result<Vec<Manifest>, String> {
     let undo_dir = canonical_root(root).join(STATE_DIR).join(UNDO_DIR);
     if !undo_dir.exists() {
         return Ok(Vec::new());
@@ -267,7 +298,7 @@ pub fn list_checkpoints(root: &Path) -> Result<Vec<Manifest>, String> {
         }
         match load_manifest_at(&entry.path(), &id) {
             Ok(manifest) => manifests.push(manifest),
-            Err(err) => eprintln!("warning: skipping checkpoint {id}: {err}"),
+            Err(err) => warnings.push(format!("warning: skipping checkpoint {id}: {err}")),
         }
     }
     manifests.sort_by(|left, right| {
@@ -279,8 +310,24 @@ pub fn list_checkpoints(root: &Path) -> Result<Vec<Manifest>, String> {
     Ok(manifests)
 }
 
-/// Validate and restore one checkpoint. Returns the restored manifest.
+/// Validate and restore one checkpoint, reporting warnings to stderr.
+#[cfg(test)]
 pub(crate) fn restore_checkpoint(root: &Path, id: &str, dry_run: bool) -> Result<Manifest, String> {
+    let mut warnings = Vec::new();
+    let manifest = restore_checkpoint_collecting(root, id, dry_run, &mut warnings)?;
+    for warning in warnings {
+        eprintln!("{warning}");
+    }
+    Ok(manifest)
+}
+
+/// Validate and restore one checkpoint while collecting non-fatal warnings.
+pub(crate) fn restore_checkpoint_collecting(
+    root: &Path,
+    id: &str,
+    dry_run: bool,
+    warnings: &mut Vec<String>,
+) -> Result<Manifest, String> {
     let manifest = load_manifest(root, id)?;
     let files = prepare_restore(root, &manifest)?;
     if dry_run {
@@ -315,10 +362,10 @@ pub(crate) fn restore_checkpoint(root: &Path, id: &str, dry_run: bool) -> Result
 
     let batch_dir = checkpoint_dir(root, id)?;
     if let Err(err) = fs::remove_dir_all(&batch_dir) {
-        eprintln!(
+        warnings.push(format!(
             "warning: restored files but failed to remove checkpoint {}: {err}",
             batch_dir.display()
-        );
+        ));
     }
     Ok(manifest)
 }

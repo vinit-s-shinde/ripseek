@@ -102,14 +102,17 @@ fn required_string(
 
 /// Group edits by canonical file path while preserving first-seen order and
 /// operation order. Missing files are reported for every offending edit.
-fn group_edits(edits: Vec<RawEdit>) -> Result<Vec<FileEdits>, String> {
+fn group_edits(edits: Vec<RawEdit>, root: &Path) -> Result<Vec<FileEdits>, String> {
     let mut files: Vec<FileEdits> = Vec::new();
     let mut index: HashMap<PathBuf, usize> = HashMap::new();
     let mut errors = Vec::new();
 
     for (offset, edit) in edits.into_iter().enumerate() {
         let number = offset + 1;
-        let input_path = PathBuf::from(&edit.file);
+        let mut input_path = PathBuf::from(&edit.file);
+        if input_path.is_relative() {
+            input_path = root.join(&input_path);
+        }
         let canonical = match fs::canonicalize(&input_path) {
             Ok(path) => path,
             Err(err) => {
@@ -534,15 +537,62 @@ fn render_diff<W: Write>(
     Ok(())
 }
 
+/// Captured result of one edit batch.
+pub struct EditOutcome {
+    pub diff: String,
+    pub warnings: Vec<String>,
+    pub facts: Vec<memory::Fact>,
+    pub batch_id: Option<String>,
+    pub error: Option<String>,
+}
+
 /// Entry point for `ripseek edit`.
 pub fn run(args: EditArgs) -> Result<(), String> {
     let payload = read_payload(&args)?;
-    let raw_edits = parse_edits(&payload)?;
-    if raw_edits.is_empty() {
-        return Ok(());
-    }
-    let file_groups = group_edits(raw_edits)?;
+    let root = std::env::current_dir()
+        .map_err(|err| format!("failed to determine current directory: {err}"))?;
+    let outcome = apply_edits(&root, &payload, args.no_hooks, args.rollback_on_hook_fail)?;
 
+    let stdout = io::stdout();
+    let mut out = BufWriter::new(stdout.lock());
+    out.write_all(outcome.diff.as_bytes())
+        .and_then(|_| out.flush())
+        .map_err(|err| format!("failed to write output: {err}"))?;
+    for warning in &outcome.warnings {
+        eprint!("{warning}");
+        if !warning.ends_with('\n') {
+            eprintln!();
+        }
+    }
+    for fact in &outcome.facts {
+        eprintln!("fact [{}] {}", fact.glob, fact.fact);
+    }
+    match outcome.error {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
+}
+
+/// Apply a JSON edit payload under an explicit root, capturing all output.
+pub fn apply_edits(
+    root: &Path,
+    payload: &str,
+    no_hooks: bool,
+    rollback_on_hook_fail: bool,
+) -> Result<EditOutcome, String> {
+    let raw_edits = parse_edits(payload)?;
+    if raw_edits.is_empty() {
+        return Ok(EditOutcome {
+            diff: String::new(),
+            warnings: Vec::new(),
+            facts: Vec::new(),
+            batch_id: None,
+            error: None,
+        });
+    }
+    let file_groups = group_edits(raw_edits, root)?;
+
+    let mut warnings = Vec::new();
     let mut conflicts = Vec::new();
     let mut errors = Vec::new();
     let mut applied_files = Vec::with_capacity(file_groups.len());
@@ -570,45 +620,55 @@ pub fn run(args: EditArgs) -> Result<(), String> {
                 .map(usize::to_string)
                 .collect::<Vec<_>>()
                 .join(", ");
-            eprintln!(
+            warnings.push(format!(
                 "warning: {}: edit introduced syntax error(s) at line(s) {lines}",
                 file.display
-            );
+            ));
         }
     }
 
     let changed: Vec<&AppliedFile> = applied_files.iter().filter(|file| file.changed).collect();
     if changed.is_empty() {
-        return Ok(());
+        return Ok(EditOutcome {
+            diff: String::new(),
+            warnings,
+            facts: Vec::new(),
+            batch_id: None,
+            error: None,
+        });
     }
-    let root = std::env::current_dir()
-        .map_err(|err| format!("failed to determine current directory: {err}"))?;
     let file_keys: Vec<String> = changed
         .iter()
-        .map(|file| memory::relative_key(&root, &file.path))
+        .map(|file| memory::relative_key(root, &file.path))
         .collect();
 
-    let hook_config = if args.no_hooks {
+    let hook_config = if no_hooks {
         None
     } else {
-        hooks::load_config(&root)?
+        hooks::load_config(root)?
     };
     if let Some(config) = &hook_config {
         if !config.pre.is_empty() {
             let results = hooks::run_hooks(
-                &root,
+                root,
                 "pre",
                 &config.pre,
                 &file_keys,
                 None,
                 config.max_output_chars,
             );
-            emit_hook_diagnostics(&results)?;
+            push_hook_diagnostics(&mut warnings, &results);
             if hooks::has_strict_failure(&results) {
-                return Err(
-                    "edit aborted: strict pre-edit hook failure(s); no files were modified"
-                        .to_string(),
-                );
+                return Ok(EditOutcome {
+                    diff: String::new(),
+                    warnings,
+                    facts: Vec::new(),
+                    batch_id: None,
+                    error: Some(
+                        "edit aborted: strict pre-edit hook failure(s); no files were modified"
+                            .to_string(),
+                    ),
+                });
             }
         }
     }
@@ -621,7 +681,7 @@ pub fn run(args: EditArgs) -> Result<(), String> {
             permissions: &file.permissions,
         })
         .collect();
-    let batch_id = undo::create_checkpoint(&root, &snapshot_entries)?;
+    let batch_id = undo::create_checkpoint(root, &snapshot_entries)?;
 
     commit_writes(&changed)?;
 
@@ -630,24 +690,24 @@ pub fn run(args: EditArgs) -> Result<(), String> {
     if let Some(config) = &hook_config {
         if !config.post.is_empty() {
             let results = hooks::run_hooks(
-                &root,
+                root,
                 "post",
                 &config.post,
                 &file_keys,
                 Some(&batch_id),
                 config.max_output_chars,
             );
-            emit_hook_diagnostics(&results)?;
+            push_hook_diagnostics(&mut warnings, &results);
             strict_post_failure = hooks::has_strict_failure(&results);
-            if strict_post_failure && (args.rollback_on_hook_fail || config.rollback_on_fail) {
-                match undo::restore_checkpoint(&root, &batch_id, false) {
+            if strict_post_failure && (rollback_on_hook_fail || config.rollback_on_fail) {
+                match undo::restore_checkpoint_collecting(root, &batch_id, false, &mut warnings) {
                     Ok(manifest) => {
                         rolled_back = true;
-                        eprintln!(
+                        warnings.push(format!(
                             "rollback: restored {} file(s) from checkpoint {}",
                             manifest.files.len(),
                             manifest.id
-                        );
+                        ));
                     }
                     Err(err) => {
                         return Err(format!(
@@ -660,50 +720,48 @@ pub fn run(args: EditArgs) -> Result<(), String> {
     }
 
     if rolled_back {
-        return Err("edit rolled back after strict hook failure".to_string());
+        return Ok(EditOutcome {
+            diff: String::new(),
+            warnings,
+            facts: Vec::new(),
+            batch_id: None,
+            error: Some("edit rolled back after strict hook failure".to_string()),
+        });
     }
 
-    let stdout = io::stdout();
-    let mut out = BufWriter::new(stdout.lock());
+    let mut diff = Vec::new();
     for file in &changed {
-        render_diff(&file.original, &file.updated, &file.display, &mut out)?;
+        render_diff(&file.original, &file.updated, &file.display, &mut diff)?;
     }
-    out.flush()
-        .map_err(|err| format!("failed to write output: {err}"))?;
+    let diff = String::from_utf8(diff)
+        .map_err(|err| format!("edit produced invalid UTF-8 output: {err}"))?;
 
-    emit_facts(&root, &file_keys);
-
-    if strict_post_failure {
-        return Err(format!(
-            "edit applied but strict post-edit hook(s) failed; changes kept in checkpoint {batch_id}"
-        ));
-    }
-    Ok(())
-}
-
-fn emit_hook_diagnostics(results: &[hooks::HookResult]) -> Result<(), String> {
-    let rendered = hooks::render_diagnostics(results);
-    if rendered.is_empty() {
-        return Ok(());
-    }
-    let stderr = io::stderr();
-    let mut handle = stderr.lock();
-    handle
-        .write_all(rendered.as_bytes())
-        .and_then(|_| handle.flush())
-        .map_err(|err| format!("failed to write hook diagnostics: {err}"))
-}
-
-fn emit_facts(root: &Path, file_keys: &[String]) {
     let facts = match memory::load_facts(root) {
-        Ok(facts) => facts,
+        Ok(facts) => memory::matching_facts(&facts, &file_keys),
         Err(err) => {
-            eprintln!("warning: {err}");
-            return;
+            warnings.push(format!("warning: {err}"));
+            Vec::new()
         }
     };
-    for fact in memory::matching_facts(&facts, file_keys) {
-        eprintln!("fact [{}] {}", fact.glob, fact.fact);
+
+    let error = strict_post_failure.then(|| {
+        format!(
+            "edit applied but strict post-edit hook(s) failed; changes kept in checkpoint {batch_id}"
+        )
+    });
+    Ok(EditOutcome {
+        diff,
+        warnings,
+        facts,
+        batch_id: Some(batch_id),
+        error,
+    })
+}
+
+fn push_hook_diagnostics(warnings: &mut Vec<String>, results: &[hooks::HookResult]) {
+    let rendered = hooks::render_diagnostics(results);
+    if !rendered.is_empty() {
+        warnings.push(rendered);
     }
 }
 

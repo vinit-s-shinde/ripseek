@@ -45,23 +45,36 @@ struct MappedFile {
 
 /// Entry point for `ripseek map`.
 pub fn run(args: MapArgs) -> Result<(), String> {
-    let root = &args.path;
+    let rendered = map_text(&args.path, args.max_lines, args.max_filesize, args.json)?;
+    let stdout = io::stdout();
+    let mut out = BufWriter::new(stdout.lock());
+    out.write_all(rendered.as_bytes())
+        .map_err(|err| format!("failed to write output: {err}"))?;
+    out.flush()
+        .map_err(|err| format!("failed to write output: {err}"))
+}
+
+/// Render a structural map without touching process streams.
+pub fn map_text(
+    root: &Path,
+    max_lines: usize,
+    max_filesize: u64,
+    json: bool,
+) -> Result<String, String> {
     if !root.exists() {
         return Err(format!("path does not exist: {}", root.display()));
     }
 
-    let mut files = collect_files(root, args.max_filesize)?;
+    let mut files = collect_files(root, max_filesize)?;
     prioritize(&mut files);
 
-    let stdout = io::stdout();
-    let mut out = BufWriter::new(stdout.lock());
-    if args.json {
-        render_json(&files, args.max_lines, &mut out)?;
+    let mut out = Vec::new();
+    if json {
+        render_json(&files, max_lines, &mut out)?;
     } else {
-        render_text(&files, args.max_lines, &mut out)?;
+        render_text(&files, max_lines, &mut out)?;
     }
-    out.flush()
-        .map_err(|err| format!("failed to write output: {err}"))
+    String::from_utf8(out).map_err(|err| format!("map produced invalid UTF-8 output: {err}"))
 }
 
 fn collect_files(root: &Path, max_filesize: u64) -> Result<Vec<MappedFile>, String> {

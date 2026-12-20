@@ -48,7 +48,7 @@ pub fn run(args: IndexArgs) -> Result<i32, String> {
     Ok(exit)
 }
 
-fn run_at<W: Write>(
+pub(crate) fn run_at<W: Write>(
     root: &Path,
     rebuild: bool,
     stats: bool,

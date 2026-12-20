@@ -597,22 +597,22 @@ pub fn matching_facts(facts: &[Fact], relative_paths: &[String]) -> Vec<Fact> {
 pub fn run(args: MemoryArgs) -> Result<(), String> {
     let root = std::env::current_dir()
         .map_err(|err| format!("failed to determine current directory: {err}"))?;
-    run_at(&root, args)
-}
-
-/// Testable memory command entry point.
-pub(crate) fn run_at(root: &Path, args: MemoryArgs) -> Result<(), String> {
     let stdout = io::stdout();
     let mut out = BufWriter::new(stdout.lock());
+    run_at(&root, args, &mut out)
+}
+
+/// Testable memory command entry point writing to an injected sink.
+pub(crate) fn run_at<W: Write>(root: &Path, args: MemoryArgs, out: &mut W) -> Result<(), String> {
     let write_error = |err: io::Error| format!("failed to write output: {err}");
 
     match args
         .action
         .unwrap_or(MemoryAction::List(MemoryListArgs { json: false }))
     {
-        MemoryAction::Add(args) => run_add(&mut out, root, args)?,
-        MemoryAction::List(args) => run_list(&mut out, root, args)?,
-        MemoryAction::Check(args) => run_check(&mut out, root, args)?,
+        MemoryAction::Add(args) => run_add(&mut *out, root, args)?,
+        MemoryAction::List(args) => run_list(&mut *out, root, args)?,
+        MemoryAction::Check(args) => run_check(&mut *out, root, args)?,
     }
     out.flush().map_err(write_error)?;
     Ok(())

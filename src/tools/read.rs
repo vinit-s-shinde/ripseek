@@ -5,7 +5,7 @@ use crate::tools::{hash, memory};
 use memmap2::MmapOptions;
 use std::borrow::Cow;
 use std::fs::File;
-use std::io::{self, BufWriter, Read, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -143,11 +143,11 @@ fn parse_target(raw: &str) -> Result<ReadTarget, String> {
     })
 }
 
-fn load_file(path: &Path) -> Result<FileData, String> {
-    let mut file = File::open(path).map_err(|err| format!("{}: {err}", path.display()))?;
+fn load_file(path: &Path, display: &Path) -> Result<FileData, String> {
+    let mut file = File::open(path).map_err(|err| format!("{}: {err}", display.display()))?;
     let len = file
         .metadata()
-        .map_err(|err| format!("{}: {err}", path.display()))?
+        .map_err(|err| format!("{}: {err}", display.display()))?
         .len();
     if len == 0 {
         return Ok(FileData::Buffered(Vec::new()));
@@ -158,7 +158,7 @@ fn load_file(path: &Path) -> Result<FileData, String> {
         Err(_) => {
             let mut bytes = Vec::new();
             file.read_to_end(&mut bytes)
-                .map_err(|err| format!("{}: {err}", path.display()))?;
+                .map_err(|err| format!("{}: {err}", display.display()))?;
             Ok(FileData::Buffered(bytes))
         }
     }
@@ -301,14 +301,36 @@ fn line_metadata(total: usize, start: usize, end: usize) -> String {
     }
 }
 
+/// Captured result of one `read` invocation.
+pub struct ReadOutcome {
+    pub output: String,
+    pub warnings: Vec<String>,
+    pub had_error: bool,
+}
+
 /// Entry point for `ripseek read`.
 pub fn run(args: ReadArgs) -> Result<i32, String> {
+    let root = std::env::current_dir()
+        .map_err(|err| format!("failed to determine current directory: {err}"))?;
+    let outcome = read_text(&root, &args)?;
+    let stdout = io::stdout();
+    let mut out = stdout.lock();
+    out.write_all(outcome.output.as_bytes())
+        .map_err(|err| format!("failed to write output: {err}"))?;
+    out.flush()
+        .map_err(|err| format!("failed to write output: {err}"))?;
+    for warning in &outcome.warnings {
+        eprintln!("{warning}");
+    }
+    Ok(if outcome.had_error { 2 } else { 0 })
+}
+
+/// Read targets under an explicit root, capturing output and diagnostics.
+pub fn read_text(root: &Path, args: &ReadArgs) -> Result<ReadOutcome, String> {
     let global_lines = match args.lines.as_deref() {
         Some(raw) => Some(parse_line_range(raw)?),
         None => None,
     };
-    let root = std::env::current_dir()
-        .map_err(|err| format!("failed to determine current directory: {err}"))?;
     let session_id = match (&args.session, args.delta) {
         (Some(id), _) => {
             memory::validate_session_id(id)?;
@@ -318,19 +340,19 @@ pub fn run(args: ReadArgs) -> Result<i32, String> {
         (None, false) => None,
     };
     let mut session_state = match &session_id {
-        Some(id) => Some(memory::load_session(&root, id)?),
+        Some(id) => Some(memory::load_session(root, id)?),
         None => None,
     };
-    let facts = match memory::load_facts(&root) {
+    let mut warnings: Vec<String> = Vec::new();
+    let facts = match memory::load_facts(root) {
         Ok(facts) => facts,
         Err(err) => {
-            eprintln!("warning: {err}");
+            warnings.push(format!("warning: {err}"));
             Vec::new()
         }
     };
 
-    let stdout = io::stdout();
-    let mut out = BufWriter::new(stdout.lock());
+    let mut out = Vec::new();
     let write_error = |err: io::Error| format!("failed to write output: {err}");
     let mut had_error = false;
     let mut human_blocks = 0usize;
@@ -341,29 +363,34 @@ pub fn run(args: ReadArgs) -> Result<i32, String> {
         let target = match parse_target(raw) {
             Ok(target) => target,
             Err(err) => {
-                eprintln!("error: {err}");
+                warnings.push(format!("error: {err}"));
                 had_error = true;
                 continue;
             }
         };
 
         let display_path = target.path.display().to_string();
+        let resolved_path = if target.path.is_absolute() {
+            target.path.clone()
+        } else {
+            root.join(&target.path)
+        };
         if target.range.is_some() && (args.skip.is_some() || args.limit.is_some()) {
-            eprintln!(
+            warnings.push(format!(
                 "error: {display_path}: cannot combine an inline line range with --skip/--limit"
-            );
+            ));
             had_error = true;
             continue;
         }
-        if target.path.is_dir() {
-            eprintln!("error: {display_path}: is a directory");
+        if resolved_path.is_dir() {
+            warnings.push(format!("error: {display_path}: is a directory"));
             had_error = true;
             continue;
         }
-        let data = match load_file(&target.path) {
+        let data = match load_file(&resolved_path, &target.path) {
             Ok(data) => data,
             Err(err) => {
-                eprintln!("error: {err}");
+                warnings.push(format!("error: {err}"));
                 had_error = true;
                 continue;
             }
@@ -385,7 +412,7 @@ pub fn run(args: ReadArgs) -> Result<i32, String> {
             };
             Some((start, end))
         };
-        let file_key = memory::relative_key(&root, &target.path);
+        let file_key = memory::relative_key(root, &resolved_path);
         let content_hash = hash::hash_bytes(data.bytes());
         let unchanged = match (session_state.as_mut(), session_id.is_some()) {
             (Some(state), true) => {
@@ -453,17 +480,19 @@ pub fn run(args: ReadArgs) -> Result<i32, String> {
         for note in notes {
             match note {
                 RangeNote::Empty => {
-                    eprintln!("warning: {display_path}: file is empty; no lines to print");
+                    warnings.push(format!(
+                        "warning: {display_path}: file is empty; no lines to print"
+                    ));
                 }
                 RangeNote::StartBeyondEnd { start, total } => {
-                    eprintln!(
+                    warnings.push(format!(
                         "warning: {display_path}: start line {start} is beyond end of file ({total} lines)"
-                    );
+                    ));
                 }
                 RangeNote::EndClamped { requested, total } => {
-                    eprintln!(
+                    warnings.push(format!(
                         "warning: {display_path}: end line {requested} exceeds file length ({total} lines); clamped to {total}"
-                    );
+                    ));
                 }
             }
         }
@@ -481,7 +510,7 @@ pub fn run(args: ReadArgs) -> Result<i32, String> {
 
     if let (Some(id), Some(state)) = (&session_id, &session_state) {
         if any_success {
-            memory::save_session(&root, id, state)?;
+            memory::save_session(root, id, state)?;
         }
     }
 
@@ -507,8 +536,13 @@ pub fn run(args: ReadArgs) -> Result<i32, String> {
         }
     }
 
-    out.flush().map_err(write_error)?;
-    Ok(if had_error { 2 } else { 0 })
+    let output = String::from_utf8(out)
+        .map_err(|err| format!("read produced invalid UTF-8 output: {err}"))?;
+    Ok(ReadOutcome {
+        output,
+        warnings,
+        had_error,
+    })
 }
 
 #[cfg(test)]
