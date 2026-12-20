@@ -154,6 +154,14 @@ impl Symbol {
     }
 }
 
+/// A declaration symbol plus the byte range of its AST body, when present.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtractedDeclaration {
+    pub symbol: Symbol,
+    /// Byte range of the declaration body in the parsed source.
+    pub body_range: Option<(usize, usize)>,
+}
+
 /// Extract all structural declarations from source using the language grammar.
 pub fn extract_symbols(source: &str, language: LanguageId) -> Vec<Symbol> {
     let mut parser = Parser::new();
@@ -166,51 +174,68 @@ pub fn extract_symbols_with_parser(
     language: LanguageId,
     parser: &mut Parser,
 ) -> Vec<Symbol> {
+    extract_declarations_with_parser(source, language, parser)
+        .into_iter()
+        .map(|declaration| declaration.symbol)
+        .collect()
+}
+
+/// Extract declarations with body byte ranges reusing a caller-owned parser.
+pub fn extract_declarations_with_parser(
+    source: &str,
+    language: LanguageId,
+    parser: &mut Parser,
+) -> Vec<ExtractedDeclaration> {
     let Some(tree) = language.parse_with_parser(parser, source) else {
         return Vec::new();
     };
-    let mut symbols = Vec::new();
-    visit_node(tree.root_node(), source, &mut symbols);
-    symbols
+    extract_declarations_from_tree(&tree, source)
 }
 
-fn visit_node(node: Node<'_>, source: &str, symbols: &mut Vec<Symbol>) {
+/// Extract declarations with body byte ranges from an existing syntax tree.
+pub fn extract_declarations_from_tree(tree: &Tree, source: &str) -> Vec<ExtractedDeclaration> {
+    let mut declarations = Vec::new();
+    visit_node(tree.root_node(), source, &mut declarations);
+    declarations
+}
+
+fn visit_node(node: Node<'_>, source: &str, declarations: &mut Vec<ExtractedDeclaration>) {
     let kind = node.kind();
 
     if matches!(kind, "export_statement") {
-        visit_export(node, source, symbols);
+        visit_export(node, source, declarations);
         return;
     }
 
     if let Some(symbol_kind) = symbol_kind(node, source) {
-        symbols.push(make_symbol(node, source, symbol_kind));
+        declarations.push(make_symbol(node, source, symbol_kind));
     }
 
     let mut cursor = node.walk();
     for child in node.named_children(&mut cursor) {
-        visit_node(child, source, symbols);
+        visit_node(child, source, declarations);
     }
 }
 
 /// Handle JavaScript/TypeScript `export` wrappers so declarations keep their
 /// export prefix and re-exports count as imports.
-fn visit_export(node: Node<'_>, source: &str, symbols: &mut Vec<Symbol>) {
+fn visit_export(node: Node<'_>, source: &str, declarations: &mut Vec<ExtractedDeclaration>) {
     if let Some(declaration) = node.child_by_field_name("declaration") {
         if let Some(kind) = symbol_kind_for_declaration(declaration, source) {
-            let symbol = make_symbol_span(node, declaration, source, kind);
-            symbols.push(symbol);
+            let extracted = make_symbol_span(node, declaration, source, kind);
+            declarations.push(extracted);
             // Recurse into the wrapped declaration's children (methods etc.)
             // without emitting the declaration itself a second time.
             let mut cursor = declaration.walk();
             for child in declaration.named_children(&mut cursor) {
-                visit_node(child, source, symbols);
+                visit_node(child, source, declarations);
             }
             return;
         }
         // Unrecognized declaration (e.g. `export const ...`): traverse it.
         let mut cursor = node.walk();
         for child in node.named_children(&mut cursor) {
-            visit_node(child, source, symbols);
+            visit_node(child, source, declarations);
         }
         return;
     }
@@ -219,18 +244,21 @@ fn visit_export(node: Node<'_>, source: &str, symbols: &mut Vec<Symbol>) {
         let signature = normalize_import_signature(node_text(node, source));
         if !signature.is_empty() {
             let line = node.start_position().row + 1;
-            symbols.push(Symbol {
-                kind: "import",
-                name: None,
-                signature: Signature {
-                    text: signature,
-                    line,
+            declarations.push(ExtractedDeclaration {
+                symbol: Symbol {
+                    kind: "import",
+                    name: None,
+                    signature: Signature {
+                        text: signature,
+                        line,
+                        start_byte: node.start_byte(),
+                        end_byte: node.end_byte(),
+                    },
+                    span: LineSpan::new(line, node.end_position().row + 1),
                     start_byte: node.start_byte(),
                     end_byte: node.end_byte(),
                 },
-                span: LineSpan::new(line, node.end_position().row + 1),
-                start_byte: node.start_byte(),
-                end_byte: node.end_byte(),
+                body_range: None,
             });
         }
     }
@@ -292,7 +320,7 @@ fn symbol_body(node: Node<'_>) -> Option<Node<'_>> {
     node.child_by_field_name("body")
 }
 
-fn make_symbol(node: Node<'_>, source: &str, kind: &'static str) -> Symbol {
+fn make_symbol(node: Node<'_>, source: &str, kind: &'static str) -> ExtractedDeclaration {
     make_symbol_span(node, node, source, kind)
 }
 
@@ -303,19 +331,23 @@ fn make_symbol_span(
     declaration: Node<'_>,
     source: &str,
     kind: &'static str,
-) -> Symbol {
+) -> ExtractedDeclaration {
     let line = outer.start_position().row + 1;
     let name = declaration
         .child_by_field_name("name")
         .map(|name_node| node_text(name_node, source).to_string());
+    let body = symbol_body(declaration);
     let (signature, signature_end) = if kind == "import" {
         (
             normalize_import_signature(node_text(declaration, source)),
             declaration.end_byte(),
         )
-    } else if let Some(body) = symbol_body(declaration) {
+    } else if let Some(body_node) = body {
         let start = outer.start_byte();
-        let end = body.start_byte().max(start).min(declaration.end_byte());
+        let end = body_node
+            .start_byte()
+            .max(start)
+            .min(declaration.end_byte());
         (normalize_signature(&source[start..end]), end)
     } else {
         (
@@ -323,18 +355,26 @@ fn make_symbol_span(
             declaration.end_byte(),
         )
     };
-    Symbol {
-        kind,
-        name,
-        signature: Signature {
-            text: signature,
-            line,
+    let body_range = if kind == "import" {
+        None
+    } else {
+        body.map(|body_node| (body_node.start_byte(), body_node.end_byte()))
+    };
+    ExtractedDeclaration {
+        symbol: Symbol {
+            kind,
+            name,
+            signature: Signature {
+                text: signature,
+                line,
+                start_byte: outer.start_byte(),
+                end_byte: signature_end,
+            },
+            span: LineSpan::new(line, outer.end_position().row + 1),
             start_byte: outer.start_byte(),
-            end_byte: signature_end,
+            end_byte: outer.end_byte(),
         },
-        span: LineSpan::new(line, outer.end_position().row + 1),
-        start_byte: outer.start_byte(),
-        end_byte: outer.end_byte(),
+        body_range,
     }
 }
 
