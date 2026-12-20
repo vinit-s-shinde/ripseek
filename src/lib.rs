@@ -1,6 +1,7 @@
 pub mod ast;
 pub mod cli;
 pub mod index;
+pub mod mcp;
 pub mod search;
 pub mod tools;
 
@@ -18,7 +19,8 @@ use crate::search::matcher::{build_matcher, wants_case_insensitive, OUTLINE_PATT
 use crate::search::output::Renderer;
 use crate::search::searcher::{process_entry, Scratch};
 use crate::search::walker::{build_walker, run_walk};
-use std::io::{self, BufWriter};
+use std::io::{self, BufWriter, Write};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::time::Instant;
@@ -68,6 +70,7 @@ pub fn execute(mut cli: Cli) -> Result<i32, String> {
             Commands::Index(args) => index::run(args),
             Commands::Impact(args) => index::impact::run(args),
             Commands::Pack(args) => index::pack::run(args),
+            Commands::Serve(args) => mcp::run(args),
         }
     } else {
         run_search(&cli)?;
@@ -84,38 +87,107 @@ pub fn run(cli: Cli) -> Result<(), String> {
     }
 }
 
-fn run_search(cli: &Cli) -> Result<(), String> {
-    let start = Instant::now();
+/// One search invocation, decoupled from CLI parsing so the MCP server reuses
+/// the exact same engine.
+#[derive(Debug, Clone)]
+pub struct SearchRequest {
+    pub pattern: String,
+    pub roots: Vec<PathBuf>,
+    pub ext: Option<String>,
+    pub types: Vec<String>,
+    pub mode: SearchMode,
+    pub agent: bool,
+    pub json: bool,
+    pub max_tokens: Option<usize>,
+    pub outline: bool,
+    pub max_results: Option<usize>,
+    pub max_count: Option<usize>,
+    pub threads: Option<usize>,
+    pub fixed_strings: bool,
+    pub ignore_case: bool,
+    pub case_sensitive: bool,
+    pub context: usize,
+    pub max_filesize: Option<u64>,
+    pub globs: Vec<String>,
+    pub hidden: bool,
+    pub no_ignore: bool,
+    pub follow: bool,
+    pub sort: bool,
+    pub shape: bool,
+    pub dedup: bool,
+    pub stats: bool,
+}
 
-    // `--outline` may be used without a pattern; an empty matcher accepts
-    // every line and leaves the definition filter in charge. An existing path
-    // given as the lone argument (or in path position) is treated as a search
-    // root so `ripseek --outline src` does the obvious thing.
-    let mut pattern = cli.pattern.as_deref().unwrap_or("");
-    let mut roots = cli.paths.clone();
-    if cli.outline {
-        if let Some(candidate) = cli.pattern.as_deref() {
-            let candidate_path = std::path::Path::new(candidate);
+impl SearchRequest {
+    /// Build a request from parsed CLI arguments, including the `--outline`
+    /// convenience that treats an existing lone argument as a search root.
+    pub fn from_cli(cli: &Cli) -> Self {
+        let mut pattern = cli.pattern.clone().unwrap_or_default();
+        let mut roots = cli.paths.clone();
+        if cli.outline && !pattern.is_empty() {
+            let candidate_path = std::path::Path::new(&pattern);
             if candidate_path.exists() {
                 roots.insert(0, candidate_path.to_path_buf());
-                pattern = "";
+                pattern.clear();
             }
         }
+        Self {
+            pattern,
+            roots,
+            ext: cli.ext.clone(),
+            types: cli.types.clone(),
+            mode: search_mode(cli),
+            agent: cli.agent,
+            json: cli.json,
+            max_tokens: cli.max_tokens,
+            outline: cli.outline,
+            max_results: cli.max_results,
+            max_count: cli.max_count,
+            threads: cli.threads,
+            fixed_strings: cli.fixed_strings,
+            ignore_case: cli.ignore_case,
+            case_sensitive: cli.case_sensitive,
+            context: cli.context,
+            max_filesize: cli.max_filesize,
+            globs: cli.globs.clone(),
+            hidden: cli.hidden,
+            no_ignore: cli.no_ignore,
+            follow: cli.follow,
+            sort: cli.sort,
+            shape: cli.shape,
+            dedup: cli.dedup,
+            stats: cli.stats,
+        }
     }
+}
+
+/// Rendered search output plus optional scan statistics.
+#[derive(Debug, Clone)]
+pub struct SearchOutput {
+    pub rendered: String,
+    pub stats: Option<String>,
+}
+
+/// Run one search request and capture its rendered output and statistics
+/// instead of writing to the process streams.
+pub fn search_text(request: &SearchRequest) -> Result<SearchOutput, String> {
+    let start = Instant::now();
+    let pattern = request.pattern.as_str();
+    let mut roots = request.roots.clone();
     if roots.is_empty() {
-        roots.push(std::path::PathBuf::from("."));
+        roots.push(PathBuf::from("."));
     }
 
     let case_insensitive = wants_case_insensitive(
         pattern,
-        cli.fixed_strings,
-        cli.ignore_case,
-        cli.case_sensitive,
+        request.fixed_strings,
+        request.ignore_case,
+        request.case_sensitive,
     );
 
-    let matcher = build_matcher(pattern, cli.fixed_strings, case_insensitive)
+    let matcher = build_matcher(pattern, request.fixed_strings, case_insensitive)
         .map_err(|err| format!("Invalid regex pattern '{pattern}': {err}"))?;
-    let outline = if cli.outline {
+    let outline = if request.outline {
         Some(
             build_matcher(OUTLINE_PATTERN, false, false)
                 .expect("the built-in outline pattern is a valid regex"),
@@ -124,44 +196,50 @@ fn run_search(cli: &Cli) -> Result<(), String> {
         None
     };
 
-    let mode = search_mode(cli);
-    let type_extensions = resolve_types(&cli.types)?;
-    let builder = build_walker(&roots, &cli.globs, cli.hidden, cli.no_ignore, cli.follow)?;
+    let mode = request.mode;
+    let type_extensions = resolve_types(&request.types)?;
+    let builder = build_walker(
+        &roots,
+        &request.globs,
+        request.hidden,
+        request.no_ignore,
+        request.follow,
+    )?;
 
-    let max_results = cli
+    let max_results = request
         .max_results
-        .unwrap_or(if cli.agent { 100 } else { usize::MAX });
+        .unwrap_or(if request.agent { 100 } else { usize::MAX });
 
     let config = SearchConfig {
         matcher,
         outline,
-        ext_filter: cli
+        ext_filter: request
             .ext
             .as_deref()
             .map(|ext| ext.trim_start_matches('.').to_ascii_lowercase()),
         type_extensions,
-        max_filesize: cli.max_filesize,
+        max_filesize: request.max_filesize,
         max_results,
         max_count: if matches!(mode, SearchMode::Content | SearchMode::Count) {
-            cli.max_count
+            request.max_count
         } else {
             None
         },
         context: if mode == SearchMode::Content {
-            cli.context
+            request.context
         } else {
             0
         },
         mode,
     };
 
-    let threads = cli.threads.unwrap_or_else(default_threads);
-    let worker_threads = if cli.sort { 1 } else { threads };
+    let threads = request.threads.unwrap_or_else(default_threads);
+    let worker_threads = if request.sort { 1 } else { threads };
     let stats = SearchStats::new();
     let match_count = AtomicUsize::new(0);
     let stop = AtomicBool::new(false);
 
-    if cli.sort || cli.shape || cli.dedup {
+    let rendered: Vec<u8> = if request.sort || request.shape || request.dedup {
         // Sorting and post-processing need every hit in memory anyway, so an
         // unbounded channel keeps this path simple without affecting the
         // bounded parallel path used for plain searches.
@@ -176,7 +254,7 @@ fn run_search(cli: &Cli) -> Result<(), String> {
 
         run_walk(
             builder,
-            cli.sort,
+            request.sort,
             worker_threads,
             Scratch::new,
             |entry, scratch| process_entry(entry, &ctx, scratch),
@@ -184,27 +262,27 @@ fn run_search(cli: &Cli) -> Result<(), String> {
         drop(tx);
 
         let mut hits: Vec<SearchHit> = rx.into_iter().flatten().collect();
-        if cli.sort {
+        if request.sort {
             hits.sort_by(|a, b| {
                 a.path()
                     .cmp(b.path())
                     .then_with(|| a.line_num().cmp(&b.line_num()))
             });
         }
-        if cli.dedup {
+        if request.dedup {
             hits = dedup::dedup_hits(hits);
         }
-        if cli.shape {
+        if request.shape {
             hits = shape::shape_hits(hits);
         }
 
-        let stdout = io::stdout();
+        let mut buffer = Vec::new();
         let mut renderer = Renderer::new(
-            BufWriter::new(stdout.lock()),
-            cli.json,
-            cli.agent,
+            &mut buffer,
+            request.json,
+            request.agent,
             mode,
-            cli.max_tokens,
+            request.max_tokens,
         );
         for hit in &hits {
             renderer.render(hit);
@@ -215,22 +293,22 @@ fn run_search(cli: &Cli) -> Result<(), String> {
         renderer
             .finish(start.elapsed().as_secs_f64() * 1000.0)
             .map_err(|err| format!("failed to write output: {err}"))?;
+        buffer
     } else {
         // Per-file batches travel through a bounded queue while a dedicated
-        // consumer drains to stdout. This keeps memory flat on huge scans.
+        // consumer drains the output. This keeps memory flat on huge scans.
         let queue_capacity = worker_threads.saturating_mul(4).max(8);
         let (tx, rx) = mpsc::sync_channel::<Vec<SearchHit>>(queue_capacity);
 
-        let json = cli.json;
-        let agent = cli.agent;
-        let max_tokens = cli.max_tokens;
+        let json = request.json;
+        let agent = request.agent;
+        let max_tokens = request.max_tokens;
 
-        std::thread::scope(|scope| -> Result<(), String> {
+        std::thread::scope(|scope| -> Result<Vec<u8>, String> {
             let stop_flag = &stop;
-            let consumer = scope.spawn(move || -> Result<(), String> {
-                let stdout = io::stdout();
-                let mut renderer =
-                    Renderer::new(BufWriter::new(stdout.lock()), json, agent, mode, max_tokens);
+            let consumer = scope.spawn(move || -> Result<Vec<u8>, String> {
+                let mut buffer = Vec::new();
+                let mut renderer = Renderer::new(&mut buffer, json, agent, mode, max_tokens);
                 for group in rx {
                     if renderer.stopped() {
                         continue;
@@ -245,7 +323,8 @@ fn run_search(cli: &Cli) -> Result<(), String> {
                 }
                 renderer
                     .finish(start.elapsed().as_secs_f64() * 1000.0)
-                    .map_err(|err| format!("failed to write output: {err}"))
+                    .map_err(|err| format!("failed to write output: {err}"))?;
+                Ok(buffer)
             });
 
             {
@@ -270,16 +349,37 @@ fn run_search(cli: &Cli) -> Result<(), String> {
             consumer
                 .join()
                 .map_err(|_| "output thread panicked".to_string())?
-        })?;
-    }
+        })?
+    };
 
-    if cli.stats {
-        crate::search::output::print_stats(
+    let stats = if request.stats {
+        Some(crate::search::output::stats_text(
             &stats.snapshot(),
             start.elapsed().as_secs_f64() * 1000.0,
-        );
-    }
+        ))
+    } else {
+        None
+    };
 
+    let rendered = String::from_utf8(rendered)
+        .map_err(|err| format!("search produced invalid UTF-8 output: {err}"))?;
+    Ok(SearchOutput { rendered, stats })
+}
+
+fn run_search(cli: &Cli) -> Result<(), String> {
+    let request = SearchRequest::from_cli(cli);
+    let output = search_text(&request)?;
+
+    let stdout = io::stdout();
+    let mut out = BufWriter::new(stdout.lock());
+    out.write_all(output.rendered.as_bytes())
+        .map_err(|err| format!("failed to write output: {err}"))?;
+    out.flush()
+        .map_err(|err| format!("failed to write output: {err}"))?;
+
+    if let Some(stats) = output.stats {
+        eprint!("{stats}");
+    }
     Ok(())
 }
 

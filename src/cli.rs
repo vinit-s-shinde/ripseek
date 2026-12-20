@@ -189,6 +189,8 @@ pub enum Commands {
     /// Pack the densest relevant context slice under a hard token budget
     #[command(alias = "budget")]
     Pack(PackArgs),
+    /// Run ripseek as a long-lived service (native MCP server over stdio)
+    Serve(ServeArgs),
 }
 
 /// Arguments for `ripseek map [PATH]`.
@@ -313,6 +315,18 @@ pub struct PackArgs {
     /// Emit a single structured JSON record
     #[arg(long = "json")]
     pub json: bool,
+}
+
+/// Arguments for `ripseek serve`.
+#[derive(Args, Debug, Clone)]
+pub struct ServeArgs {
+    /// Speak the Model Context Protocol over stdio
+    #[arg(long = "mcp")]
+    pub mcp: bool,
+
+    /// Project root exposed to MCP tools (default: current directory)
+    #[arg(long = "root", value_name = "PATH", default_value = ".")]
+    pub root: PathBuf,
 }
 
 /// Arguments for `ripseek read <TARGETS>...`.
@@ -1374,5 +1388,34 @@ mod tests {
         assert_eq!(parse_positive_f64("0.25").unwrap(), 0.25);
         assert!(parse_positive_f64("inf").is_err());
         assert!(parse_positive_f64("abc").is_err());
+    }
+
+    #[test]
+    fn serve_flags_parse() {
+        let default_serve =
+            Cli::try_parse_from(["ripseek", "serve", "--mcp"]).expect("serve --mcp default root");
+        match default_serve.command {
+            Some(Commands::Serve(args)) => {
+                assert!(args.mcp);
+                assert_eq!(args.root, PathBuf::from("."));
+            }
+            other => panic!("expected serve command, got {other:?}"),
+        }
+
+        let rooted = Cli::try_parse_from(["ripseek", "serve", "--mcp", "--root", "src"])
+            .expect("serve rooted");
+        match rooted.command {
+            Some(Commands::Serve(args)) => {
+                assert!(args.mcp);
+                assert_eq!(args.root, PathBuf::from("src"));
+            }
+            other => panic!("expected serve command, got {other:?}"),
+        }
+
+        let without_mcp = Cli::try_parse_from(["ripseek", "serve"]).expect("serve needs --mcp");
+        assert!(matches!(
+            without_mcp.command,
+            Some(Commands::Serve(args)) if !args.mcp
+        ));
     }
 }

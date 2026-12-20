@@ -89,9 +89,11 @@ jobs:
               FAILURES.append("Unexpected build.rs found (arbitrary compile-time execution risk).")
 
           # 2. Check Cargo.toml for unexpected networking / HTTP / shell crates
+          # (tokio and rayon are allowed only for the local MCP stdio server; tokio
+          # usage is constrained to src/mcp/ by the source scan below.)
           with open("Cargo.toml", "r", encoding="utf-8") as f:
               cargo_toml = f.read()
-          banned_crates = ["reqwest", "ureq", "hyper", "tokio", "curl", "socket2", "winhttp", "openssl"]
+          banned_crates = ["reqwest", "ureq", "hyper", "curl", "socket2", "winhttp", "openssl"]
           for crate in banned_crates:
               if re.search(rf"(?m)^\s*{re.escape(crate)}\s*=", cargo_toml):
                   FAILURES.append(f"Banned network/HTTP crate in Cargo.toml: {crate}")
@@ -105,6 +107,7 @@ jobs:
           net_re = re.compile(r"\b(std::net|TcpStream|TcpListener|UdpSocket)\b")
           cmd_re = re.compile(r"\bCommand::new\b")
           unsafe_re = re.compile(r"\bunsafe\b")
+          tokio_re = re.compile(r"\btokio::|\buse\s+tokio\b")
           include_bytes_re = re.compile(r"\binclude_bytes!\s*\(")
 
           unsafe_hits = []
@@ -145,10 +148,14 @@ jobs:
                               cmd_hits.append(f"{path}:{lineno}")
                               if path not in {"src/tools/err.rs", "src/tools/git.rs", "src/tools/hooks.rs"}:
                                   FAILURES.append(f"Unexpected Command::new outside src/tools/err.rs, src/tools/git.rs, and src/tools/hooks.rs at {path}:{lineno}")
+                          if tokio_re.search(line) and not path.startswith("src/mcp/"):
+                              FAILURES.append(f"Unexpected tokio usage outside src/mcp/ at {path}:{lineno}: {line.strip()}")
                           if unsafe_re.search(line):
-                              # Allow MmapOptions::map in search/searcher.rs, tools/read.rs, index/store.rs, and OUTLINE_PATTERN regex literal
+                              # Allow MmapOptions::map in search/searcher.rs, tools/read.rs, index/store.rs,
+                              # reviewed rkyv::access_unchecked in index/store.rs, and OUTLINE_PATTERN regex literal
                               allowed = (
                                   ("MmapOptions::new().map" in line and path in {"src/search/searcher.rs", "src/tools/read.rs", "src/index/store.rs"})
+                                  or ("rkyv::access_unchecked" in line and path == "src/index/store.rs")
                                   or (path == "src/search/matcher.rs" and "OUTLINE_PATTERN" in line)
                                   or line.lstrip().startswith("//")
                               )
@@ -161,6 +168,7 @@ jobs:
           print(f"- **Files scanned**: {files_scanned}")
           print(f"- **build.rs present**: No")
           print(f"- **Network APIs in `src/`**: None")
+          print(f"- **Tokio usage**: restricted to `src/mcp/`")
           print(f"- **`Command::new` sites**: {', '.join(cmd_hits) if cmd_hits else 'None'}")
           print(f"- **`unsafe` sites in `src/`**: {', '.join(unsafe_hits) if unsafe_hits else 'None'}")
           print(f"- **Findings**: {len(FAILURES)}")
