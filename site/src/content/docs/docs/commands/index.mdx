@@ -83,7 +83,10 @@ ripseek index --stats --json
 
 - **64-byte header:** magic `RIPIDX\0\0`, schema version `1`, flags `0`, payload length, reserved `0`, SHA-256 checksum.
 - **Payload:** zero-copy `rkyv`-archived symbol and CSR (Compressed Sparse Row) call-graph data, mapped via `memmap2` so the OS page cache handles paging outside heap RSS.
-- **Incremental builds:** unchanged files are reused by SHA-256 content hash; only changed files are re-parsed.
+- **Sidecars (`index.stamp` / `index.meta`):** best-effort JSON sidecars let `ripseek` skip re-hashing unchanged index payloads and run metadata-first freshness checks before reading bytes from disk.
+- **Bounded edge fanout:** symbols with `<= 32` definitions (`MAX_CROSS_FILE_FANOUT = 32`) link across all matching files; high-fanout generic names link only **same-file** and **imported-file** definitions to prevent `O(N²)` edge/size/RAM blow-ups on large repos.
+- **Parallel incremental builds:** file extraction runs in parallel on `rayon` with per-worker tree-sitter parsers and TTY-only progress output; unchanged files are reused by SHA-256 content hash.
+- **Automatic read-only reuse:** when a fresh `.ripseek/index.bin` exists, `sym`, `map`, `search --shape`, and `edit` (non-blocking public-API caller warnings) reuse it automatically — including via the shared warm MCP cache — and silently fall back to disk when missing, stale, or corrupt. Nothing is ever indexed implicitly.
 - **Hard-skipped directories:** `.git`, `target`, `node_modules`, `build`, `.gradle`, and `.ripseek`.
 
 ## `ripseek impact <SYMBOL> [PATH]` (aliases `graph`, `deps`)

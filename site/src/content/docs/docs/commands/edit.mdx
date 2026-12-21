@@ -9,7 +9,7 @@ import { Tabs, TabItem } from '@astrojs/starlight/components';
 
 `ripseek edit (--stdin | --patch-file <PATH>) [--no-hooks] [--rollback-on-hook-fail]` applies a JSON batch of literal search-and-replace edits atomically. `ripseek undo [--list] [--id <BATCH_ID>] [--dry-run]` lists, previews, or restores automatic pre-edit checkpoints.
 
-**`edit` purpose:** Make all-or-nothing, uniqueness-checked search/replace changes across multiple files with checkpoints, optional hooks, syntax warnings, and a compact unified diff.
+**`edit` purpose:** Make all-or-nothing, uniqueness-checked search/replace changes across multiple files with checkpoints, optional hooks, syntax warnings, advisory public-API caller warnings (when a fresh `.ripseek/index.bin` exists), and a compact unified diff.
 
 **`undo` purpose:** Restore files from an automatic pre-edit checkpoint, or inspect the saved checkpoints.
 

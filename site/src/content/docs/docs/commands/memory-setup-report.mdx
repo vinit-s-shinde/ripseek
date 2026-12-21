@@ -81,6 +81,7 @@ ripseek setup [--global | --project] [--dry-run] [--yes]
 | --- | --- | --- | --- | --- |
 | `--global` | on (when `--project` omitted) | — | `--project` | Update existing user-level agent directories under `$HOME` / `%USERPROFILE%`. |
 | `--project` | off | — | `--global` | Create or update `./AGENTS.md` in the current directory. |
+| `--mcp` | off | — | — | Opt-in registration of `ripseek serve --mcp` in supported host JSON configs (`.mcp.json`, existing `opencode.json`, and existing global Claude Code / OpenCode configs). Preserves unrelated keys, skips malformed JSON safely, and prints manual hints for unsupported hosts. |
 | `--dry-run` | off | — | — | Preview planned changes without modifying any files. |
 | `-y, --yes` | off | `--yes` | — | Skip the confirmation prompt before writing. |
 
@@ -136,7 +137,7 @@ ripseek setup --project --yes
 
 - Instructions are wrapped in `<!-- ripseek:start -->` / `<!-- ripseek:end -->` markers so re-runs update cleanly in place (idempotent).
 - Writes are atomic via temp-file + rename.
-- `setup` only updates agent instruction files; it never modifies source files.
+- `setup` only updates agent instruction files (and, with `--mcp`, supported MCP JSON configs); it never modifies source files.
 
 ## `ripseek report` (alias `feedback`)
 

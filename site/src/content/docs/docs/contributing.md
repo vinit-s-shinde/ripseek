@@ -57,7 +57,7 @@ For deeper internal details, see [How It Works](/docs/how-it-works/).
 
 ## Tests
 
-The suite has **170 unit tests** and **129 integration tests** across the binary suites (`search_tests`, `agent_tests`, `map_tests`, `index_tests`, `impact_tests`, `pack_tests`, `read_tests`, `edit_tests`, `undo_tests`, `hooks_tests`, `memory_tests`, `err_tests`, `setup_tests`, `report_tests`, `sym_tests`, `git_tests`, and `mcp_tests`, which includes 6 stdio JSON-RPC tests).
+The suite has **180+ unit tests** and **140+ integration tests** across the binary suites (`search_tests`, `agent_tests`, `map_tests`, `index_tests`, `index_reuse_tests`, `impact_tests`, `pack_tests`, `read_tests`, `edit_tests`, `undo_tests`, `hooks_tests`, `memory_tests`, `err_tests`, `setup_tests`, `report_tests`, `sym_tests`, `git_tests`, and `mcp_tests`).
 
 ```bash
 # Everything

@@ -20,7 +20,7 @@ import { Tabs, TabItem } from '@astrojs/starlight/components';
 ### Syntax
 
 ```
-ripseek map [PATH] [--max-lines N] [--max-filesize SIZE] [--json]
+ripseek map [PATH] [--max-lines N] [--max-filesize SIZE] [--max-per-file N] [--json]
 ```
 
 | Flag | Default | Aliases | Description |
@@ -28,6 +28,7 @@ ripseek map [PATH] [--max-lines N] [--max-filesize SIZE] [--json]
 | `[PATH]` | `.` | — | Directory or file to map. Missing paths exit `2`. |
 | `--max-lines <N>` | `300` | — | Limit output. Text mode counts header + symbol lines; JSON mode counts file objects. |
 | `--max-filesize <SIZE>` | `2M` | `--max-file-size` | Skip files larger than `SIZE`. Same size grammar as `search`. |
+| `--max-per-file <N>` | `0` (unlimited) | `--max-symbols-per-file` | Cap symbols emitted per file in directory mode so one large file cannot crowd out the rest. Text prints `... (+M more)` and JSON adds `symbols_total` / `symbols_omitted` when truncated; single-file maps stay unlimited. |
 | `--json` | off | — | Emit one JSON object per file with a `symbols` array (JSONL). |
 
 
@@ -114,6 +115,8 @@ Each line is one file object; output is capped at `--max-lines` file objects.
 - `symbols[].kind` is one of `import`, `class`, `interface`, `struct`, `enum`, `trait`, `impl`, `function`, `method`.
 - `symbols[].name` is omitted when the grammar does not expose a name (for example `import` and `impl`), rather than emitted as `null`.
 - Files are prioritized by symbol count descending, then modification time descending, then path ascending before truncation.
+- When a fresh `.ripseek/index.bin` exists, `map` reuses it automatically (including the shared MCP warm cache) and silently falls back to tree-sitter disk parsing when missing, stale, or corrupt.
+- When `--max-per-file` truncates a file, text output appends `... (+M more)` and JSON adds `symbols_total` and `symbols_omitted`.
 - Text/config files are reported with `"supported": false` and only a path/line count. Other extensions are omitted entirely.
 
 ## `ripseek sym <NAME> [PATH]`
@@ -132,7 +135,7 @@ ripseek sym <NAME> [PATH] [--json] [--signature-only]
 | `--signature-only` | off | — | Print only the declaration signature, without the body. |
 
 
-Looks up exact symbol definitions across supported tree-sitter languages (Rust, Java, Python, TypeScript/TSX, JavaScript/JSX) using ignore-aware traversal. `.git`, `target`, `node_modules`, `build`, and `.gradle` are hard-skipped; 2 MiB file cap. Zero matches exit `0` with empty output.
+Looks up exact symbol definitions across supported tree-sitter languages (Rust, Java, Python, TypeScript/TSX, JavaScript/JSX) using ignore-aware traversal (or directly from a fresh `.ripseek/index.bin` when present, silently falling back to disk when missing, stale, or corrupt). `.git`, `target`, `node_modules`, `build`, and `.gradle` are hard-skipped; 2 MiB file cap. Zero matches exit `0` with empty output.
 
 ### Examples
 

@@ -9,7 +9,7 @@ import { Tabs, TabItem } from '@astrojs/starlight/components';
 
 `ripseek [OPTIONS] [PATTERN] [PATHS]...` searches file contents (or file names with `-f`) using parallel, ignore-aware traversal. Search flags and subcommands cannot be combined: pass multiple `PATHS...` in one invocation, and use `--` before a literal subcommand word or a pattern starting with `-`.
 
-**Purpose:** Find code, file names, or matching-line counts across one or more files and directories, with agent-friendly output, hard output budgets, symbol framing, and noise collapsing.
+**Purpose:** Find code, file names, or matching-line counts across one or more files and directories, with agent-friendly output, hard output budgets, symbol framing (`--shape` reuses a fresh `.ripseek/index.bin` automatically when present), and noise collapsing.
 
 **Aliases:** none (`search` is the default flat mode when no subcommand is given).
 
