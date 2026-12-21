@@ -8,10 +8,19 @@
 //! * `caller_offsets` / `caller_sources`: reverse (`callers`) adjacency.
 
 use rkyv::{Archive, Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// Current on-disk schema version (stored in the binary header).
 pub const SCHEMA_VERSION: u32 = 1;
+
+/// Cross-file names defined more often than this are treated as ambiguous
+/// generic names (`get`, `new`, `run`, ...) and only linked to files that the
+/// source file imports instead of every namespace in the repository.
+const MAX_CROSS_FILE_FANOUT: usize = 32;
+
+/// Hard cap on resolved outgoing edges per source symbol so a single noisy
+/// body cannot grow the CSR tables without bound.
+const MAX_EDGES_PER_SOURCE: usize = 128;
 
 /// Declaration kinds retained in the symbol table.
 pub const SUPPORTED_SYMBOL_KINDS: &[&str] = &[
@@ -149,9 +158,12 @@ impl Index {
     /// Resolve raw call names to symbol IDs and rebuild both CSR directions.
     ///
     /// Resolution is best-effort and deterministic: an identifier resolves to
-    /// same-file definitions when any exist, otherwise to every matching
-    /// definition in the repository. Per-source targets are sorted/deduplicated
-    /// and reverse adjacency preserves ascending source order.
+    /// same-file definitions when any exist. Otherwise names defined in at
+    /// most [`MAX_CROSS_FILE_FANOUT`] symbols resolve to every matching
+    /// definition, while high-fanout generic names (`get`, `new`, `run`, ...)
+    /// only link to candidate files referenced by the source file's imports.
+    /// Per-source targets are capped at [`MAX_EDGES_PER_SOURCE`], sorted and
+    /// deduplicated, and reverse adjacency preserves ascending source order.
     pub fn rebuild_edges(&mut self) -> Result<(), String> {
         let symbol_count = self.symbols.len();
         u32::try_from(symbol_count).map_err(|_| "index has too many symbols".to_string())?;
@@ -177,33 +189,66 @@ impl Index {
             }
         }
 
+        let file_stems: Vec<Option<String>> = self
+            .files
+            .iter()
+            .map(|file| file_stem_lower(&file.path))
+            .collect();
+        let mut import_tokens_by_file: HashMap<u32, HashSet<String>> = HashMap::new();
+        for import in &self.imports {
+            let tokens = import_tokens_by_file.entry(import.file_id).or_default();
+            for token in import_identifier_tokens(&import.signature) {
+                tokens.insert(token);
+            }
+        }
+
         let mut callee_offsets = Vec::with_capacity(symbol_count + 1);
         let mut callee_targets = Vec::new();
         callee_offsets.push(0u32);
+        let mut targets = Vec::new();
 
         for source in 0..symbol_count {
             let start = self.raw_call_offsets[source] as usize;
             let end = self.raw_call_offsets[source + 1] as usize;
             let source_file = self.symbols[source].file_id;
-            let mut targets = Vec::new();
+            targets.clear();
             for name in &self.raw_call_names[start..end] {
                 let Some(candidates) = by_name.get(name.as_str()) else {
                     continue;
                 };
-                let same_file: Vec<u32> = candidates
-                    .iter()
-                    .copied()
-                    .filter(|&id| self.symbols[id as usize].file_id == source_file)
-                    .collect();
-                if same_file.is_empty() {
-                    targets.extend(candidates.iter().copied());
-                } else {
-                    targets.extend(same_file);
+                let mut has_same_file = false;
+                for &id in candidates {
+                    if self.symbols[id as usize].file_id == source_file {
+                        targets.push(id);
+                        has_same_file = true;
+                    }
+                }
+                if has_same_file {
+                    continue;
+                }
+                if candidates.len() <= MAX_CROSS_FILE_FANOUT {
+                    targets.extend_from_slice(candidates);
+                    continue;
+                }
+                let Some(import_tokens) = import_tokens_by_file.get(&source_file) else {
+                    continue;
+                };
+                for &id in candidates {
+                    let candidate_file = self.symbols[id as usize].file_id as usize;
+                    let Some(Some(stem)) = file_stems.get(candidate_file) else {
+                        continue;
+                    };
+                    if import_tokens.contains(stem) {
+                        targets.push(id);
+                    }
                 }
             }
             targets.sort_unstable();
             targets.dedup();
-            callee_targets.extend(targets);
+            if targets.len() > MAX_EDGES_PER_SOURCE {
+                targets.truncate(MAX_EDGES_PER_SOURCE);
+            }
+            callee_targets.extend_from_slice(&targets);
             let edge_len = u32::try_from(callee_targets.len())
                 .map_err(|_| "index has too many edges".to_string())?;
             callee_offsets.push(edge_len);
@@ -457,6 +502,35 @@ fn edge_slice<'a>(
         return None;
     }
     Some(&targets[start..end])
+}
+
+fn file_stem_lower(path: &str) -> Option<String> {
+    let name = path.rsplit('/').next()?;
+    let stem = name.split('.').next()?;
+    if stem.len() < 2 {
+        return None;
+    }
+    Some(stem.to_ascii_lowercase())
+}
+
+fn import_identifier_tokens(signature: &str) -> impl Iterator<Item = String> + '_ {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    for ch in signature.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            current.push(ch.to_ascii_lowercase());
+        } else if !current.is_empty() {
+            if current.len() >= 2 {
+                tokens.push(std::mem::take(&mut current));
+            } else {
+                current.clear();
+            }
+        }
+    }
+    if current.len() >= 2 {
+        tokens.push(current);
+    }
+    tokens.into_iter()
 }
 
 fn validate_offset_values<I>(
@@ -733,6 +807,87 @@ mod tests {
         assert_eq!(index.callees(3), Some(&[2u32][..]));
         assert_eq!(index.callers(0), Some(&[1u32][..]));
         assert_eq!(index.callers(2), Some(&[3u32][..]));
+        assert!(index.validate().is_ok());
+    }
+
+    #[test]
+    fn high_fanout_names_only_link_imported_files() {
+        let mut files = vec![file("src/caller.rs", 20)];
+        for index in 0..33 {
+            files.push(file(&format!("src/other{index}.rs"), 10));
+        }
+        files.push(file("src/service.rs", 10));
+        let mut symbols = vec![symbol(0, 0, "main", 1, 4)];
+        for index in 0..33 {
+            symbols.push(symbol(index + 1, index + 1, "get", 1, 2));
+        }
+        symbols.push(symbol(34, 34, "get", 1, 2));
+        let imports = vec![ImportEntry {
+            file_id: 0,
+            line: 1,
+            signature: "use crate::service::get;".to_string(),
+        }];
+        let mut raw_call_offsets = vec![1u32; symbols.len() + 1];
+        raw_call_offsets[0] = 0;
+        let mut index = Index::new(
+            files,
+            symbols,
+            imports,
+            raw_call_offsets,
+            vec!["get".to_string()],
+        );
+        index.rebuild_edges().expect("rebuild edges");
+        assert_eq!(index.callees(0), Some(&[34u32][..]));
+        assert_eq!(index.callers(34), Some(&[0u32][..]));
+        assert!(index.validate().is_ok());
+    }
+
+    #[test]
+    fn same_file_definitions_stay_linked_under_high_fanout() {
+        let mut files = vec![file("src/caller.rs", 20)];
+        for index in 0..33 {
+            files.push(file(&format!("src/other{index}.rs"), 10));
+        }
+        let mut symbols = vec![
+            symbol(0, 0, "get", 1, 2),
+            symbol(1, 0, "main", 3, 6),
+        ];
+        for index in 0..33 {
+            symbols.push(symbol(index + 2, index + 1, "get", 1, 2));
+        }
+        let mut raw_call_offsets = vec![0u32; symbols.len() + 1];
+        raw_call_offsets[2] = 1;
+        for offset in raw_call_offsets.iter_mut().skip(3) {
+            *offset = 1;
+        }
+        let mut index = Index::new(
+            files,
+            symbols,
+            Vec::new(),
+            raw_call_offsets,
+            vec!["get".to_string()],
+        );
+        index.rebuild_edges().expect("rebuild edges");
+        assert_eq!(index.callees(1), Some(&[0u32][..]));
+        assert_eq!(index.callers(0), Some(&[1u32][..]));
+        assert!(index.validate().is_ok());
+    }
+
+    #[test]
+    fn per_source_edges_are_capped() {
+        let files = vec![file("src/caller.rs", 20), file("src/targets.rs", 500)];
+        let mut symbols = vec![symbol(0, 0, "main", 1, 4)];
+        let mut raw_calls = Vec::new();
+        for index in 0..130 {
+            symbols.push(symbol(index + 1, 1, &format!("target{index}"), 3, 4));
+            raw_calls.push(format!("target{index}"));
+        }
+        let mut raw_call_offsets = vec![raw_calls.len() as u32; symbols.len() + 1];
+        raw_call_offsets[0] = 0;
+        let mut index = Index::new(files, symbols, Vec::new(), raw_call_offsets, raw_calls);
+        index.rebuild_edges().expect("rebuild edges");
+        assert_eq!(index.edge_count(), MAX_EDGES_PER_SOURCE);
+        assert_eq!(index.callees(0).map(|slice| slice.len()), Some(128));
         assert!(index.validate().is_ok());
     }
 

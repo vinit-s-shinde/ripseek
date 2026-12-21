@@ -115,9 +115,7 @@ pub fn run(args: ImpactArgs) -> Result<i32, String> {
     build::validate_root(&args.path)?;
     let index_file = store::index_path(&args.path);
     let mapped = store::load_index(&index_file).map_err(load_error)?;
-    let archived = mapped.archived().map_err(|err| {
-        format!("failed to validate index: {err} (run 'ripseek index --rebuild' to rebuild it)")
-    })?;
+    let archived = mapped.archived_validated();
     let options = ImpactOptions {
         file: args.file.clone(),
         depth: args.depth,
