@@ -580,3 +580,100 @@ fn corrupt_index_is_a_tool_error_until_rebuilt() {
     let stderr = client.close();
     assert!(stderr.is_empty(), "MCP server wrote stderr: {stderr}");
 }
+
+#[test]
+fn index_backed_tools_reuse_warm_cache_and_map_per_file_cap() {
+    let dir = TestDir::new();
+    dir.write(
+        "src/lib.rs",
+        "pub fn helper() -> i32 {\n    let value = 1;\n    value\n}\n\npub fn caller() -> i32 {\n    helper()\n}\n",
+    );
+    let mut client = McpClient::spawn_default(dir.path());
+    client.handshake();
+
+    let built = client.call_tool("index", json!({"json": true}));
+    let text = assert_tool_ok(&built, "index build");
+    assert!(text.contains("\"type\":\"index\""), "{text}");
+
+    let sym = client.call_tool("sym", json!({"name": "helper", "json": true}));
+    let text = assert_tool_ok(&sym, "indexed sym");
+    let record: Value = serde_json::from_str(text.trim()).expect("sym JSON");
+    assert_eq!(record["type"], "symbol");
+    assert_eq!(record["name"], "helper");
+    assert_eq!(record["start_line"], 1);
+    assert_eq!(record["end_line"], 4);
+    assert!(
+        record["body"]
+            .as_str()
+            .is_some_and(|body| body.contains("let value = 1;")),
+        "{record}"
+    );
+
+    let map = client.call_tool("map", json!({"path": ".", "json": true, "max_per_file": 1}));
+    let text = assert_tool_ok(&map, "indexed map with cap");
+    let record: Value = serde_json::from_str(text.trim()).expect("map JSON");
+    assert!(
+        record["path"]
+            .as_str()
+            .unwrap_or_default()
+            .replace('\\', "/")
+            .ends_with("src/lib.rs"),
+        "{record}"
+    );
+    let symbols = record["symbols"].as_array().expect("map symbols");
+    assert_eq!(symbols.len(), 1, "{record}");
+    assert_eq!(record["symbols_total"], 2);
+    assert_eq!(record["symbols_omitted"], 1);
+
+    let search = client.call_tool(
+        "search",
+        json!({
+            "pattern": "value",
+            "fixed_strings": true,
+            "shape": true,
+            "sort": true,
+            "json": true
+        }),
+    );
+    let text = assert_tool_ok(&search, "indexed shape search");
+    let records: Vec<Value> = text
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| serde_json::from_str(line).expect("search JSON line"))
+        .collect();
+    assert!(
+        records.iter().any(|record| {
+            record["type"] == "match"
+                && record["symbol"]["kind"] == "function"
+                && record["symbol"]["name"] == "helper"
+        }),
+        "{records:?}"
+    );
+
+    let edited = client.call_tool(
+        "edit",
+        json!({
+            "operations": [{
+                "file": "src/lib.rs",
+                "search": "let value = 1;",
+                "replace": "let value = 2;"
+            }],
+            "no_hooks": true
+        }),
+    );
+    let text = assert_tool_ok(&edited, "indexed edit");
+    assert!(text.contains("+    let value = 2;"), "{text}");
+    assert!(
+        text.contains(
+            "warning: src/lib.rs: edit modifies public API symbol 'helper' with 1 caller(s)"
+        ),
+        "{text}"
+    );
+    assert!(text.contains("checkpoint: "), "{text}");
+    assert!(fs::read_to_string(dir.path().join("src/lib.rs"))
+        .unwrap()
+        .contains("let value = 2;"));
+
+    let stderr = client.close();
+    assert!(stderr.is_empty(), "MCP server wrote stderr: {stderr}");
+}

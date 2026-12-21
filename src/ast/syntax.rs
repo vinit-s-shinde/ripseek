@@ -420,6 +420,44 @@ pub fn normalize_import_signature(raw: &str) -> String {
     collapse_whitespace(raw)
 }
 
+/// Recover the `name` field tree-sitter exposes for Python import statements
+/// from an archived (whitespace-collapsed) import signature.
+///
+/// Python's grammar attaches `name` to the first imported target of
+/// `import ...` and `from ... import ...`. Indexed entries only keep the
+/// signature, so derive that name to keep indexed `map` output identical to
+/// the tree-sitter path.
+pub fn python_import_name(signature: &str) -> Option<String> {
+    let signature = signature.trim().trim_end_matches(';').trim();
+    if let Some(rest) = signature.strip_prefix("import ") {
+        return first_import_item(rest);
+    }
+    let rest = signature.strip_prefix("from ")?;
+    let (_, names) = rest.split_once(" import ")?;
+    let names = names.trim();
+    let names = names.strip_prefix('(').unwrap_or(names).trim();
+    let names = names.trim_end_matches(')').trim();
+    if names.is_empty() || names.starts_with('*') {
+        return None;
+    }
+    first_import_item(names)
+}
+
+fn first_import_item(raw: &str) -> Option<String> {
+    let item = raw
+        .split(',')
+        .next()
+        .unwrap_or(raw)
+        .trim()
+        .trim_end_matches(')')
+        .trim();
+    if item.is_empty() {
+        None
+    } else {
+        Some(item.to_string())
+    }
+}
+
 fn collapse_whitespace(raw: &str) -> String {
     raw.split_whitespace().collect::<Vec<_>>().join(" ")
 }
@@ -461,6 +499,39 @@ mod tests {
         );
         assert_eq!(LanguageId::from_path(&PathBuf::from("x.toml")), None);
         assert_eq!(LanguageId::from_path(&PathBuf::from("README")), None);
+    }
+
+    #[test]
+    fn python_import_name_matches_tree_sitter_name_field() {
+        let source = r#"import os
+import os.path
+import os as operating
+from pathlib import Path
+from . import util
+import a, b
+import os as o, sys
+from pkg.sub import (Alpha, Beta)
+from pkg import a as b, c
+from . import *
+from ..pkg import thing
+from x import (a as b, c)
+from x import (
+    only
+)
+from importlib import import_module
+import a.b, c.d
+"#;
+        let symbols = extract_symbols(source, LanguageId::Python);
+        let imports: Vec<_> = symbols.iter().filter(|symbol| symbol.is_import()).collect();
+        assert_eq!(imports.len(), 15, "{imports:?}");
+        for symbol in imports {
+            assert_eq!(
+                python_import_name(&symbol.signature.text),
+                symbol.name,
+                "signature: {:?}",
+                symbol.signature.text
+            );
+        }
     }
 
     #[test]

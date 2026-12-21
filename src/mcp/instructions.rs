@@ -8,13 +8,17 @@ pub const INSTRUCTIONS: &str = concat!(
     "All tool paths are resolved relative to the workspace root and must stay inside it; ",
     "paths that escape the workspace are rejected.\n\n",
     "Tool workflow:\n",
-    "- Use `search` to locate code, `read` to inspect files and line ranges, `map` for a tree-sitter outline, ",
+    "- Use `search` to locate code, `read` to inspect files and line ranges, `map` for a tree-sitter outline ",
+    "(use `max_per_file` to keep large files from crowding out the rest), ",
     "and `sym` to fetch a single symbol definition.\n",
     "- Use `edit` for validated atomic search/replace batches; it saves an undo checkpoint before writing. ",
-    "Inspect changes with `diff` and `blame`, and restore with `undo` if needed.\n",
+    "Inspect changes with `diff` and `blame`, and restore with `undo` if needed. When a valid index is present, ",
+    "`edit` also emits a non-blocking warning when a change touches a public API symbol with callers.\n",
     "- Use `memory` to record or check scoped repository facts, and `read` delta sessions to avoid resending unchanged content.\n",
-    "- The `.ripseek/index.bin` index is loaded lazily on first `impact` or `pack` call and stays warm in memory. ",
-    "It is never built implicitly: run the `index` tool to build or refresh it when `impact` or `pack` reports a missing or stale index.\n",
+    "- A `.ripseek/index.bin` index, when present and fresh, is reused automatically by `sym`, `map`, `search --shape`, and `edit`; ",
+    "missing, stale, corrupt, or out-of-scope indexes silently fall back to disk parsing. ",
+    "It is never built implicitly: `impact` and `pack` require it, so run the `index` tool to build or refresh it when they report a missing or stale index. ",
+    "Once loaded, the validated mapping stays warm in memory for the whole session.\n",
     "- Tool-level failures (invalid arguments, missing files, no symbol match, missing index, aborted edits) are returned ",
     "as normal tool errors so you can correct course and retry. Protocol errors indicate a server-level failure.\n",
     "- Prefer workspace-relative paths; do not rely on paths outside the workspace.\n\n",
@@ -36,5 +40,12 @@ mod tests {
         assert!(INSTRUCTIONS.contains("never built implicitly"));
         assert!(INSTRUCTIONS.contains("`impact`"));
         assert!(INSTRUCTIONS.contains("`pack`"));
+        assert!(INSTRUCTIONS
+            .contains("reused automatically by `sym`, `map`, `search --shape`, and `edit`"));
+        assert!(INSTRUCTIONS.contains("silently fall back to disk parsing"));
+        assert!(INSTRUCTIONS.contains("`max_per_file`"));
+        assert!(
+            INSTRUCTIONS.contains("non-blocking warning when a change touches a public API symbol")
+        );
     }
 }

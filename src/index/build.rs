@@ -7,27 +7,37 @@
 
 use crate::ast::syntax::LanguageId;
 use crate::index::extract::{self, ExtractedImport, ExtractedSymbol};
-use crate::index::schema::{FileEntry, ImportEntry, Index, SymbolEntry, SCHEMA_VERSION};
-use crate::index::store;
+use crate::index::schema::{
+    ArchivedIndex, FileEntry, ImportEntry, Index, SymbolEntry, SCHEMA_VERSION,
+};
+use crate::index::store::{self, IndexMeta, IndexedFileMeta, MappedIndex};
 use crate::tools::hash;
 use ignore::{DirEntry, WalkBuilder};
-use std::collections::{HashMap, HashSet};
+use rayon::prelude::*;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
-use std::io::Read;
+use std::io::{IsTerminal, Read};
 use std::path::{Component, Path};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 use tree_sitter::Parser;
 
 /// Maximum indexed source file size (2 MiB). Larger files are skipped.
 pub const MAX_INDEX_FILE_BYTES: u64 = 2 * 1024 * 1024;
 
-const HARD_SKIP_DIRS: &[&str] = &[
+pub(crate) const HARD_SKIP_DIRS: &[&str] = &[
     ".git",
     "target",
     "node_modules",
     "build",
     ".gradle",
     ".ripseek",
+    "dist",
+    ".next",
+    "venv",
+    ".venv",
+    "__pycache__",
+    "vendor",
 ];
 
 /// Summary of one `ripseek index` build.
@@ -111,11 +121,11 @@ pub fn validate_root(root: &Path) -> Result<(), String> {
     Ok(())
 }
 
-struct Candidate {
-    path: String,
-    language: LanguageId,
-    hash: String,
-    source: String,
+pub(crate) struct CandidateMeta {
+    pub path: String,
+    pub language: LanguageId,
+    pub size: u64,
+    pub mtime_ns: u64,
 }
 
 struct FileStub {
@@ -125,73 +135,116 @@ struct FileStub {
 }
 
 struct ExistingCache {
-    index: Index,
+    mapped: MappedIndex,
+    meta: Option<IndexMeta>,
     file_by_path: HashMap<String, usize>,
     symbols_by_file: Vec<Vec<usize>>,
     imports_by_file: Vec<Vec<usize>>,
 }
 
 impl ExistingCache {
-    fn new(index: Index) -> Self {
-        let mut file_by_path = HashMap::with_capacity(index.files.len());
-        for (file_id, file) in index.files.iter().enumerate() {
-            file_by_path.insert(file.path.clone(), file_id);
+    fn new(mapped: MappedIndex, meta: Option<IndexMeta>) -> Self {
+        let archived = mapped.archived_validated();
+        let file_count = archived.files.len();
+        let mut file_by_path = HashMap::with_capacity(file_count);
+        for (file_id, file) in archived.files.as_slice().iter().enumerate() {
+            file_by_path.insert(file.path.as_str().to_string(), file_id);
         }
-        let mut symbols_by_file = vec![Vec::new(); index.files.len()];
-        for (symbol_id, symbol) in index.symbols.iter().enumerate() {
-            if let Some(list) = symbols_by_file.get_mut(symbol.file_id as usize) {
+        let mut symbols_by_file = vec![Vec::new(); file_count];
+        for (symbol_id, symbol) in archived.symbols.as_slice().iter().enumerate() {
+            let file_id = symbol.file_id.to_native() as usize;
+            if let Some(list) = symbols_by_file.get_mut(file_id) {
                 list.push(symbol_id);
             }
         }
-        let mut imports_by_file = vec![Vec::new(); index.files.len()];
-        for (import_id, import) in index.imports.iter().enumerate() {
-            if let Some(list) = imports_by_file.get_mut(import.file_id as usize) {
+        let mut imports_by_file = vec![Vec::new(); file_count];
+        for (import_id, import) in archived.imports.as_slice().iter().enumerate() {
+            let file_id = import.file_id.to_native() as usize;
+            if let Some(list) = imports_by_file.get_mut(file_id) {
                 list.push(import_id);
             }
         }
         Self {
-            index,
+            mapped,
+            meta,
             file_by_path,
             symbols_by_file,
             imports_by_file,
         }
     }
 
-    fn stub_for(
-        &self,
-        old_file_id: usize,
-        candidate: &Candidate,
-        line_count: u32,
-    ) -> Option<FileStub> {
-        let old_file = self.index.files.get(old_file_id)?;
-        if old_file.hash != candidate.hash {
+    fn file_id(&self, path: &str) -> Option<usize> {
+        self.file_by_path.get(path).copied()
+    }
+
+    /// Reuse a stub without reading the file when the metadata sidecar proves
+    /// the path, size, mtime, and content hash all still match the index.
+    fn reusable_without_read(&self, candidate: &CandidateMeta) -> Option<FileStub> {
+        let meta = self.meta.as_ref()?;
+        let entry = meta.file(&candidate.path)?;
+        if entry.size != candidate.size
+            || entry.mtime_ns == 0
+            || entry.mtime_ns != candidate.mtime_ns
+        {
             return None;
         }
+        self.stub_for_hash(candidate, &entry.hash)
+    }
+
+    /// Reuse a stub after hashing fallback confirms the source bytes still
+    /// match the existing index entry.
+    fn stub_for_hash(&self, candidate: &CandidateMeta, hash: &str) -> Option<FileStub> {
+        let old_file_id = self.file_id(&candidate.path)?;
+        let archived = self.mapped.archived_validated();
+        let old_file = archived.files.as_slice().get(old_file_id)?;
+        if old_file.hash.as_str() != hash {
+            return None;
+        }
+        self.stub_for_archived(archived, old_file_id, candidate, hash)
+    }
+
+    fn stub_for_archived(
+        &self,
+        archived: &ArchivedIndex,
+        old_file_id: usize,
+        candidate: &CandidateMeta,
+        hash: &str,
+    ) -> Option<FileStub> {
+        let old_file = archived.files.as_slice().get(old_file_id)?;
+        let line_count = old_file.line_count.to_native();
 
         let symbol_ids = self.symbols_by_file.get(old_file_id)?;
+        let all_symbols = archived.symbols.as_slice();
+        let offsets = archived.raw_call_offsets.as_slice();
+        let raw_names = archived.raw_call_names.as_slice();
         let mut symbols = Vec::with_capacity(symbol_ids.len());
         for &symbol_id in symbol_ids {
-            let symbol = self.index.symbols.get(symbol_id)?;
-            let start = *self.index.raw_call_offsets.get(symbol_id)? as usize;
-            let end = *self.index.raw_call_offsets.get(symbol_id + 1)? as usize;
-            let raw_calls = self.index.raw_call_names.get(start..end)?.to_vec();
+            let symbol = all_symbols.get(symbol_id)?;
+            let start = offsets.get(symbol_id)?.to_native() as usize;
+            let end = offsets.get(symbol_id + 1)?.to_native() as usize;
+            let raw_calls = raw_names
+                .get(start..end)?
+                .iter()
+                .map(|name| name.as_str().to_string())
+                .collect();
             symbols.push(ExtractedSymbol {
-                kind: symbol.kind.clone(),
-                name: symbol.name.clone(),
-                signature: symbol.signature.clone(),
-                start_line: symbol.start_line,
-                end_line: symbol.end_line,
+                kind: symbol.kind.as_str().to_string(),
+                name: symbol.name.as_str().to_string(),
+                signature: symbol.signature.as_str().to_string(),
+                start_line: symbol.start_line.to_native(),
+                end_line: symbol.end_line.to_native(),
                 raw_calls,
             });
         }
 
         let import_ids = self.imports_by_file.get(old_file_id)?;
+        let all_imports = archived.imports.as_slice();
         let mut imports = Vec::with_capacity(import_ids.len());
         for &import_id in import_ids {
-            let import = self.index.imports.get(import_id)?;
+            let import = all_imports.get(import_id)?;
             imports.push(ExtractedImport {
-                line: import.line,
-                signature: import.signature.clone(),
+                line: import.line.to_native(),
+                signature: import.signature.as_str().to_string(),
             });
         }
 
@@ -200,7 +253,7 @@ impl ExistingCache {
                 path: candidate.path.clone(),
                 language: candidate.language.name().to_string(),
                 line_count,
-                hash: candidate.hash.clone(),
+                hash: hash.to_string(),
             },
             symbols,
             imports,
@@ -208,82 +261,182 @@ impl ExistingCache {
     }
 }
 
+struct ReadOutcome {
+    stub: FileStub,
+    meta: IndexedFileMeta,
+    reused: bool,
+}
+
+pub(crate) struct ReadSource {
+    pub source: String,
+    pub hash: String,
+    pub size: u64,
+    pub mtime_ns: u64,
+}
+
 /// Build (or incrementally update) `.ripseek/index.bin` under `root`.
 pub fn build_index(root: &Path, rebuild: bool) -> Result<BuildSummary, String> {
     validate_root(root)?;
     let started = Instant::now();
-    let candidates = collect_candidates(root)?;
+    let candidates = collect_metadata_candidates(root)?;
     let cache = if rebuild {
         None
     } else {
         load_existing_cache(root)
     };
     let full_rebuild = cache.is_none();
-    let mut parser = Parser::new();
+    let known_hashes: HashMap<String, String> = match cache.as_ref() {
+        Some(cache) => cache
+            .mapped
+            .archived_validated()
+            .files
+            .as_slice()
+            .iter()
+            .map(|file| {
+                (
+                    file.path.as_str().to_string(),
+                    file.hash.as_str().to_string(),
+                )
+            })
+            .collect(),
+        None => HashMap::new(),
+    };
+
+    let mut outcomes: Vec<Option<ReadOutcome>> = (0..candidates.len()).map(|_| None).collect();
+    let mut read_jobs = Vec::new();
+    for (index, candidate) in candidates.iter().enumerate() {
+        if let Some(stub) = cache
+            .as_ref()
+            .and_then(|cache| cache.reusable_without_read(candidate))
+        {
+            let hash = known_hashes
+                .get(&candidate.path)
+                .cloned()
+                .unwrap_or_default();
+            outcomes[index] = Some(ReadOutcome {
+                stub,
+                meta: IndexedFileMeta {
+                    size: candidate.size,
+                    mtime_ns: candidate.mtime_ns,
+                    hash,
+                },
+                reused: true,
+            });
+        } else {
+            read_jobs.push(index);
+        }
+    }
+
+    let show_progress = read_jobs.len() >= 500 && std::io::stderr().is_terminal();
+    if show_progress {
+        eprintln!("ripseek: indexing {} files...", read_jobs.len());
+    }
+    let completed = AtomicUsize::new(0);
+    let processed: Vec<(usize, ReadOutcome)> = read_jobs
+        .par_iter()
+        .map_init(Parser::new, |parser, &index| {
+            let candidate = &candidates[index];
+            let result = read_text_candidate(&root.join(&candidate.path)).map(|read| {
+                let reuse = cache.is_some()
+                    && known_hashes
+                        .get(&candidate.path)
+                        .is_some_and(|hash| hash == &read.hash);
+                if reuse {
+                    let stub = cache
+                        .as_ref()
+                        .and_then(|cache| cache.stub_for_hash(candidate, &read.hash));
+                    (stub, read.hash, read.size, read.mtime_ns, true)
+                } else {
+                    let extracted = extract::extract_file(&read.source, candidate.language, parser);
+                    let stub = Some(FileStub {
+                        file: FileEntry {
+                            path: candidate.path.clone(),
+                            language: extracted.language,
+                            line_count: extracted.line_count,
+                            hash: read.hash.clone(),
+                        },
+                        symbols: extracted.symbols,
+                        imports: extracted.imports,
+                    });
+                    (stub, read.hash, read.size, read.mtime_ns, false)
+                }
+            });
+            if show_progress {
+                let done = completed.fetch_add(1, Ordering::Relaxed) + 1;
+                if done.is_multiple_of(500) || done == read_jobs.len() {
+                    eprintln!("ripseek: indexed {done}/{} files", read_jobs.len());
+                }
+            }
+            result.and_then(|(stub, hash, size, mtime_ns, reused)| {
+                stub.map(|stub| {
+                    (
+                        index,
+                        ReadOutcome {
+                            stub,
+                            meta: IndexedFileMeta {
+                                size,
+                                mtime_ns,
+                                hash,
+                            },
+                            reused,
+                        },
+                    )
+                })
+            })
+        })
+        .collect::<Vec<_>>()
+        .into_iter()
+        .flatten()
+        .collect();
+
+    for (index, outcome) in processed {
+        outcomes[index] = Some(outcome);
+    }
 
     let mut files_added = 0usize;
     let mut files_modified = 0usize;
     let mut files_reused = 0usize;
     let mut stubs = Vec::with_capacity(candidates.len());
+    let mut meta_files = BTreeMap::new();
+    let mut current_paths = HashSet::with_capacity(candidates.len());
 
-    for candidate in &candidates {
-        let line_count = extract::count_lines(&candidate.source);
-        let existing_file_id = cache
-            .as_ref()
-            .and_then(|cache| cache.file_by_path.get(&candidate.path).copied());
-        let reused = existing_file_id.and_then(|old_file_id| {
-            cache
-                .as_ref()
-                .and_then(|cache| cache.stub_for(old_file_id, candidate, line_count))
-        });
-
-        let stub = match reused {
-            Some(stub) => {
-                files_reused += 1;
-                stub
-            }
-            None => {
-                if cache.is_some() {
-                    if existing_file_id.is_some() {
-                        files_modified += 1;
-                    } else {
-                        files_added += 1;
-                    }
-                } else {
-                    files_added += 1;
-                }
-                let extracted =
-                    extract::extract_file(&candidate.source, candidate.language, &mut parser);
-                FileStub {
-                    file: FileEntry {
-                        path: candidate.path.clone(),
-                        language: extracted.language,
-                        line_count: extracted.line_count,
-                        hash: candidate.hash.clone(),
-                    },
-                    symbols: extracted.symbols,
-                    imports: extracted.imports,
-                }
-            }
+    for (index, outcome) in outcomes.into_iter().enumerate() {
+        let Some(outcome) = outcome else {
+            continue;
         };
+        let candidate = &candidates[index];
+        let ReadOutcome { stub, meta, reused } = outcome;
+        current_paths.insert(candidate.path.clone());
+        meta_files.insert(candidate.path.clone(), meta);
+        if reused {
+            files_reused += 1;
+        } else if cache.is_some() {
+            if cache
+                .as_ref()
+                .is_some_and(|cache| cache.file_id(&candidate.path).is_some())
+            {
+                files_modified += 1;
+            } else {
+                files_added += 1;
+            }
+        } else {
+            files_added += 1;
+        }
         stubs.push(stub);
     }
 
     let files_removed = match cache.as_ref() {
-        Some(cache) => {
-            let current_paths: HashSet<&str> = candidates
-                .iter()
-                .map(|candidate| candidate.path.as_str())
-                .collect();
-            cache
-                .index
-                .files
-                .iter()
-                .filter(|file| !current_paths.contains(file.path.as_str()))
-                .count()
-        }
+        Some(cache) => cache
+            .mapped
+            .archived_validated()
+            .files
+            .as_slice()
+            .iter()
+            .filter(|file| !current_paths.contains(file.path.as_str()))
+            .count(),
         None => 0,
     };
+    let files_total = stubs.len();
 
     let mut files = Vec::with_capacity(stubs.len());
     let mut symbols = Vec::new();
@@ -323,14 +476,16 @@ pub fn build_index(root: &Path, rebuild: bool) -> Result<BuildSummary, String> {
 
     let mut index = Index::new(files, symbols, imports, raw_call_offsets, raw_call_names);
     index.rebuild_edges()?;
-    let index_size = store::save_index(root, &index).map_err(|err| err.to_string())?;
+    let (index_size, digest) =
+        store::save_index_with_digest(root, &index).map_err(|err| err.to_string())?;
+    let _ = store::save_index_sidecars(root, &digest, meta_files);
     let files_indexed = files_added + files_modified;
 
     Ok(BuildSummary {
         files_indexed,
         files_reused,
         files_removed,
-        files_total: candidates.len(),
+        files_total,
         files_added,
         files_modified,
         symbols: index.symbols.len(),
@@ -346,7 +501,7 @@ pub fn build_index(root: &Path, rebuild: bool) -> Result<BuildSummary, String> {
 /// Inspect an existing index without rebuilding it.
 pub fn stats_index(root: &Path) -> Result<StatsSummary, String> {
     let mapped = store::load_index(&store::index_path(root)).map_err(|err| err.to_string())?;
-    let archived = mapped.archived().map_err(|err| err.to_string())?;
+    let archived = mapped.archived_validated();
     Ok(StatsSummary {
         files: archived.file_count(),
         symbols: archived.symbol_count(),
@@ -362,12 +517,11 @@ pub fn stats_index(root: &Path) -> Result<StatsSummary, String> {
 /// writing anything.
 pub fn check_index(root: &Path) -> Result<CheckSummary, String> {
     validate_root(root)?;
-    let candidates = collect_candidates(root)?;
-    let files_total = candidates.len();
     let path = store::index_path(root);
     let mapped = match store::load_index(&path) {
         Ok(mapped) => mapped,
         Err(store::StoreError::Missing(_)) => {
+            let files_total = valid_project_hashes(root)?.len();
             return Ok(CheckSummary {
                 status: CheckStatus::Missing,
                 added: files_total,
@@ -380,6 +534,7 @@ pub fn check_index(root: &Path) -> Result<CheckSummary, String> {
             });
         }
         Err(err) => {
+            let files_total = valid_project_hashes(root)?.len();
             let index_size = fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
             return Ok(CheckSummary {
                 status: CheckStatus::Corrupt,
@@ -396,38 +551,58 @@ pub fn check_index(root: &Path) -> Result<CheckSummary, String> {
 
     let schema_version = mapped.schema_version();
     let index_size = mapped.disk_size();
-    let old_index = match mapped.to_owned_index() {
-        Ok(index) => index,
-        Err(err) => {
-            return Ok(CheckSummary {
-                status: CheckStatus::Corrupt,
-                added: files_total,
-                modified: 0,
-                removed: 0,
-                files_total,
-                schema_version: None,
-                index_size,
-                message: Some(err.to_string()),
-            });
-        }
-    };
-
-    let old_hashes: HashMap<&str, &str> = old_index
+    let meta = store::load_index_meta(&path, &mapped);
+    let archived = mapped.archived_validated();
+    let old_hashes: HashMap<&str, &str> = archived
         .files
+        .as_slice()
         .iter()
         .map(|file| (file.path.as_str(), file.hash.as_str()))
         .collect();
+
+    let candidates = collect_metadata_candidates(root)?;
     let mut current_paths = HashSet::with_capacity(candidates.len());
     let mut added = 0usize;
     let mut modified = 0usize;
-    for candidate in &candidates {
-        current_paths.insert(candidate.path.as_str());
-        match old_hashes.get(candidate.path.as_str()) {
+    let mut to_read = Vec::new();
+    for (index, candidate) in candidates.iter().enumerate() {
+        let old_hash = old_hashes.get(candidate.path.as_str()).copied();
+        let confirmed = meta.as_ref().is_some_and(|meta| {
+            let Some(entry) = meta.file(&candidate.path) else {
+                return false;
+            };
+            entry.size == candidate.size
+                && entry.mtime_ns != 0
+                && entry.mtime_ns == candidate.mtime_ns
+                && old_hash.is_some_and(|hash| hash == entry.hash)
+        });
+        if confirmed {
+            current_paths.insert(candidate.path.clone());
+        } else {
+            to_read.push(index);
+        }
+    }
+
+    let read_results: Vec<(String, Option<String>)> = to_read
+        .par_iter()
+        .map(|&index| {
+            let candidate = &candidates[index];
+            let hash = read_text_candidate(&root.join(&candidate.path)).map(|read| read.hash);
+            (candidate.path.clone(), hash)
+        })
+        .collect();
+    for (candidate_path, hash) in read_results {
+        let Some(hash) = hash else {
+            continue;
+        };
+        current_paths.insert(candidate_path.clone());
+        match old_hashes.get(candidate_path.as_str()) {
             None => added += 1,
-            Some(old_hash) if *old_hash != candidate.hash => modified += 1,
+            Some(old_hash) if *old_hash != hash => modified += 1,
             Some(_) => {}
         }
     }
+    let files_total = current_paths.len();
     let removed = old_hashes
         .keys()
         .filter(|path| !current_paths.contains(**path))
@@ -450,13 +625,25 @@ pub fn check_index(root: &Path) -> Result<CheckSummary, String> {
     })
 }
 
-fn load_existing_cache(root: &Path) -> Option<ExistingCache> {
-    let mapped = store::load_index(&store::index_path(root)).ok()?;
-    let index = mapped.to_owned_index().ok()?;
-    Some(ExistingCache::new(index))
+fn valid_project_hashes(root: &Path) -> Result<Vec<(String, String)>, String> {
+    let candidates = collect_metadata_candidates(root)?;
+    Ok(candidates
+        .par_iter()
+        .filter_map(|candidate| {
+            let read = read_text_candidate(&root.join(&candidate.path))?;
+            Some((candidate.path.clone(), read.hash))
+        })
+        .collect())
 }
 
-fn collect_candidates(root: &Path) -> Result<Vec<Candidate>, String> {
+fn load_existing_cache(root: &Path) -> Option<ExistingCache> {
+    let index_path = store::index_path(root);
+    let mapped = store::load_index(&index_path).ok()?;
+    let meta = store::load_index_meta(&index_path, &mapped);
+    Some(ExistingCache::new(mapped, meta))
+}
+
+pub(crate) fn collect_metadata_candidates(root: &Path) -> Result<Vec<CandidateMeta>, String> {
     let canonical_root = fs::canonicalize(root).ok();
     let mut builder = WalkBuilder::new(root);
     builder
@@ -486,14 +673,22 @@ fn collect_candidates(root: &Path) -> Result<Vec<Candidate>, String> {
         let Some(path) = relative_index_path(root, canonical_root.as_deref(), entry.path()) else {
             continue;
         };
-        let Some((source, hash)) = read_text_candidate(entry.path()) else {
+        let Ok(metadata) = fs::metadata(entry.path()) else {
             continue;
         };
-        candidates.push(Candidate {
+        if !metadata.is_file() || metadata.len() > MAX_INDEX_FILE_BYTES {
+            continue;
+        }
+        let mtime_ns = metadata
+            .modified()
+            .ok()
+            .and_then(store::system_time_nanos)
+            .unwrap_or(0);
+        candidates.push(CandidateMeta {
             path,
             language,
-            hash,
-            source,
+            size: metadata.len(),
+            mtime_ns,
         });
     }
     candidates.sort_by(|left, right| left.path.cmp(&right.path));
@@ -545,7 +740,7 @@ fn normalize_relative_parts(path: &Path) -> Option<String> {
     }
 }
 
-fn read_text_candidate(path: &Path) -> Option<(String, String)> {
+pub(crate) fn read_text_candidate(path: &Path) -> Option<ReadSource> {
     let file = fs::File::open(path).ok()?;
     let metadata = file.metadata().ok()?;
     if !metadata.is_file() || metadata.len() > MAX_INDEX_FILE_BYTES {
@@ -561,9 +756,20 @@ fn read_text_candidate(path: &Path) -> Option<(String, String)> {
     if memchr::memchr(0, &bytes).is_some() {
         return None;
     }
+    let size = bytes.len() as u64;
     let hash = hash::hash_bytes(&bytes);
     let source = String::from_utf8(bytes).ok()?;
-    Some((source, hash))
+    let mtime_ns = metadata
+        .modified()
+        .ok()
+        .and_then(store::system_time_nanos)
+        .unwrap_or(0);
+    Some(ReadSource {
+        source,
+        hash,
+        size,
+        mtime_ns,
+    })
 }
 
 #[cfg(test)]
@@ -667,6 +873,52 @@ mod tests {
         assert_eq!(corrupt.status, CheckStatus::Corrupt);
         assert!(corrupt.message.is_some());
         assert_eq!(corrupt.status.exit_code(), 2);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn build_writes_bound_sidecars_and_skips_hard_skip_dirs() {
+        let root = temp_root();
+        fs::write(root.join("lib.rs"), "fn main() {}\n").unwrap();
+        for dir in [
+            "dist",
+            ".next",
+            "venv",
+            ".venv",
+            "__pycache__",
+            "vendor",
+            ".ripseek",
+        ] {
+            fs::create_dir_all(root.join(dir)).unwrap();
+            fs::write(root.join(dir).join("hidden.rs"), "fn hidden() {}\n").unwrap();
+        }
+        fs::write(root.join("vendor_file.rs"), "fn visible() {}\n").unwrap();
+
+        let summary = build_index(&root, false).unwrap();
+        assert_eq!(summary.files_total, 2);
+        assert_eq!(summary.files_indexed, 2);
+
+        let path = store::index_path(&root);
+        assert!(path.with_file_name("index.stamp").exists());
+        assert!(path.with_file_name("index.meta").exists());
+        let mapped = store::load_index(&path).unwrap();
+        let meta = store::load_index_meta(&path, &mapped).unwrap();
+        assert!(meta.bound_to(&mapped));
+        assert_eq!(
+            meta.files().keys().cloned().collect::<Vec<_>>(),
+            vec!["lib.rs".to_string(), "vendor_file.rs".to_string()]
+        );
+        assert!(meta.matches_paths(&root, &["lib.rs".to_string(), "vendor_file.rs".to_string()]));
+
+        let second = build_index(&root, false).unwrap();
+        assert_eq!(second.files_reused, 2);
+        assert_eq!(second.files_indexed, 0);
+
+        let rebuilt = build_index(&root, true).unwrap();
+        assert!(rebuilt.rebuilt);
+        assert_eq!(rebuilt.files_indexed, 2);
+        assert_eq!(rebuilt.files_reused, 0);
 
         let _ = fs::remove_dir_all(&root);
     }

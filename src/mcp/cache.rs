@@ -85,6 +85,14 @@ impl IndexCache {
         self.load_and_cache()
     }
 
+    /// Return the cached mapping only when it is already warm and still
+    /// matches the on-disk index stamp, without loading anything.
+    pub fn get_warm(&self) -> Option<Arc<MappedIndex>> {
+        let entry = self.entry.read().unwrap_or_else(PoisonError::into_inner);
+        let cached = entry.as_ref()?;
+        (self.current_stamp() == Some(cached.stamp)).then(|| Arc::clone(&cached.index))
+    }
+
     fn current_stamp(&self) -> Option<FileStamp> {
         fs::metadata(&self.path)
             .ok()
@@ -121,6 +129,23 @@ impl IndexCache {
             }
         }
         unreachable!("load loop runs at least once")
+    }
+}
+
+impl crate::index::reuse::WarmIndexProvider for IndexCache {
+    fn load_index(&self, root: &Path) -> crate::index::reuse::ProviderIndex {
+        use crate::index::reuse::ProviderIndex;
+        let Ok(canonical) = fs::canonicalize(root) else {
+            return ProviderIndex::NotOwned;
+        };
+        let self_root = fs::canonicalize(&self.root).unwrap_or_else(|_| self.root.clone());
+        if canonical != self_root {
+            return ProviderIndex::NotOwned;
+        }
+        match self.get() {
+            Ok(mapped) => ProviderIndex::Loaded(mapped),
+            Err(_) => ProviderIndex::Unavailable,
+        }
     }
 }
 

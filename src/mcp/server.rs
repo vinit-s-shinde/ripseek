@@ -20,6 +20,7 @@ use crate::cli::{
     ReadArgs, ReportArgs, UndoArgs,
 };
 use crate::index::impact::{self, ImpactOptions};
+use crate::index::store::MappedIndex;
 use crate::index::{self, pack};
 use crate::tools::{edit, git, memory, read, report, undo};
 use crate::SearchRequest;
@@ -67,6 +68,14 @@ impl RipseekServer {
             Err(message) => Ok(CallToolResult::error(vec![ContentBlock::text(message)])),
         }
     }
+
+    /// Map an inline tool result to the MCP success/error shape.
+    fn inline_result(result: Result<String, String>) -> CallToolResult {
+        match result {
+            Ok(output) => CallToolResult::success(vec![ContentBlock::text(output)]),
+            Err(message) => CallToolResult::error(vec![ContentBlock::text(message)]),
+        }
+    }
 }
 
 #[tool_router]
@@ -88,7 +97,9 @@ impl RipseekServer {
         Parameters(params): Parameters<SearchParams>,
     ) -> Result<CallToolResult, McpError> {
         let workspace = Arc::clone(&self.workspace);
-        self.run_cpu(move || search_impl(&workspace, params)).await
+        let cache = Arc::clone(&self.cache);
+        self.run_cpu(move || search_impl(&workspace, &cache, params))
+            .await
     }
 
     /// Read one or more files or line ranges, with optional delta sessions.
@@ -128,7 +139,9 @@ impl RipseekServer {
         Parameters(params): Parameters<MapParams>,
     ) -> Result<CallToolResult, McpError> {
         let workspace = Arc::clone(&self.workspace);
-        self.run_cpu(move || map_impl(&workspace, params)).await
+        let cache = Arc::clone(&self.cache);
+        self.run_cpu(move || map_impl(&workspace, &cache, params))
+            .await
     }
 
     /// Extract a symbol definition by exact name.
@@ -148,7 +161,17 @@ impl RipseekServer {
         Parameters(params): Parameters<SymParams>,
     ) -> Result<CallToolResult, McpError> {
         let workspace = Arc::clone(&self.workspace);
-        self.run_cpu(move || sym_impl(&workspace, params)).await
+        if let Some(raw) = params.path.as_deref() {
+            if let Ok(resolved) = workspace.resolve(raw) {
+                if Path::new(&resolved).is_file() {
+                    let result = sym_impl(&workspace, &self.cache, params);
+                    return Ok(Self::inline_result(result));
+                }
+            }
+        }
+        let cache = Arc::clone(&self.cache);
+        self.run_cpu(move || sym_impl(&workspace, &cache, params))
+            .await
     }
 
     /// Apply validated atomic search/replace edits.
@@ -168,7 +191,9 @@ impl RipseekServer {
         Parameters(params): Parameters<EditParams>,
     ) -> Result<CallToolResult, McpError> {
         let workspace = Arc::clone(&self.workspace);
-        self.run_cpu(move || edit_impl(&workspace, params)).await
+        let cache = Arc::clone(&self.cache);
+        self.run_cpu(move || edit_impl(&workspace, &cache, params))
+            .await
     }
 
     /// Analyze the blast radius of a symbol using the warm index.
@@ -189,6 +214,10 @@ impl RipseekServer {
     ) -> Result<CallToolResult, McpError> {
         let workspace = Arc::clone(&self.workspace);
         let cache = Arc::clone(&self.cache);
+        if let Some(mapped) = cache.get_warm() {
+            let result = impact_with_mapped(&workspace, &mapped, params);
+            return Ok(Self::inline_result(result));
+        }
         self.run_cpu(move || impact_impl(&workspace, &cache, params))
             .await
     }
@@ -294,7 +323,8 @@ impl RipseekServer {
         Parameters(params): Parameters<MemoryParams>,
     ) -> Result<CallToolResult, McpError> {
         let workspace = Arc::clone(&self.workspace);
-        self.run_cpu(move || memory_impl(&workspace, params)).await
+        let result = memory_impl(&workspace, params);
+        Ok(Self::inline_result(result))
     }
 
     /// Generate a safe, redacted bug report draft.
@@ -313,7 +343,8 @@ impl RipseekServer {
         &self,
         Parameters(params): Parameters<ReportParams>,
     ) -> Result<CallToolResult, McpError> {
-        self.run_cpu(move || report_impl(params)).await
+        let result = report_impl(params);
+        Ok(Self::inline_result(result))
     }
 
     /// List, preview, or restore an edit checkpoint.
@@ -360,7 +391,11 @@ fn utf8_output(bytes: Vec<u8>, label: &str) -> Result<String, String> {
     String::from_utf8(bytes).map_err(|err| format!("{label} produced invalid UTF-8 output: {err}"))
 }
 
-fn search_impl(workspace: &Workspace, params: SearchParams) -> Result<String, String> {
+fn search_impl(
+    workspace: &Workspace,
+    cache: &IndexCache,
+    params: SearchParams,
+) -> Result<String, String> {
     params.validate()?;
     let roots = if params.paths.is_empty() {
         vec![PathBuf::from(".")]
@@ -398,7 +433,7 @@ fn search_impl(workspace: &Workspace, params: SearchParams) -> Result<String, St
         dedup: params.dedup,
         stats: params.stats,
     };
-    let output = crate::search_text(&request)?;
+    let output = crate::search_text_with_provider(&request, Some(cache))?;
     let mut text = output.rendered;
     if let Some(stats) = output.stats {
         push_line(&mut text, stats.trim_end());
@@ -456,30 +491,41 @@ fn read_impl(workspace: &Workspace, params: ReadParams) -> Result<String, String
     Ok(text)
 }
 
-fn map_impl(workspace: &Workspace, params: MapParams) -> Result<String, String> {
+fn map_impl(
+    workspace: &Workspace,
+    cache: &IndexCache,
+    params: MapParams,
+) -> Result<String, String> {
     let path = match params.path.as_deref() {
         Some(raw) => workspace.resolve(raw)?,
         None => ".".to_string(),
     };
-    map::map_text(
+    map::map_text_with_provider(
         Path::new(&path),
         params.max_lines,
         params.max_filesize,
+        params.max_per_file,
         params.json,
+        Some(cache),
     )
 }
 
-fn sym_impl(workspace: &Workspace, params: SymParams) -> Result<String, String> {
+fn sym_impl(
+    workspace: &Workspace,
+    cache: &IndexCache,
+    params: SymParams,
+) -> Result<String, String> {
     params.validate()?;
     let path = match params.path.as_deref() {
         Some(raw) => workspace.resolve(raw)?,
         None => ".".to_string(),
     };
-    let rendered = sym::sym_text(
+    let rendered = sym::sym_text_with_provider(
         Path::new(&path),
         &params.name,
         params.json,
         params.signature_only,
+        Some(cache),
     )?;
     if rendered.trim().is_empty() {
         return Err(format!("no symbol named '{}' found", params.name.trim()));
@@ -487,7 +533,11 @@ fn sym_impl(workspace: &Workspace, params: SymParams) -> Result<String, String> 
     Ok(rendered)
 }
 
-fn edit_impl(workspace: &Workspace, params: EditParams) -> Result<String, String> {
+fn edit_impl(
+    workspace: &Workspace,
+    cache: &IndexCache,
+    params: EditParams,
+) -> Result<String, String> {
     let mut sanitized = Vec::with_capacity(params.operations.len());
     for operation in &params.operations {
         let file = workspace.resolve(&operation.file)?;
@@ -499,11 +549,12 @@ fn edit_impl(workspace: &Workspace, params: EditParams) -> Result<String, String
     }
     let payload = serde_json::to_string(&sanitized)
         .map_err(|err| format!("failed to encode edit payload: {err}"))?;
-    let outcome = edit::apply_edits(
+    let outcome = edit::apply_edits_with_provider(
         workspace.root(),
         &payload,
         params.no_hooks,
         params.rollback_on_hook_fail,
+        Some(cache),
     )?;
 
     let mut text = outcome.diff.clone();
@@ -547,21 +598,43 @@ fn impact_impl(
     cache: &IndexCache,
     params: ImpactParams,
 ) -> Result<String, String> {
+    let options = impact_options(workspace, &params)?;
+    let mapped = cache.get()?;
+    render_impact(&mapped, &params.symbol, options, params.json)
+}
+
+fn impact_with_mapped(
+    workspace: &Workspace,
+    mapped: &MappedIndex,
+    params: ImpactParams,
+) -> Result<String, String> {
+    let options = impact_options(workspace, &params)?;
+    render_impact(mapped, &params.symbol, options, params.json)
+}
+
+fn impact_options(workspace: &Workspace, params: &ImpactParams) -> Result<ImpactOptions, String> {
     params.validate()?;
     let file = match params.file.as_deref() {
         Some(raw) => Some(workspace.resolve(raw)?),
         None => None,
     };
-    let mapped = cache.get()?;
-    let archived = mapped.archived_validated();
-    let options = ImpactOptions {
+    Ok(ImpactOptions {
         file,
         depth: params.depth,
         time: params.time,
         epsilon: params.epsilon,
-    };
-    let report = impact::analyze_impact_named(archived, &params.symbol, &options)?;
-    Ok(impact::render_report(&report, params.json))
+    })
+}
+
+fn render_impact(
+    mapped: &MappedIndex,
+    symbol: &str,
+    options: ImpactOptions,
+    json: bool,
+) -> Result<String, String> {
+    let archived = mapped.archived_validated();
+    let report = impact::analyze_impact_named(archived, symbol, &options)?;
+    Ok(impact::render_report(&report, json))
 }
 
 fn pack_impl(
@@ -804,12 +877,13 @@ mod tests {
     #[test]
     fn edit_noop_returns_no_files_changed() {
         let (root, workspace) = workspace();
+        let cache = IndexCache::new(workspace.root().to_path_buf());
         let params = EditParams {
             operations: vec![],
             no_hooks: true,
             rollback_on_hook_fail: false,
         };
-        let out = edit_impl(&workspace, params).unwrap();
+        let out = edit_impl(&workspace, &cache, params).unwrap();
         assert_eq!(out, "no files changed");
         let _ = fs::remove_dir_all(root);
     }
@@ -817,6 +891,7 @@ mod tests {
     #[test]
     fn edit_rewrites_paths_and_applies_with_checkpoint() {
         let (root, workspace) = workspace();
+        let cache = IndexCache::new(workspace.root().to_path_buf());
         let params = EditParams {
             operations: vec![super::super::params::EditOperation {
                 file: "./src/lib.rs".to_string(),
@@ -826,7 +901,7 @@ mod tests {
             no_hooks: true,
             rollback_on_hook_fail: false,
         };
-        let out = edit_impl(&workspace, params).unwrap();
+        let out = edit_impl(&workspace, &cache, params).unwrap();
         assert!(out.contains("--- src/lib.rs"), "{out}");
         assert!(out.contains("+pub fn demo() { let x = 2; }"), "{out}");
         assert!(out.contains("checkpoint: "), "{out}");
@@ -840,13 +915,14 @@ mod tests {
     #[test]
     fn sym_miss_is_tool_error() {
         let (_root, workspace) = workspace();
+        let cache = IndexCache::new(workspace.root().to_path_buf());
         let params = SymParams {
             name: "definitely_missing_symbol".to_string(),
             path: Some("src/lib.rs".to_string()),
             json: false,
             signature_only: false,
         };
-        let err = sym_impl(&workspace, params).unwrap_err();
+        let err = sym_impl(&workspace, &cache, params).unwrap_err();
         assert!(err.contains("no symbol named"), "{err}");
     }
 }

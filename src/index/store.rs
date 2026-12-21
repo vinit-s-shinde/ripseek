@@ -16,11 +16,14 @@ use crate::index::schema::{self, ArchivedIndex, Index, SCHEMA_VERSION};
 use crate::tools::hash;
 use memmap2::MmapOptions;
 use rkyv::rancor::Error as RkyvError;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Directory that stores local ripseek state.
 pub const STATE_DIR: &str = ".ripseek";
@@ -30,8 +33,82 @@ pub const INDEX_FILE: &str = "index.bin";
 pub const HEADER_LEN: usize = 64;
 /// Header magic bytes (8 bytes).
 pub const MAGIC: [u8; 8] = *b"RIPIDX\0\0";
+/// Sidecar JSON metadata version.
+const SIDECAR_VERSION: u32 = 1;
+/// Sidecar stamp file used to skip re-hashing an unchanged index payload.
+const STAMP_FILE: &str = "index.stamp";
+/// Sidecar per-file metadata used for metadata-first freshness checks.
+const META_FILE: &str = "index.meta";
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Sidecar binding a saved index header to the file's size and modification time.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct IndexStamp {
+    version: u32,
+    schema_version: u32,
+    index_size: u64,
+    index_mtime_ns: u64,
+    payload_digest: String,
+}
+
+/// Cached source-file metadata for one indexed path.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct IndexedFileMeta {
+    pub size: u64,
+    pub mtime_ns: u64,
+    pub hash: String,
+}
+
+/// Sidecar binding per-source-file metadata to one saved index digest.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct IndexMeta {
+    version: u32,
+    index_digest: String,
+    files: BTreeMap<String, IndexedFileMeta>,
+}
+
+impl IndexMeta {
+    pub(crate) fn new(index_digest: String, files: BTreeMap<String, IndexedFileMeta>) -> Self {
+        Self {
+            version: SIDECAR_VERSION,
+            index_digest,
+            files,
+        }
+    }
+
+    pub(crate) fn bound_to(&self, mapped: &MappedIndex) -> bool {
+        self.version == SIDECAR_VERSION && self.index_digest == hex_digest(mapped.digest())
+    }
+
+    pub(crate) fn file(&self, path: &str) -> Option<&IndexedFileMeta> {
+        self.files.get(path)
+    }
+
+    /// True when `path` exists with the same size and modification time as
+    /// recorded when the index was built.
+    #[cfg(test)]
+    pub(crate) fn file_is_fresh(&self, root: &Path, path: &str) -> bool {
+        let Some(entry) = self.files.get(path) else {
+            return false;
+        };
+        let Some((size, mtime_ns)) = file_stamp(&root.join(path)) else {
+            return false;
+        };
+        entry.size == size && entry.mtime_ns != 0 && entry.mtime_ns == mtime_ns
+    }
+
+    /// True when the index file set exactly matches `paths` and every file's
+    /// metadata is unchanged.
+    #[cfg(test)]
+    pub(crate) fn matches_paths(&self, root: &Path, paths: &[String]) -> bool {
+        self.files.len() == paths.len() && paths.iter().all(|path| self.file_is_fresh(root, path))
+    }
+
+    pub(crate) fn files(&self) -> &BTreeMap<String, IndexedFileMeta> {
+        &self.files
+    }
+}
 
 /// Errors returned while loading, validating, encoding, or saving the index.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -165,10 +242,11 @@ pub fn load_index(path: &Path) -> Result<MappedIndex, StoreError> {
         io::ErrorKind::NotFound => StoreError::Missing(path.display().to_string()),
         _ => StoreError::Io(format!("failed to open {}: {err}", path.display())),
     })?;
-    let file_len = file
+    let metadata = file
         .metadata()
-        .map_err(|err| StoreError::Io(format!("failed to inspect {}: {err}", path.display())))?
-        .len();
+        .map_err(|err| StoreError::Io(format!("failed to inspect {}: {err}", path.display())))?;
+    let file_len = metadata.len();
+    let index_mtime_ns = metadata.modified().ok().and_then(system_time_nanos);
     if file_len < HEADER_LEN as u64 {
         return Err(StoreError::Truncated {
             actual: file_len,
@@ -204,14 +282,103 @@ pub fn load_index(path: &Path) -> Result<MappedIndex, StoreError> {
     }
 
     let payload = &mmap[HEADER_LEN..];
-    let digest = sha256(payload);
-    if digest != header.digest {
-        return Err(StoreError::ChecksumMismatch);
+    let stamp_matches = index_mtime_ns.is_some_and(|mtime_ns| {
+        load_stamp(path).is_some_and(|stamp| {
+            stamp.version == SIDECAR_VERSION
+                && stamp.schema_version == header.schema_version
+                && stamp.index_size == file_len
+                && stamp.index_mtime_ns == mtime_ns
+                && stamp.payload_digest == hex_digest(&header.digest)
+        })
+    });
+    if !stamp_matches {
+        let digest = sha256(payload);
+        if digest != header.digest {
+            return Err(StoreError::ChecksumMismatch);
+        }
     }
 
     let mapped = MappedIndex { mmap, header };
     mapped.archived()?;
     Ok(mapped)
+}
+
+/// Load the per-file metadata sidecar when it is bound to `mapped`.
+pub(crate) fn load_index_meta(index_path: &Path, mapped: &MappedIndex) -> Option<IndexMeta> {
+    let bytes = fs::read(state_sibling(index_path, META_FILE)).ok()?;
+    let meta: IndexMeta = serde_json::from_slice(&bytes).ok()?;
+    meta.bound_to(mapped).then_some(meta)
+}
+
+/// Best-effort write of index stamp and per-file metadata sidecars.
+pub(crate) fn save_index_sidecars(
+    root: &Path,
+    digest: &[u8; 32],
+    files: BTreeMap<String, IndexedFileMeta>,
+) -> Result<(), StoreError> {
+    let index_file = index_path(root);
+    let metadata = fs::metadata(&index_file).map_err(|err| {
+        StoreError::Io(format!("failed to inspect {}: {err}", index_file.display()))
+    })?;
+    let mtime_ns = metadata
+        .modified()
+        .ok()
+        .and_then(system_time_nanos)
+        .unwrap_or(0);
+    let digest_hex = hex_digest(digest);
+    let stamp = IndexStamp {
+        version: SIDECAR_VERSION,
+        schema_version: SCHEMA_VERSION,
+        index_size: metadata.len(),
+        index_mtime_ns: mtime_ns,
+        payload_digest: digest_hex.clone(),
+    };
+    let stamp_bytes = serde_json::to_vec(&stamp)
+        .map_err(|err| StoreError::Io(format!("failed to encode index stamp: {err}")))?;
+    fs::write(state_sibling(&index_file, STAMP_FILE), stamp_bytes)
+        .map_err(|err| StoreError::Io(format!("failed to write index stamp: {err}")))?;
+
+    let meta = IndexMeta::new(digest_hex, files);
+    let meta_bytes = serde_json::to_vec(&meta)
+        .map_err(|err| StoreError::Io(format!("failed to encode index metadata: {err}")))?;
+    fs::write(state_sibling(&index_file, META_FILE), meta_bytes)
+        .map_err(|err| StoreError::Io(format!("failed to write index metadata: {err}")))?;
+    Ok(())
+}
+
+fn load_stamp(index_path: &Path) -> Option<IndexStamp> {
+    let bytes = fs::read(state_sibling(index_path, STAMP_FILE)).ok()?;
+    let stamp: IndexStamp = serde_json::from_slice(&bytes).ok()?;
+    (stamp.version == SIDECAR_VERSION).then_some(stamp)
+}
+
+fn state_sibling(index_path: &Path, name: &str) -> PathBuf {
+    index_path.with_file_name(name)
+}
+
+fn hex_digest(digest: &[u8; 32]) -> String {
+    let mut hex = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    hex
+}
+
+pub(crate) fn system_time_nanos(time: SystemTime) -> Option<u64> {
+    let duration = time.duration_since(UNIX_EPOCH).ok()?;
+    u64::try_from(duration.as_nanos()).ok()
+}
+
+/// Current `(size, mtime_ns)` fingerprint for a regular file.
+#[cfg(test)]
+pub(crate) fn file_stamp(path: &Path) -> Option<(u64, u64)> {
+    let metadata = fs::metadata(path).ok()?;
+    if !metadata.is_file() {
+        return None;
+    }
+    let mtime_ns = metadata.modified().ok().and_then(system_time_nanos)?;
+    Some((metadata.len(), mtime_ns))
 }
 
 fn parse_header(bytes: &[u8]) -> Result<IndexHeader, StoreError> {
@@ -283,7 +450,18 @@ pub fn encode_index(index: &Index) -> Result<Vec<u8>, StoreError> {
 /// The file is written to a unique temp file in `.ripseek/`, flushed, synced,
 /// and renamed over the target path. Returns the number of bytes written.
 pub fn save_index(root: &Path, index: &Index) -> Result<u64, StoreError> {
+    let (size, _digest) = save_index_with_digest(root, index)?;
+    Ok(size)
+}
+
+/// Save the index and also return its payload digest for sidecar binding.
+pub(crate) fn save_index_with_digest(
+    root: &Path,
+    index: &Index,
+) -> Result<(u64, [u8; 32]), StoreError> {
     let bytes = encode_index(index)?;
+    let mut digest = [0u8; 32];
+    digest.copy_from_slice(&bytes[32..64]);
     let dir = root.join(STATE_DIR);
     fs::create_dir_all(&dir)
         .map_err(|err| StoreError::Io(format!("failed to create {}: {err}", dir.display())))?;
@@ -318,7 +496,7 @@ pub fn save_index(root: &Path, index: &Index) -> Result<u64, StoreError> {
                         target.display()
                     )));
                 }
-                return Ok(bytes.len() as u64);
+                return Ok((bytes.len() as u64, digest));
             }
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
                 last_error = Some(err);
@@ -520,6 +698,60 @@ mod tests {
             load_index(&path),
             Err(StoreError::InvalidHeader(_))
         ));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sidecars_bind_metadata_and_skip_stamp_mismatch() {
+        let root = temp_root();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("src/lib.rs"), "fn helper() {}\n").unwrap();
+        let mem = fs::metadata(root.join("src/lib.rs")).unwrap();
+        let mut files = BTreeMap::new();
+        files.insert(
+            "src/lib.rs".to_string(),
+            IndexedFileMeta {
+                size: mem.len(),
+                mtime_ns: mem.modified().ok().and_then(system_time_nanos).unwrap(),
+                hash: "b".repeat(64),
+            },
+        );
+        let path = index_path(&root);
+        save_index(&root, &sample_index()).unwrap();
+        let size = fs::metadata(&path).unwrap().len();
+        let digest = *load_index(&path).unwrap().digest();
+        let digest_hex = hex_digest(&digest);
+        save_index_sidecars(&root, &digest, files.clone()).unwrap();
+        assert!(path.with_file_name(STAMP_FILE).exists());
+        assert!(path.with_file_name(META_FILE).exists());
+
+        let stamp = load_stamp(&path).unwrap();
+        assert_eq!(stamp.version, SIDECAR_VERSION);
+        assert_eq!(stamp.schema_version, SCHEMA_VERSION);
+        assert_eq!(stamp.payload_digest, digest_hex);
+        assert_eq!(stamp.index_size, size);
+        let mapped = load_index(&path).unwrap();
+        let meta = load_index_meta(&path, &mapped).unwrap();
+        assert!(meta.bound_to(&mapped));
+        assert_eq!(meta.index_digest, digest_hex);
+        assert_eq!(meta.files(), &files);
+        assert_eq!(meta.file("src/lib.rs"), files.get("src/lib.rs"));
+        assert!(meta.file_is_fresh(&root, "src/lib.rs"));
+        assert!(meta.matches_paths(&root, &["src/lib.rs".to_string()]));
+        assert!(!meta.matches_paths(
+            &root,
+            &["src/lib.rs".to_string(), "src/other.rs".to_string()]
+        ));
+        fs::write(root.join("src/lib.rs"), "fn helper() { }\n").unwrap();
+        assert!(!meta.file_is_fresh(&root, "src/lib.rs"));
+
+        // A corrupt sidecar is ignored rather than failing the loader.
+        fs::write(path.with_file_name(STAMP_FILE), b"not-json").unwrap();
+        assert!(load_stamp(&path).is_none());
+        fs::write(path.with_file_name(META_FILE), b"not-json").unwrap();
+        let bytes = fs::read(path.with_file_name(META_FILE)).unwrap();
+        assert!(serde_json::from_slice::<IndexMeta>(&bytes).is_err());
 
         let _ = fs::remove_dir_all(&root);
     }

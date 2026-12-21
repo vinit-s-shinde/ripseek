@@ -214,6 +214,15 @@ pub struct MapArgs {
     )]
     pub max_filesize: u64,
 
+    /// Maximum symbols shown per file (0 = unlimited; alias --max-symbols-per-file)
+    #[arg(
+        long = "max-per-file",
+        alias = "max-symbols-per-file",
+        value_name = "N",
+        default_value_t = 0
+    )]
+    pub max_per_file: usize,
+
     /// Emit newline-delimited JSON records
     #[arg(long = "json")]
     pub json: bool,
@@ -405,6 +414,10 @@ pub struct SetupArgs {
     /// Configure project-level files in the current directory (./AGENTS.md)
     #[arg(long = "project", conflicts_with = "global")]
     pub project: bool,
+
+    /// Register the ripseek MCP server in supported host JSON configs
+    #[arg(long = "mcp")]
+    pub mcp: bool,
 
     /// Print planned changes without modifying any file
     #[arg(long = "dry-run")]
@@ -930,6 +943,7 @@ mod tests {
                 assert_eq!(args.path, PathBuf::from("src"));
                 assert_eq!(args.max_lines, 50);
                 assert_eq!(args.max_filesize, 2 * 1024 * 1024);
+                assert_eq!(args.max_per_file, 0);
                 assert!(args.json);
             }
             other => panic!("expected map command, got {other:?}"),
@@ -941,6 +955,7 @@ mod tests {
                 assert_eq!(args.path, PathBuf::from("."));
                 assert_eq!(args.max_lines, 300);
                 assert_eq!(args.max_filesize, 2 * 1024 * 1024);
+                assert_eq!(args.max_per_file, 0);
                 assert!(!args.json);
             }
             other => panic!("expected map command, got {other:?}"),
@@ -955,6 +970,20 @@ mod tests {
             other => panic!("expected map command, got {other:?}"),
         }
         assert!(Cli::try_parse_from(["ripseek", "map", "--max-filesize", "nope"]).is_err());
+
+        let capped = Cli::try_parse_from(["ripseek", "map", ".", "--max-per-file", "5"])
+            .expect("max-per-file");
+        match capped.command {
+            Some(Commands::Map(args)) => assert_eq!(args.max_per_file, 5),
+            other => panic!("expected map command, got {other:?}"),
+        }
+        let aliased = Cli::try_parse_from(["ripseek", "map", ".", "--max-symbols-per-file", "7"])
+            .expect("max-symbols-per-file alias");
+        match aliased.command {
+            Some(Commands::Map(args)) => assert_eq!(args.max_per_file, 7),
+            other => panic!("expected map command, got {other:?}"),
+        }
+        assert!(Cli::try_parse_from(["ripseek", "map", "--max-per-file", "-1"]).is_err());
 
         let read = Cli::try_parse_from(["ripseek", "read", "a.rs:1-2", "b.rs", "--json"])
             .expect("read args");
@@ -1004,6 +1033,7 @@ mod tests {
             Some(Commands::Setup(args)) => {
                 assert!(args.global);
                 assert!(!args.project);
+                assert!(!args.mcp);
                 assert!(args.dry_run);
                 assert!(args.yes);
             }
@@ -1015,8 +1045,28 @@ mod tests {
             Some(Commands::Setup(args)) => {
                 assert!(!args.global);
                 assert!(!args.project);
+                assert!(!args.mcp);
                 assert!(!args.dry_run);
                 assert!(!args.yes);
+            }
+            other => panic!("expected setup command, got {other:?}"),
+        }
+
+        let setup_mcp = Cli::try_parse_from([
+            "ripseek",
+            "setup",
+            "--project",
+            "--mcp",
+            "--dry-run",
+            "--yes",
+        ])
+        .expect("setup mcp args");
+        match setup_mcp.command {
+            Some(Commands::Setup(args)) => {
+                assert!(args.project);
+                assert!(args.mcp);
+                assert!(args.dry_run);
+                assert!(args.yes);
             }
             other => panic!("expected setup command, got {other:?}"),
         }

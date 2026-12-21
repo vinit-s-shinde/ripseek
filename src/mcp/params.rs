@@ -218,6 +218,9 @@ pub struct MapParams {
     /// Skip files larger than this many bytes (default: 2 MiB).
     #[serde(default = "default_map_max_filesize")]
     pub max_filesize: u64,
+    /// Maximum symbols shown per file (0 = unlimited; ignored for direct single-file mapping).
+    #[serde(default)]
+    pub max_per_file: usize,
     /// Emit newline-delimited JSON records.
     #[serde(default)]
     pub json: bool,

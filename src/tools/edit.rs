@@ -2,7 +2,9 @@
 
 use crate::ast::syntax::LanguageId;
 use crate::cli::EditArgs;
-use crate::tools::{hooks, memory, undo};
+use crate::index::graph;
+use crate::index::reuse::{caller_count, FreshIndex, WarmIndexProvider};
+use crate::tools::{hash, hooks, memory, undo};
 use regex::Regex;
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
@@ -580,6 +582,18 @@ pub fn apply_edits(
     no_hooks: bool,
     rollback_on_hook_fail: bool,
 ) -> Result<EditOutcome, String> {
+    apply_edits_with_provider(root, payload, no_hooks, rollback_on_hook_fail, None)
+}
+
+/// Apply edits, optionally reusing a validated `.ripseek/index.bin` to warn
+/// about public API changes with callers.
+pub(crate) fn apply_edits_with_provider(
+    root: &Path,
+    payload: &str,
+    no_hooks: bool,
+    rollback_on_hook_fail: bool,
+    provider: Option<&dyn WarmIndexProvider>,
+) -> Result<EditOutcome, String> {
     let raw_edits = parse_edits(payload)?;
     if raw_edits.is_empty() {
         return Ok(EditOutcome {
@@ -612,6 +626,10 @@ pub fn apply_edits(
         ));
     }
 
+    // Validate the index before any writes so its freshness checks still see
+    // the original files on disk.
+    let fresh_index = FreshIndex::open(root, provider);
+
     for file in applied_files.iter().filter(|file| file.changed) {
         let introduced = introduced_syntax_errors(file);
         if !introduced.is_empty() {
@@ -625,6 +643,9 @@ pub fn apply_edits(
                 file.display
             ));
         }
+    }
+    if let Some(index) = fresh_index.as_ref() {
+        append_public_api_warnings(index, &applied_files, &mut warnings);
     }
 
     let changed: Vec<&AppliedFile> = applied_files.iter().filter(|file| file.changed).collect();
@@ -762,6 +783,84 @@ fn push_hook_diagnostics(warnings: &mut Vec<String>, results: &[hooks::HookResul
     let rendered = hooks::render_diagnostics(results);
     if !rendered.is_empty() {
         warnings.push(rendered);
+    }
+}
+
+/// Warn (non-blocking) when an edit touches a public symbol that has callers
+/// in the fresh index's call graph.
+fn append_public_api_warnings(
+    index: &FreshIndex,
+    applied_files: &[AppliedFile],
+    warnings: &mut Vec<String>,
+) {
+    let archived = index.archived();
+    for file in applied_files.iter().filter(|file| file.changed) {
+        let Ok(canonical) = fs::canonicalize(&file.path) else {
+            continue;
+        };
+        let Some(rel) = index.rel_path_for_canonical(&canonical) else {
+            continue;
+        };
+        let Some(file_id) = index.file_id(&rel) else {
+            continue;
+        };
+        let file_hash = hash::hash_bytes(file.original.as_bytes());
+        let archived_file = archived.files.as_slice().get(file_id as usize);
+        if !archived_file.is_some_and(|entry| entry.hash.as_str() == file_hash.as_str()) {
+            continue;
+        }
+
+        let old_lines: Vec<&str> = file.original.lines().collect();
+        let new_lines: Vec<&str> = file.updated.lines().collect();
+        let mut prefix = 0usize;
+        while prefix < old_lines.len()
+            && prefix < new_lines.len()
+            && old_lines[prefix] == new_lines[prefix]
+        {
+            prefix += 1;
+        }
+        let mut suffix = 0usize;
+        while suffix < old_lines.len() - prefix
+            && suffix < new_lines.len() - prefix
+            && old_lines[old_lines.len() - 1 - suffix] == new_lines[new_lines.len() - 1 - suffix]
+        {
+            suffix += 1;
+        }
+        let old_mid_len = old_lines.len() - prefix - suffix;
+        let insertion_only = old_mid_len == 0;
+        let change_range = (!insertion_only).then_some((prefix + 1, prefix + old_mid_len));
+
+        for (symbol_id, symbol) in archived.symbols.as_slice().iter().enumerate() {
+            if symbol.file_id.to_native() != file_id {
+                continue;
+            }
+            let start = symbol.start_line.to_native() as usize;
+            let end = symbol.end_line.to_native() as usize;
+            let intersects = if insertion_only {
+                start <= prefix && prefix < end
+            } else {
+                change_range.is_some_and(|(change_start, change_end)| {
+                    start <= change_end && change_start <= end
+                })
+            };
+            if !intersects {
+                continue;
+            }
+            let Some(meta) = graph::symbol_meta(archived, symbol_id as u32) else {
+                continue;
+            };
+            if !graph::is_public_symbol(&meta) {
+                continue;
+            }
+            let callers = caller_count(archived, symbol_id);
+            if callers == 0 {
+                continue;
+            }
+            warnings.push(format!(
+                "warning: {}: edit modifies public API symbol '{}' with {callers} caller(s)",
+                file.display, meta.name
+            ));
+        }
     }
 }
 
