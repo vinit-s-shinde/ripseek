@@ -415,6 +415,10 @@ pub struct SetupArgs {
     #[arg(long = "project", conflicts_with = "global")]
     pub project: bool,
 
+    /// Register the ripseek MCP server in supported host JSON configs
+    #[arg(long = "mcp")]
+    pub mcp: bool,
+
     /// Print planned changes without modifying any file
     #[arg(long = "dry-run")]
     pub dry_run: bool,
@@ -1029,6 +1033,7 @@ mod tests {
             Some(Commands::Setup(args)) => {
                 assert!(args.global);
                 assert!(!args.project);
+                assert!(!args.mcp);
                 assert!(args.dry_run);
                 assert!(args.yes);
             }
@@ -1040,8 +1045,28 @@ mod tests {
             Some(Commands::Setup(args)) => {
                 assert!(!args.global);
                 assert!(!args.project);
+                assert!(!args.mcp);
                 assert!(!args.dry_run);
                 assert!(!args.yes);
+            }
+            other => panic!("expected setup command, got {other:?}"),
+        }
+
+        let setup_mcp = Cli::try_parse_from([
+            "ripseek",
+            "setup",
+            "--project",
+            "--mcp",
+            "--dry-run",
+            "--yes",
+        ])
+        .expect("setup mcp args");
+        match setup_mcp.command {
+            Some(Commands::Setup(args)) => {
+                assert!(args.project);
+                assert!(args.mcp);
+                assert!(args.dry_run);
+                assert!(args.yes);
             }
             other => panic!("expected setup command, got {other:?}"),
         }
