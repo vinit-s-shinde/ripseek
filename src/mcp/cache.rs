@@ -132,6 +132,23 @@ impl IndexCache {
     }
 }
 
+impl crate::index::reuse::WarmIndexProvider for IndexCache {
+    fn load_index(&self, root: &Path) -> crate::index::reuse::ProviderIndex {
+        use crate::index::reuse::ProviderIndex;
+        let Ok(canonical) = fs::canonicalize(root) else {
+            return ProviderIndex::NotOwned;
+        };
+        let self_root = fs::canonicalize(&self.root).unwrap_or_else(|_| self.root.clone());
+        if canonical != self_root {
+            return ProviderIndex::NotOwned;
+        }
+        match self.get() {
+            Ok(mapped) => ProviderIndex::Loaded(mapped),
+            Err(_) => ProviderIndex::Unavailable,
+        }
+    }
+}
+
 impl std::fmt::Debug for CachedIndex {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter

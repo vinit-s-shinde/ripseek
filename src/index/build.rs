@@ -25,7 +25,7 @@ use tree_sitter::Parser;
 /// Maximum indexed source file size (2 MiB). Larger files are skipped.
 pub const MAX_INDEX_FILE_BYTES: u64 = 2 * 1024 * 1024;
 
-const HARD_SKIP_DIRS: &[&str] = &[
+pub(crate) const HARD_SKIP_DIRS: &[&str] = &[
     ".git",
     "target",
     "node_modules",
@@ -121,11 +121,11 @@ pub fn validate_root(root: &Path) -> Result<(), String> {
     Ok(())
 }
 
-struct CandidateMeta {
-    path: String,
-    language: LanguageId,
-    size: u64,
-    mtime_ns: u64,
+pub(crate) struct CandidateMeta {
+    pub path: String,
+    pub language: LanguageId,
+    pub size: u64,
+    pub mtime_ns: u64,
 }
 
 struct FileStub {
@@ -267,11 +267,11 @@ struct ReadOutcome {
     reused: bool,
 }
 
-struct ReadSource {
-    source: String,
-    hash: String,
-    size: u64,
-    mtime_ns: u64,
+pub(crate) struct ReadSource {
+    pub source: String,
+    pub hash: String,
+    pub size: u64,
+    pub mtime_ns: u64,
 }
 
 /// Build (or incrementally update) `.ripseek/index.bin` under `root`.
@@ -345,13 +345,7 @@ pub fn build_index(root: &Path, rebuild: bool) -> Result<BuildSummary, String> {
                     let stub = cache
                         .as_ref()
                         .and_then(|cache| cache.stub_for_hash(candidate, &read.hash));
-                    (
-                        stub,
-                        read.hash,
-                        read.size,
-                        read.mtime_ns,
-                        true,
-                    )
+                    (stub, read.hash, read.size, read.mtime_ns, true)
                 } else {
                     let extracted = extract::extract_file(&read.source, candidate.language, parser);
                     let stub = Some(FileStub {
@@ -369,7 +363,7 @@ pub fn build_index(root: &Path, rebuild: bool) -> Result<BuildSummary, String> {
             });
             if show_progress {
                 let done = completed.fetch_add(1, Ordering::Relaxed) + 1;
-                if done % 500 == 0 || done == read_jobs.len() {
+                if done.is_multiple_of(500) || done == read_jobs.len() {
                     eprintln!("ripseek: indexed {done}/{} files", read_jobs.len());
                 }
             }
@@ -649,7 +643,7 @@ fn load_existing_cache(root: &Path) -> Option<ExistingCache> {
     Some(ExistingCache::new(mapped, meta))
 }
 
-fn collect_metadata_candidates(root: &Path) -> Result<Vec<CandidateMeta>, String> {
+pub(crate) fn collect_metadata_candidates(root: &Path) -> Result<Vec<CandidateMeta>, String> {
     let canonical_root = fs::canonicalize(root).ok();
     let mut builder = WalkBuilder::new(root);
     builder
@@ -746,7 +740,7 @@ fn normalize_relative_parts(path: &Path) -> Option<String> {
     }
 }
 
-fn read_text_candidate(path: &Path) -> Option<ReadSource> {
+pub(crate) fn read_text_candidate(path: &Path) -> Option<ReadSource> {
     let file = fs::File::open(path).ok()?;
     let metadata = file.metadata().ok()?;
     if !metadata.is_file() || metadata.len() > MAX_INDEX_FILE_BYTES {
@@ -915,10 +909,7 @@ mod tests {
             meta.files().keys().cloned().collect::<Vec<_>>(),
             vec!["lib.rs".to_string(), "vendor_file.rs".to_string()]
         );
-        assert!(meta.matches_paths(
-            &root,
-            &["lib.rs".to_string(), "vendor_file.rs".to_string()]
-        ));
+        assert!(meta.matches_paths(&root, &["lib.rs".to_string(), "vendor_file.rs".to_string()]));
 
         let second = build_index(&root, false).unwrap();
         assert_eq!(second.files_reused, 2);

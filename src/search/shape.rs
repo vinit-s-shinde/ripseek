@@ -2,8 +2,9 @@
 //! noisy test/mock/generated paths.
 
 use crate::ast::syntax::{enclosing_symbol, extract_symbols_with_parser, LanguageId, Symbol};
+use crate::index::reuse::{self, FreshIndex, WarmIndexProvider};
 use crate::search::searcher::{HitGroup, SearchHit};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use tree_sitter::Parser;
@@ -12,7 +13,118 @@ const MAX_SHAPE_FILE_BYTES: u64 = 2 * 1024 * 1024;
 
 /// Annotate content matches with enclosing symbols and group noisy paths.
 pub fn shape_hits(hits: Vec<SearchHit>) -> Vec<SearchHit> {
-    let mut cache: BTreeMap<PathBuf, Option<Vec<Symbol>>> = BTreeMap::new();
+    shape_hits_internal(hits, BTreeMap::new())
+}
+
+/// Annotate hits, reusing fresh `.ripseek/index.bin` symbol ranges for files
+/// covered by the search roots and falling back to disk parsing otherwise.
+pub(crate) fn shape_hits_with_index(
+    hits: Vec<SearchHit>,
+    search_roots: &[PathBuf],
+    provider: Option<&dyn WarmIndexProvider>,
+) -> Vec<SearchHit> {
+    let mut cache = preload_indexed_symbols(&hits, search_roots, provider);
+    shape_hits_internal(hits, std::mem::take(&mut cache))
+}
+
+fn preload_indexed_symbols(
+    hits: &[SearchHit],
+    search_roots: &[PathBuf],
+    provider: Option<&dyn WarmIndexProvider>,
+) -> BTreeMap<PathBuf, Option<Vec<Symbol>>> {
+    let mut cache = BTreeMap::new();
+    if search_roots.is_empty() {
+        return cache;
+    }
+    let mut indexes = Vec::new();
+    for root in search_roots {
+        let Some(index) = FreshIndex::open(root, provider) else {
+            continue;
+        };
+        let duplicate = indexes.iter().any(|existing: &FreshIndex| {
+            existing.index_root() == index.index_root()
+                && existing.scope_prefix() == index.scope_prefix()
+                && existing.scope_file() == index.scope_file()
+        });
+        if !duplicate {
+            indexes.push(index);
+        }
+    }
+    if indexes.is_empty() {
+        return cache;
+    }
+
+    let mut path_targets: HashMap<PathBuf, (usize, u32)> = HashMap::new();
+    let mut wanted: Vec<HashSet<u32>> = (0..indexes.len()).map(|_| HashSet::new()).collect();
+    for path in reuse::unique_hit_paths(hits) {
+        let Ok(canonical) = fs::canonicalize(&path) else {
+            continue;
+        };
+        for (index_pos, index) in indexes.iter().enumerate() {
+            if let Some(rel) = index.indexed_rel_for_canonical(&canonical) {
+                if let Some(file_id) = index.file_id(&rel) {
+                    wanted[index_pos].insert(file_id);
+                    path_targets.insert(path.clone(), (index_pos, file_id));
+                    break;
+                }
+            }
+        }
+    }
+
+    let mut symbols_by_index: Vec<BTreeMap<u32, Vec<Symbol>>> =
+        (0..indexes.len()).map(|_| BTreeMap::new()).collect();
+    for (index_pos, index) in indexes.iter().enumerate() {
+        if wanted[index_pos].is_empty() {
+            continue;
+        }
+        let archived = index.archived();
+        let mut file_symbols: BTreeMap<u32, Vec<Symbol>> = wanted[index_pos]
+            .iter()
+            .map(|file_id| (*file_id, Vec::new()))
+            .collect();
+        for (ordinal, symbol) in archived.symbols.as_slice().iter().enumerate() {
+            let file_id = symbol.file_id.to_native();
+            if !wanted[index_pos].contains(&file_id) {
+                continue;
+            }
+            let Some(kind) = reuse::static_symbol_kind(symbol.kind.as_str()) else {
+                continue;
+            };
+            let name = if kind == "impl" || symbol.name.as_str().is_empty() {
+                None
+            } else {
+                Some(symbol.name.as_str().to_string())
+            };
+            let start = symbol.start_line.to_native() as usize;
+            let end = symbol.end_line.to_native() as usize;
+            if let Some(list) = file_symbols.get_mut(&file_id) {
+                list.push(reuse::syntax_symbol(
+                    kind,
+                    name,
+                    symbol.signature.as_str().to_string(),
+                    start,
+                    end,
+                    ordinal,
+                ));
+            }
+        }
+        symbols_by_index[index_pos] = file_symbols;
+    }
+
+    for (path, (index_pos, file_id)) in path_targets {
+        let symbols = symbols_by_index[index_pos]
+            .get(&file_id)
+            .cloned()
+            .unwrap_or_default();
+        cache.insert(path, Some(symbols));
+    }
+    cache
+}
+
+fn shape_hits_internal(
+    hits: Vec<SearchHit>,
+    mut cache: BTreeMap<PathBuf, Option<Vec<Symbol>>>,
+) -> Vec<SearchHit> {
     let mut parser = Parser::new();
     let mut shaped = Vec::with_capacity(hits.len());
 

@@ -171,6 +171,14 @@ pub struct SearchOutput {
 /// Run one search request and capture its rendered output and statistics
 /// instead of writing to the process streams.
 pub fn search_text(request: &SearchRequest) -> Result<SearchOutput, String> {
+    search_text_with_provider(request, None)
+}
+
+/// Run one search request, optionally reusing a warm index for `--shape`.
+pub(crate) fn search_text_with_provider(
+    request: &SearchRequest,
+    provider: Option<&dyn crate::index::reuse::WarmIndexProvider>,
+) -> Result<SearchOutput, String> {
     let start = Instant::now();
     let pattern = request.pattern.as_str();
     let mut roots = request.roots.clone();
@@ -273,7 +281,7 @@ pub fn search_text(request: &SearchRequest) -> Result<SearchOutput, String> {
             hits = dedup::dedup_hits(hits);
         }
         if request.shape {
-            hits = shape::shape_hits(hits);
+            hits = shape::shape_hits_with_index(hits, &roots, provider);
         }
 
         let mut buffer = Vec::new();

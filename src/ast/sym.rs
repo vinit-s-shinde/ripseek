@@ -3,14 +3,14 @@
 
 use crate::ast::syntax::{extract_symbols_with_parser, find_symbols_by_name, LanguageId, Symbol};
 use crate::cli::SymArgs;
+use crate::index::build::HARD_SKIP_DIRS;
+use crate::index::reuse::{self, FreshIndex, WarmIndexProvider};
 use ignore::{DirEntry, WalkBuilder};
 use std::fs::File;
 use std::io::{self, BufWriter, Read, Write};
 use std::path::Path;
 use tree_sitter::Parser;
 
-/// Directories that are always skipped, even with custom ignore files.
-const HARD_SKIP_DIRS: &[&str] = &[".git", "target", "node_modules", "build", ".gradle"];
 /// Files larger than this are skipped to keep symbol lookup fast.
 const MAX_SYMBOL_FILE_BYTES: u64 = 2 * 1024 * 1024;
 
@@ -39,6 +39,17 @@ pub fn sym_text(
     json: bool,
     signature_only: bool,
 ) -> Result<String, String> {
+    sym_text_with_provider(root, name, json, signature_only, None)
+}
+
+/// Render symbol matches, optionally reusing a validated `.ripseek/index.bin`.
+pub(crate) fn sym_text_with_provider(
+    root: &Path,
+    name: &str,
+    json: bool,
+    signature_only: bool,
+    provider: Option<&dyn WarmIndexProvider>,
+) -> Result<String, String> {
     let name = name.trim();
     if name.is_empty() {
         return Err("symbol name must not be empty".to_string());
@@ -47,10 +58,71 @@ pub fn sym_text(
         return Err(format!("path does not exist: {}", root.display()));
     }
 
-    let matches = find_matches(root, name)?;
+    let matches = match find_indexed_matches(root, name, signature_only, provider) {
+        Some(matches) => matches,
+        None => find_matches(root, name)?,
+    };
     let mut out = Vec::new();
     write_matches(&matches, json, signature_only, &mut out)?;
     String::from_utf8(out).map_err(|err| format!("sym produced invalid UTF-8 output: {err}"))
+}
+
+fn find_indexed_matches(
+    root: &Path,
+    name: &str,
+    signature_only: bool,
+    provider: Option<&dyn WarmIndexProvider>,
+) -> Option<Vec<SymbolMatch>> {
+    let index = FreshIndex::open(root, provider)?;
+    let archived = index.archived();
+    let files = archived.files.as_slice();
+    let mut matches = Vec::new();
+
+    for symbol in archived.symbols.as_slice() {
+        let kind = symbol.kind.as_str();
+        // `impl` blocks have synthetic names derived from their signature;
+        // never match them as user-requested symbols.
+        if kind == "impl" || symbol.name.as_str() != name {
+            continue;
+        }
+        let file_id = symbol.file_id.to_native() as usize;
+        let file = files.get(file_id)?;
+        let rel = file.path.as_str();
+        if !index.file_in_scope(rel) {
+            continue;
+        }
+        let static_kind = reuse::static_symbol_kind(kind)?;
+        let start = symbol.start_line.to_native() as usize;
+        let end = symbol.end_line.to_native() as usize;
+        let body = if signature_only {
+            String::new()
+        } else {
+            let source = index.read_source(rel)?;
+            reuse::slice_symbol_body(&source, start, end)?
+        };
+        let syntax_symbol = reuse::syntax_symbol(
+            static_kind,
+            Some(symbol.name.as_str().to_string()),
+            symbol.signature.as_str().to_string(),
+            start,
+            end,
+            0,
+        );
+        matches.push(SymbolMatch {
+            path: index.display_path(root, rel),
+            symbol: syntax_symbol,
+            body,
+        });
+    }
+
+    matches.sort_by(|a, b| {
+        a.path
+            .cmp(&b.path)
+            .then_with(|| a.symbol.span.start.cmp(&b.symbol.span.start))
+            .then_with(|| a.symbol.kind.cmp(b.symbol.kind))
+            .then_with(|| a.symbol.name.cmp(&b.symbol.name))
+    });
+    Some(matches)
 }
 
 fn find_matches(root: &Path, name: &str) -> Result<Vec<SymbolMatch>, String> {

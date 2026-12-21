@@ -1,7 +1,8 @@
 //! `ripseek map`: tree-sitter based structural outline of a repository.
 
-use crate::ast::syntax::{extract_symbols_with_parser, LanguageId};
+use crate::ast::syntax::{extract_symbols_with_parser, python_import_name, LanguageId};
 use crate::cli::MapArgs;
+use crate::index::reuse::{self, FreshIndex, WarmIndexProvider};
 use ignore::{DirEntry, ParallelVisitor, ParallelVisitorBuilder, WalkBuilder, WalkState};
 use std::fs;
 use std::io::{self, BufWriter, Read, Write};
@@ -94,12 +95,28 @@ pub(crate) fn map_text_capped(
     max_per_file: usize,
     json: bool,
 ) -> Result<String, String> {
+    map_text_with_provider(root, max_lines, max_filesize, max_per_file, json, None)
+}
+
+/// Render a structural map, optionally reusing a validated
+/// `.ripseek/index.bin` for unchanged source files.
+pub(crate) fn map_text_with_provider(
+    root: &Path,
+    max_lines: usize,
+    max_filesize: u64,
+    max_per_file: usize,
+    json: bool,
+    provider: Option<&dyn WarmIndexProvider>,
+) -> Result<String, String> {
     if !root.exists() {
         return Err(format!("path does not exist: {}", root.display()));
     }
     let max_per_file = if root.is_file() { 0 } else { max_per_file };
 
-    let mut files = collect_files(root, max_filesize)?;
+    let mut files = match collect_indexed_files(root, max_filesize, provider) {
+        Some(files) => files,
+        None => collect_files(root, max_filesize)?,
+    };
     prioritize(&mut files);
 
     let mut out = Vec::new();
@@ -109,6 +126,167 @@ pub(crate) fn map_text_capped(
         render_text(&files, max_lines, max_per_file, &mut out)?;
     }
     String::from_utf8(out).map_err(|err| format!("map produced invalid UTF-8 output: {err}"))
+}
+
+/// Build map entries from a fresh index plus an unsupported-text-file walk.
+/// Returns `None` to request the regular disk/tree-sitter path.
+fn collect_indexed_files(
+    root: &Path,
+    max_filesize: u64,
+    provider: Option<&dyn WarmIndexProvider>,
+) -> Option<Vec<MappedFile>> {
+    if root.is_file() || max_filesize > reuse::MAX_INDEX_BYTES {
+        return None;
+    }
+    let index = FreshIndex::open(root, provider)?;
+    let archived = index.archived();
+    let archived_files = archived.files.as_slice();
+    let mut files: Vec<Option<MappedFile>> = Vec::with_capacity(archived_files.len());
+
+    for file in archived_files {
+        let rel = file.path.as_str();
+        if !index.file_in_scope(rel) {
+            files.push(None);
+            continue;
+        }
+        let candidate = index.candidate(rel)?;
+        if candidate.size > max_filesize {
+            files.push(None);
+            continue;
+        }
+        let archived_language = reuse::language_from_name(file.language.as_str())?;
+        let path_language = LanguageId::from_path(Path::new(rel))?;
+        if archived_language != path_language {
+            return None;
+        }
+        let disk_path = index.disk_path(root, rel);
+        files.push(Some(MappedFile {
+            display: disk_path.display().to_string(),
+            path: disk_path,
+            language: Some(archived_language),
+            text_language: archived_language.name(),
+            line_count: file.line_count.to_native() as usize,
+            symbols: Vec::new(),
+            mtime: candidate.mtime(),
+        }));
+    }
+
+    let mut symbols_by_file: Vec<Vec<Symbol>> =
+        (0..archived_files.len()).map(|_| Vec::new()).collect();
+    for symbol in archived.symbols.as_slice() {
+        let file_id = symbol.file_id.to_native() as usize;
+        if files.get(file_id).and_then(Option::as_ref).is_none() {
+            continue;
+        }
+        let kind = reuse::static_symbol_kind(symbol.kind.as_str())?;
+        let name = if kind == "impl" || symbol.name.as_str().is_empty() {
+            None
+        } else {
+            Some(symbol.name.as_str().to_string())
+        };
+        symbols_by_file[file_id].push(Symbol {
+            kind,
+            line: symbol.start_line.to_native() as usize,
+            name,
+            signature: symbol.signature.as_str().to_string(),
+        });
+    }
+
+    let mut imports_by_file: Vec<Vec<Symbol>> =
+        (0..archived_files.len()).map(|_| Vec::new()).collect();
+    for import in archived.imports.as_slice() {
+        let file_id = import.file_id.to_native() as usize;
+        let Some(file) = files.get(file_id).and_then(Option::as_ref) else {
+            continue;
+        };
+        let is_python = file.language == Some(LanguageId::Python);
+        imports_by_file[file_id].push(Symbol {
+            kind: "import",
+            line: import.line.to_native() as usize,
+            name: if is_python {
+                python_import_name(import.signature.as_str())
+            } else {
+                None
+            },
+            signature: import.signature.as_str().to_string(),
+        });
+    }
+
+    let mut mapped = Vec::with_capacity(archived_files.len());
+    for (file_id, file) in files.into_iter().enumerate() {
+        let Some(mut file) = file else {
+            continue;
+        };
+        merge_imports(
+            &mut file.symbols,
+            &mut symbols_by_file[file_id],
+            &mut imports_by_file[file_id],
+        );
+        mapped.push(file);
+    }
+
+    mapped.extend(collect_unsupported_files(root, max_filesize));
+    Some(mapped)
+}
+
+fn merge_imports(target: &mut Vec<Symbol>, symbols: &mut Vec<Symbol>, imports: &mut Vec<Symbol>) {
+    if imports.is_empty() {
+        *target = std::mem::take(symbols);
+        return;
+    }
+    let symbols = std::mem::take(symbols);
+    let imports = std::mem::take(imports);
+    target.reserve(symbols.len() + imports.len());
+    let mut symbol_iter = symbols.into_iter().peekable();
+    let mut import_iter = imports.into_iter().peekable();
+    loop {
+        match (symbol_iter.peek(), import_iter.peek()) {
+            (Some(symbol), Some(import)) => {
+                // Preserve traversal order for symbols and interleave imports
+                // by source line (imports win ties on the same line).
+                if import.line <= symbol.line {
+                    target.push(import_iter.next().expect("peeked import"));
+                } else {
+                    target.push(symbol_iter.next().expect("peeked symbol"));
+                }
+            }
+            (Some(_), None) => target.push(symbol_iter.next().expect("peeked symbol")),
+            (None, Some(_)) => target.push(import_iter.next().expect("peeked import")),
+            (None, None) => break,
+        }
+    }
+}
+
+fn collect_unsupported_files(root: &Path, max_filesize: u64) -> Vec<MappedFile> {
+    let mut builder = WalkBuilder::new(root);
+    builder
+        .hidden(true)
+        .git_ignore(true)
+        .git_global(true)
+        .git_exclude(true)
+        .ignore(true)
+        .parents(true)
+        .require_git(false)
+        .filter_entry(|entry| !is_hard_skipped_dir(entry));
+
+    let mut files = Vec::new();
+    let mut parser = Parser::new();
+    for entry in builder.build() {
+        let Ok(entry) = entry else {
+            continue;
+        };
+        if !entry.file_type().is_some_and(|ft| ft.is_file()) {
+            continue;
+        }
+        let path = entry.path();
+        if LanguageId::from_path(path).is_some() {
+            continue;
+        }
+        if let Some(mapped) = map_file(path, &mut parser, max_filesize) {
+            files.push(mapped);
+        }
+    }
+    files
 }
 
 fn collect_files(root: &Path, max_filesize: u64) -> Result<Vec<MappedFile>, String> {

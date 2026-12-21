@@ -87,6 +87,7 @@ impl IndexMeta {
 
     /// True when `path` exists with the same size and modification time as
     /// recorded when the index was built.
+    #[cfg(test)]
     pub(crate) fn file_is_fresh(&self, root: &Path, path: &str) -> bool {
         let Some(entry) = self.files.get(path) else {
             return false;
@@ -99,12 +100,11 @@ impl IndexMeta {
 
     /// True when the index file set exactly matches `paths` and every file's
     /// metadata is unchanged.
+    #[cfg(test)]
     pub(crate) fn matches_paths(&self, root: &Path, paths: &[String]) -> bool {
-        self.files.len() == paths.len()
-            && paths.iter().all(|path| self.file_is_fresh(root, path))
+        self.files.len() == paths.len() && paths.iter().all(|path| self.file_is_fresh(root, path))
     }
 
-    #[cfg(test)]
     pub(crate) fn files(&self) -> &BTreeMap<String, IndexedFileMeta> {
         &self.files
     }
@@ -246,10 +246,7 @@ pub fn load_index(path: &Path) -> Result<MappedIndex, StoreError> {
         .metadata()
         .map_err(|err| StoreError::Io(format!("failed to inspect {}: {err}", path.display())))?;
     let file_len = metadata.len();
-    let index_mtime_ns = metadata
-        .modified()
-        .ok()
-        .and_then(system_time_nanos);
+    let index_mtime_ns = metadata.modified().ok().and_then(system_time_nanos);
     if file_len < HEADER_LEN as u64 {
         return Err(StoreError::Truncated {
             actual: file_len,
@@ -320,8 +317,9 @@ pub(crate) fn save_index_sidecars(
     files: BTreeMap<String, IndexedFileMeta>,
 ) -> Result<(), StoreError> {
     let index_file = index_path(root);
-    let metadata = fs::metadata(&index_file)
-        .map_err(|err| StoreError::Io(format!("failed to inspect {}: {err}", index_file.display())))?;
+    let metadata = fs::metadata(&index_file).map_err(|err| {
+        StoreError::Io(format!("failed to inspect {}: {err}", index_file.display()))
+    })?;
     let mtime_ns = metadata
         .modified()
         .ok()
@@ -373,6 +371,7 @@ pub(crate) fn system_time_nanos(time: SystemTime) -> Option<u64> {
 }
 
 /// Current `(size, mtime_ns)` fingerprint for a regular file.
+#[cfg(test)]
 pub(crate) fn file_stamp(path: &Path) -> Option<(u64, u64)> {
     let metadata = fs::metadata(path).ok()?;
     if !metadata.is_file() {
@@ -714,11 +713,7 @@ mod tests {
             "src/lib.rs".to_string(),
             IndexedFileMeta {
                 size: mem.len(),
-                mtime_ns: mem
-                    .modified()
-                    .ok()
-                    .and_then(system_time_nanos)
-                    .unwrap(),
+                mtime_ns: mem.modified().ok().and_then(system_time_nanos).unwrap(),
                 hash: "b".repeat(64),
             },
         );

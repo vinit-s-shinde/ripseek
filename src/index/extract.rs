@@ -123,22 +123,8 @@ pub fn extract_file(source: &str, language: LanguageId, parser: &mut Parser) -> 
         symbol.raw_calls.sort();
         symbol.raw_calls.dedup();
     }
-    extracted.symbols.sort_by(|left, right| {
-        (
-            left.start_line,
-            left.end_line,
-            left.kind.as_str(),
-            left.name.as_str(),
-            left.signature.as_str(),
-        )
-            .cmp(&(
-                right.start_line,
-                right.end_line,
-                right.kind.as_str(),
-                right.name.as_str(),
-                right.signature.as_str(),
-            ))
-    });
+    // Keep declaration traversal order so indexed stubs preserve the same
+    // pre-order symbol sequence as tree-sitter map/sym output.
     extracted.imports.sort_by(|left, right| {
         (left.line, left.signature.as_str()).cmp(&(right.line, right.signature.as_str()))
     });
