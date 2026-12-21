@@ -4,6 +4,8 @@
 
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
 
+mcp-name: io.github.vinit-s-shinde/ripseek
+
 **`rip` + `seek`**: `rip` stands for `ripgrep`-class multi-core Rust speed; `seek` stands for precision file, symbol, and Tree-sitter AST node lookup and structural editing.
 
 `ripseek` is a fast, ignore-aware CLI searcher and coding toolkit (`search`, `index`, `impact`, `pack`, `map`, `read`, `edit`, `undo`, `memory`, `err`, `sym`, `report`, `diff`, `blame`) written in Rust. It pairs parallel directory traversal with agent-first output — compact trimmed lines, file lists, per-file counts, and JSONL — plus the flags developers and AI agents actually reach for: token budgets, minified-line truncation, symbol outlines, optional enclosing-symbol shaping and near-duplicate collapsing, language presets, globs, context, hidden-file overrides, deterministic sorting, per-file match limits, and scan statistics. Subcommands (`index`, `impact`, `pack`, `map`, `read`, `edit`, `undo`, `memory`, `err`, `sym`, `report`, `diff`, `blame`, `serve`) add an incremental memory-mapped call-graph index, blast-radius and API/schema contract analysis, token-budgeted context packing, parallel Tree-sitter structure outlines, batch line-addressed reads with hash-based delta stubs, validated atomic edits with automatic undo checkpoints and opt-in quality hooks, scoped repository facts, condensed build/compiler errors, exact symbol extraction, redacted bug-report drafts, compact git diff/blame context, and a warm native MCP stdio server (`ripseek serve --mcp`), and `ripseek setup` safely wires the instructions into installed AI coding agents.
