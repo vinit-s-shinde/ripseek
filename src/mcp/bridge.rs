@@ -4,6 +4,7 @@
 
 use rayon::ThreadPool;
 use rmcp::model::ErrorData as McpError;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 /// Moves CPU-bound work from a Tokio runtime onto a dedicated rayon pool.
@@ -13,18 +14,58 @@ use std::sync::Arc;
 /// executor back to protocol I/O while the closure runs on rayon.
 pub struct CpuBridge {
     pool: Arc<ThreadPool>,
+    prewarm_started: Arc<AtomicBool>,
+    prewarm_done: Arc<AtomicBool>,
 }
 
 impl CpuBridge {
     /// Build a bridge with the default rayon pool size (logical CPUs).
+    ///
+    /// Worker warm-up starts immediately on a background OS thread so the
+    /// first tool call does not pay thread-creation latency. The first call
+    /// still works while warm-up is in flight.
     pub fn new() -> Result<Self, String> {
         let pool = rayon::ThreadPoolBuilder::new()
             .thread_name(|id| format!("ripseek-mcp-cpu-{id}"))
             .build()
             .map_err(|err| format!("failed to build CPU thread pool: {err}"))?;
-        Ok(Self {
+        let bridge = Self {
             pool: Arc::new(pool),
-        })
+            prewarm_started: Arc::new(AtomicBool::new(false)),
+            prewarm_done: Arc::new(AtomicBool::new(false)),
+        };
+        bridge.prewarm_async();
+        Ok(bridge)
+    }
+
+    /// Start touching every worker thread in the background (idempotent).
+    pub fn prewarm_async(&self) {
+        if self.prewarm_started.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let pool = Arc::clone(&self.pool);
+        let started = Arc::clone(&self.prewarm_started);
+        let done = Arc::clone(&self.prewarm_done);
+        let spawned = std::thread::Builder::new()
+            .name("ripseek-mcp-prewarm".to_string())
+            .spawn(move || {
+                pool.broadcast(|_| {});
+                done.store(true, Ordering::Release);
+            });
+        if spawned.is_err() {
+            started.store(false, Ordering::Release);
+        }
+    }
+
+    /// True once the background pre-warm pass has completed.
+    pub fn is_prewarmed(&self) -> bool {
+        self.prewarm_done.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    fn prewarm_blocking(&self) {
+        self.pool.broadcast(|_| {});
+        self.prewarm_done.store(true, Ordering::Release);
     }
 
     /// Run `work` on the rayon pool and await its result.
@@ -83,5 +124,32 @@ mod tests {
             "tokio timer stalled for {elapsed:?} while rayon work slept"
         );
         assert_eq!(worker.await.expect("join"), "done");
+    }
+
+    #[test]
+    fn prewarm_marks_bridge_ready_and_is_idempotent() {
+        let bridge = CpuBridge::new().expect("bridge");
+        // Calling prewarm again must not spawn duplicate pre-warm passes.
+        bridge.prewarm_async();
+        bridge.prewarm_async();
+        bridge.prewarm_blocking();
+        assert!(bridge.is_prewarmed());
+        let value = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime")
+            .block_on(bridge.run(|| 7usize))
+            .expect("bridge result");
+        assert_eq!(value, 7);
+    }
+
+    #[test]
+    fn background_prewarm_completes_without_blocking_or_manual_touch() {
+        let bridge = CpuBridge::new().expect("bridge");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !bridge.is_prewarmed() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(bridge.is_prewarmed(), "background pre-warm did not finish");
     }
 }

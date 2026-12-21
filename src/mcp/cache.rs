@@ -85,6 +85,14 @@ impl IndexCache {
         self.load_and_cache()
     }
 
+    /// Return the cached mapping only when it is already warm and still
+    /// matches the on-disk index stamp, without loading anything.
+    pub fn get_warm(&self) -> Option<Arc<MappedIndex>> {
+        let entry = self.entry.read().unwrap_or_else(PoisonError::into_inner);
+        let cached = entry.as_ref()?;
+        (self.current_stamp() == Some(cached.stamp)).then(|| Arc::clone(&cached.index))
+    }
+
     fn current_stamp(&self) -> Option<FileStamp> {
         fs::metadata(&self.path)
             .ok()

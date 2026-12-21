@@ -20,6 +20,7 @@ use crate::cli::{
     ReadArgs, ReportArgs, UndoArgs,
 };
 use crate::index::impact::{self, ImpactOptions};
+use crate::index::store::MappedIndex;
 use crate::index::{self, pack};
 use crate::tools::{edit, git, memory, read, report, undo};
 use crate::SearchRequest;
@@ -65,6 +66,14 @@ impl RipseekServer {
         match self.bridge.run(work).await? {
             Ok(output) => Ok(CallToolResult::success(vec![ContentBlock::text(output)])),
             Err(message) => Ok(CallToolResult::error(vec![ContentBlock::text(message)])),
+        }
+    }
+
+    /// Map an inline tool result to the MCP success/error shape.
+    fn inline_result(result: Result<String, String>) -> CallToolResult {
+        match result {
+            Ok(output) => CallToolResult::success(vec![ContentBlock::text(output)]),
+            Err(message) => CallToolResult::error(vec![ContentBlock::text(message)]),
         }
     }
 }
@@ -148,6 +157,14 @@ impl RipseekServer {
         Parameters(params): Parameters<SymParams>,
     ) -> Result<CallToolResult, McpError> {
         let workspace = Arc::clone(&self.workspace);
+        if let Some(raw) = params.path.as_deref() {
+            if let Ok(resolved) = workspace.resolve(raw) {
+                if Path::new(&resolved).is_file() {
+                    let result = sym_impl(&workspace, params);
+                    return Ok(Self::inline_result(result));
+                }
+            }
+        }
         self.run_cpu(move || sym_impl(&workspace, params)).await
     }
 
@@ -189,6 +206,10 @@ impl RipseekServer {
     ) -> Result<CallToolResult, McpError> {
         let workspace = Arc::clone(&self.workspace);
         let cache = Arc::clone(&self.cache);
+        if let Some(mapped) = cache.get_warm() {
+            let result = impact_with_mapped(&workspace, &mapped, params);
+            return Ok(Self::inline_result(result));
+        }
         self.run_cpu(move || impact_impl(&workspace, &cache, params))
             .await
     }
@@ -294,7 +315,8 @@ impl RipseekServer {
         Parameters(params): Parameters<MemoryParams>,
     ) -> Result<CallToolResult, McpError> {
         let workspace = Arc::clone(&self.workspace);
-        self.run_cpu(move || memory_impl(&workspace, params)).await
+        let result = memory_impl(&workspace, params);
+        Ok(Self::inline_result(result))
     }
 
     /// Generate a safe, redacted bug report draft.
@@ -313,7 +335,8 @@ impl RipseekServer {
         &self,
         Parameters(params): Parameters<ReportParams>,
     ) -> Result<CallToolResult, McpError> {
-        self.run_cpu(move || report_impl(params)).await
+        let result = report_impl(params);
+        Ok(Self::inline_result(result))
     }
 
     /// List, preview, or restore an edit checkpoint.
@@ -547,21 +570,46 @@ fn impact_impl(
     cache: &IndexCache,
     params: ImpactParams,
 ) -> Result<String, String> {
+    let options = impact_options(workspace, &params)?;
+    let mapped = cache.get()?;
+    render_impact(&mapped, &params.symbol, options, params.json)
+}
+
+fn impact_with_mapped(
+    workspace: &Workspace,
+    mapped: &MappedIndex,
+    params: ImpactParams,
+) -> Result<String, String> {
+    let options = impact_options(workspace, &params)?;
+    render_impact(mapped, &params.symbol, options, params.json)
+}
+
+fn impact_options(
+    workspace: &Workspace,
+    params: &ImpactParams,
+) -> Result<ImpactOptions, String> {
     params.validate()?;
     let file = match params.file.as_deref() {
         Some(raw) => Some(workspace.resolve(raw)?),
         None => None,
     };
-    let mapped = cache.get()?;
-    let archived = mapped.archived_validated();
-    let options = ImpactOptions {
+    Ok(ImpactOptions {
         file,
         depth: params.depth,
         time: params.time,
         epsilon: params.epsilon,
-    };
-    let report = impact::analyze_impact_named(archived, &params.symbol, &options)?;
-    Ok(impact::render_report(&report, params.json))
+    })
+}
+
+fn render_impact(
+    mapped: &MappedIndex,
+    symbol: &str,
+    options: ImpactOptions,
+    json: bool,
+) -> Result<String, String> {
+    let archived = mapped.archived_validated();
+    let report = impact::analyze_impact_named(archived, symbol, &options)?;
+    Ok(impact::render_report(&report, json))
 }
 
 fn pack_impl(
