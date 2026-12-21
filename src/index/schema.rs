@@ -848,10 +848,7 @@ mod tests {
         for index in 0..33 {
             files.push(file(&format!("src/other{index}.rs"), 10));
         }
-        let mut symbols = vec![
-            symbol(0, 0, "get", 1, 2),
-            symbol(1, 0, "main", 3, 6),
-        ];
+        let mut symbols = vec![symbol(0, 0, "get", 1, 2), symbol(1, 0, "main", 3, 6)];
         for index in 0..33 {
             symbols.push(symbol(index + 2, index + 1, "get", 1, 2));
         }

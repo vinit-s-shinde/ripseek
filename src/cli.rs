@@ -973,14 +973,8 @@ mod tests {
             Some(Commands::Map(args)) => assert_eq!(args.max_per_file, 5),
             other => panic!("expected map command, got {other:?}"),
         }
-        let aliased = Cli::try_parse_from([
-            "ripseek",
-            "map",
-            ".",
-            "--max-symbols-per-file",
-            "7",
-        ])
-        .expect("max-symbols-per-file alias");
+        let aliased = Cli::try_parse_from(["ripseek", "map", ".", "--max-symbols-per-file", "7"])
+            .expect("max-symbols-per-file alias");
         match aliased.command {
             Some(Commands::Map(args)) => assert_eq!(args.max_per_file, 7),
             other => panic!("expected map command, got {other:?}"),
