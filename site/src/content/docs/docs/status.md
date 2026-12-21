@@ -3,9 +3,9 @@ title: Project Status & Roadmap
 description: Current ripseek status — verified features including the warm MCP server, test and security posture, measured Windows benchmarks, pending macOS/Linux CI rows, known limitations, and roadmap.
 ---
 
-**Latest published release:** v1.1.0 (2026-12-20) — Warm MCP server, call-graph index, blast-radius/context packing, symbol/git helpers, undo checkpoints, hooks, scoped facts, and safe bug-report drafts.
+**Latest published release:** v1.1.1 (2026-12-21) — Index reuse, MCP cold-start prewarm, bounded edge fanout, `map --max-per-file`, `setup --mcp`, and Official MCP Registry (`io.github.vinit-s-shinde/ripseek`).
 
-**Status page updated:** 2026-12-20.
+**Status page updated:** 2026-12-21.
 
 `ripseek` is usable today on Windows, macOS, and Linux from a release binary or Cargo build. The core search engine, the full subcommand set (including `index`, `impact`, `pack`, `map`, `read`, `edit`, `undo`, `memory`, `err`, `sym`, `report`, `diff`, `blame`, `setup`, and `serve --mcp`), the test suite, the security checks, and the documentation site are in place. The main open verification item is cross-platform benchmark measurement: Windows has a full mixed-corpus run, while macOS and Linux rows stay explicitly pending until the benchmark workflow runs.
 
@@ -20,8 +20,8 @@ description: Current ripseek status — verified features including the warm MCP
 | `ripseek index` / `impact` / `pack` | Stable | Validated incremental `rkyv`/`mmap` index, blast-radius and contract analysis, `hk-relax` diffusion, token-budgeted context packing |
 | `ripseek err` / `report` / `diff` / `blame` | Stable | Command wrapper with condensed errors, redacted bug-report drafts, and compact read-only git diff/blame |
 | `ripseek memory` / `setup` / hooks | Stable | Scoped repository facts, managed AI-agent instruction setup, and opt-in `.ripseek/hooks.json` pre/post edit hooks |
-| `ripseek serve --mcp` | Implemented on main | Warm `stdio` MCP server with 13 typed tools, confined workspace paths, tool-level error split, and lazy validated index cache |
-| Tests | Passing | 170 unit tests + 129 integration tests (including 6 MCP `stdio` tests); `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test --all-targets` clean |
+| `ripseek serve --mcp` | Stable | Warm `stdio` MCP server (published on Official MCP Registry as `io.github.vinit-s-shinde/ripseek`) with 13 typed tools, pre-warmed CPU bridge, inline fast paths, confined paths, and shared lazy index cache |
+| Tests | Passing | 180+ unit tests + 140+ integration tests (including `setup_tests`, `index_reuse_tests`, and MCP `stdio` tests); `cargo fmt --check`, `cargo clippy --all-targets --all-features -- -D warnings`, `cargo test --all-features` clean |
 | Benchmarks | Partial coverage | Mixed-corpus Windows run published; macOS and Linux pending the 3-OS GitHub Actions workflow |
 | Documentation | Built & verified | Astro + Starlight docs site build with guides, reference, benchmarks, and release pages |
 | Security checks | Configured in CI | Weekly `cargo audit`, strict Clippy, and static scan (no network/build scripts, `unsafe` allowlist including reviewed `rkyv::access_unchecked`, `tokio` restricted to `src/mcp/`, Trojan Source, secrets); local fmt/Clippy/tests pass |

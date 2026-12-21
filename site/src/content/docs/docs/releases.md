@@ -1,20 +1,32 @@
 ---
 title: Releases & Changelog
-description: ripseek v1.1.0, v1.0.1, v1.0.0, and v0.1.0 release notes, how tagged releases are built and published, and how to upgrade safely.
+description: ripseek v1.1.1, v1.1.0, v1.0.1, v1.0.0, and v0.1.0 release notes, how tagged releases are built and published, and how to upgrade safely.
 ---
 
 `ripseek` uses semantic-style version numbers. Release metadata is maintained in `site/src/data/releases.ts`, which drives the [releases overview](/releases/) and per-release pages. This page summarizes those releases and explains how a version is shipped.
 
-## Latest release: v1.1.0 (`main` branch)
+## Latest release: v1.1.1 (`master` branch)
 
-The current `main` branch is released as **v1.1.0**, published as a GitHub Release tag:
+The current `master` branch is released as **v1.1.1** across GitHub Releases, `crates.io`, and the Official MCP Registry (`io.github.vinit-s-shinde/ripseek`):
 
 | Version | Date | Theme | Release page |
 | --- | --- | --- | --- |
+| **v1.1.1** | 2026-12-21 | Index reuse, MCP prewarm, balanced maps & `setup --mcp` | [/releases/v1-1-1/](/releases/v1-1-1/) |
 | **v1.1.0** | 2026-12-20 | Warm MCP server, call-graph index & safe edits | [/releases/v1-1-0/](/releases/v1-1-0/) |
 | **v1.0.1** | 2026-12-17 | AI agent auto-setup & zero-build installers | [/releases/v1-0-1/](/releases/v1-0-1/) |
 | v1.0.0 | 2026-12-16 | 5-in-1 AI coding toolkit | [/releases/v1-0-0/](/releases/v1-0-0/) |
 | v0.1.0 | 2026-12-14 | Multi-core search & benchmarks | [/releases/v0-1-0/](/releases/v0-1-0/) |
+
+## v1.1.1 — Index Reuse, MCP Prewarm, Balanced Maps & `setup --mcp`
+
+Released 2026-12-21. Delivers PR #22 performance, UX, and safety upgrades plus the Official MCP Registry listing:
+
+- **Automatic index reuse (#16):** `sym`, `map`, `search --shape`, and `edit` automatically reuse a fresh `.ripseek/index.bin` (including the shared MCP warm cache) and silently fall back to disk parsing when missing, stale, or corrupt. `edit` emits a non-blocking warning when modifying a public API symbol with callers.
+- **Faster, leaner indexing (#20):** Caps cross-file edge fanout for high-fanout generic names (`MAX_CROSS_FILE_FANOUT = 32`, keeping same-file and imported-file edges linked), parallelizes builds with `rayon` and per-worker parsers, writes best-effort `index.stamp` and `index.meta` sidecars for metadata-first freshness checks, expands hard-skip directories, and prints TTY-only progress.
+- **MCP cold-start fix (#18):** Pre-warms the `rayon` CPU bridge in the background on startup and routes tiny MCP calls (`memory`, `report`, single-file `sym`, warm `impact`) inline.
+- **Balanced `map` outlines (#21):** Added `--max-per-file <N>` (alias `--max-symbols-per-file`, default `0` = unlimited; exposed over MCP as `map.max_per_file`). Text mode adds `... (+M more)` when truncated, JSON adds `symbols_total`/`symbols_omitted`, and single-file maps stay unlimited.
+- **Opt-in MCP setup (#17):** Added `ripseek setup --mcp` to safely register `serve --mcp` in `.mcp.json`, existing `opencode.json`, and existing global Claude Code / OpenCode configs while preserving unrelated keys and skipping malformed JSON.
+- **Official MCP Registry:** Added `server.json` and the visible `mcp-name: io.github.vinit-s-shinde/ripseek` ownership marker in `README.md`, published as `io.github.vinit-s-shinde/ripseek@1.1.1`.
 
 ## v1.1.0 — Warm MCP Server, Call-Graph Index & Safe Edits
 

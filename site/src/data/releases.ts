@@ -10,6 +10,23 @@ export interface ReleaseItem {
 
 export const releasesData: ReleaseItem[] = [
 	{
+		slug: 'v1-1-1',
+		version: 'v1.1.1',
+		date: '2026-12-21',
+		title: 'ripseek v1.1.1 — Index Reuse, MCP Prewarm, Balanced Maps & setup --mcp',
+		description:
+			'Reuses fresh .ripseek/index.bin indexes automatically in sym, map, search --shape, and edit; caps cross-file edge fanout; eliminates MCP first-call cold start; adds map --max-per-file and setup --mcp; and publishes to the Official MCP Registry.',
+		highlights: [
+			'Automatic index reuse in sym, map, search --shape, and edit (with non-blocking public-API caller warnings)',
+			'Bounded cross-file edge fanout (MAX_CROSS_FILE_FANOUT = 32), parallel rayon indexing, and index.stamp/index.meta sidecars',
+			'MCP CPU-bridge prewarm + inline fast paths for tiny calls (eliminates ~2.7 s cold first tool call)',
+			'map --max-per-file <N> / --max-symbols-per-file for balanced outlines across large repos',
+			'setup --mcp opt-in MCP host config registration (.mcp.json, OpenCode, Claude Code)',
+			'Published to crates.io and Official MCP Registry (io.github.vinit-s-shinde/ripseek)',
+		],
+		content: `## What's New in v1.1.1\n\n- **Automatic Index Reuse (#16):** sym, map, search --shape, and edit now reuse a fresh .ripseek/index.bin (including the shared MCP warm cache) with silent fallback to disk when missing, stale, or corrupt. edit also prints a non-blocking warning when a change intersects a public API symbol with callers.\n- **Faster, Leaner Indexing (#20):** Caps cross-file edge fanout for high-fanout generic names (MAX_CROSS_FILE_FANOUT = 32; same-file and imported-file edges remain linked), parallelizes builds with rayon and per-worker parsers, adds best-effort .ripseek/index.stamp and .ripseek/index.meta sidecars for metadata-first freshness checks, expands hard-skip directories, and adds TTY-only progress.\n- **MCP Cold-Start Fix (#18):** Pre-warms the rayon CPU bridge asynchronously on startup and routes tiny MCP calls (memory, report, single-file sym, warm impact) inline.\n- **Balanced Outlines (#21):** Added map --max-per-file <N> (alias --max-symbols-per-file, default 0 = unlimited; exposed over MCP as map.max_per_file). Text mode prints ... (+M more) when truncated, JSON adds symbols_total and symbols_omitted, and single-file mapping remains unlimited.\n- **Opt-In MCP Setup (#17):** Added ripseek setup --mcp to safely register serve --mcp in .mcp.json, existing opencode.json, and existing global Claude Code / OpenCode configs while preserving unrelated keys and skipping malformed JSON.\n- **Official MCP Registry:** Added server.json and visible mcp-name: io.github.vinit-s-shinde/ripseek marker in README.md.\n`,
+	},
+	{
 		slug: 'v1-1-0',
 		version: 'v1.1.0',
 		date: '2026-12-20',
