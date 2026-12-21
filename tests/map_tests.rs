@@ -355,3 +355,72 @@ fn map_hard_skips_directories_case_insensitively() {
         "hard-skipped directories leaked into map: {paths:?}"
     );
 }
+
+#[test]
+fn map_caps_symbols_per_file_and_keeps_single_file_unlimited() {
+    let dir = TestDir::new();
+    let mut big = String::new();
+    for index in 0..8 {
+        big.push_str(&format!("pub fn big_{index}() {{}}\n"));
+    }
+    dir.write("src/big.rs", big);
+    let mut medium = String::new();
+    for index in 0..4 {
+        medium.push_str(&format!("pub fn medium_{index}() {{}}\n"));
+    }
+    dir.write("src/medium.rs", medium);
+    dir.write("src/small.rs", "pub fn small() {}\n");
+
+    let text = ripseek(dir.path(), &["map", ".", "--max-lines", "10", "--max-per-file", "2"]);
+    assert!(text.status.success(), "{}", stderr(&text));
+    let text_out = stdout(&text);
+    assert!(text_out.contains("big.rs (8 symbols)"), "{text_out}");
+    assert!(text_out.contains("  ... (+6 more)"), "{text_out}");
+    assert!(text_out.contains("medium.rs (4 symbols)"), "{text_out}");
+    assert!(text_out.contains("  ... (+2 more)"), "{text_out}");
+    assert!(text_out.contains("small.rs (1 symbols)"), "{text_out}");
+    assert!(text_out.lines().count() <= 10, "{text_out}");
+
+    let alias = ripseek(dir.path(), &["map", ".", "--max-symbols-per-file", "1"]);
+    assert!(alias.status.success(), "{}", stderr(&alias));
+    let alias_out = stdout(&alias);
+    assert!(alias_out.contains("  ... (+7 more)"), "{alias_out}");
+    assert!(alias_out.contains("small.rs (1 symbols)"), "{alias_out}");
+
+    let unlimited = ripseek(dir.path(), &["map", ".", "--max-per-file", "0"]);
+    assert!(unlimited.status.success(), "{}", stderr(&unlimited));
+    let unlimited_out = stdout(&unlimited);
+    assert!(!unlimited_out.contains("more)"), "{unlimited_out}");
+    assert!(unlimited_out.contains("pub fn big_7()"), "{unlimited_out}");
+
+    let json = ripseek(dir.path(), &["map", ".", "--json", "--max-per-file", "2"]);
+    assert!(json.status.success(), "{}", stderr(&json));
+    let records = json_lines(&json);
+    let big_record = records
+        .iter()
+        .find(|record| record["path"].as_str().unwrap_or_default().ends_with("big.rs"))
+        .expect("big.rs record");
+    assert_eq!(big_record["symbols"].as_array().unwrap().len(), 2);
+    assert_eq!(big_record["symbols_total"], 8);
+    assert_eq!(big_record["symbols_omitted"], 6);
+    let small_record = records
+        .iter()
+        .find(|record| record["path"].as_str().unwrap_or_default().ends_with("small.rs"))
+        .expect("small.rs record");
+    assert_eq!(small_record["symbols"].as_array().unwrap().len(), 1);
+    assert!(small_record.get("symbols_total").is_none(), "{small_record}");
+    assert!(small_record.get("symbols_omitted").is_none(), "{small_record}");
+
+    let single_text = ripseek(dir.path(), &["map", "src/big.rs", "--max-per-file", "2"]);
+    assert!(single_text.status.success(), "{}", stderr(&single_text));
+    let single_out = stdout(&single_text);
+    assert!(single_out.contains("big.rs (8 symbols)"), "{single_out}");
+    assert!(!single_out.contains("more)"), "{single_out}");
+    assert!(single_out.contains("pub fn big_7()"), "{single_out}");
+
+    let single_json = ripseek(dir.path(), &["map", "src/big.rs", "--json", "--max-per-file", "2"]);
+    assert!(single_json.status.success(), "{}", stderr(&single_json));
+    let single_records = json_lines(&single_json);
+    assert_eq!(single_records[0]["symbols"].as_array().unwrap().len(), 8);
+    assert!(single_records[0].get("symbols_total").is_none());
+}

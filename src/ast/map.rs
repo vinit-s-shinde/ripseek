@@ -11,7 +11,20 @@ use std::time::SystemTime;
 use tree_sitter::Parser;
 
 /// Directories that are always skipped by `map`, even with custom ignore files.
-const HARD_SKIP_DIRS: &[&str] = &[".git", "target", "node_modules", "build", ".gradle"];
+const HARD_SKIP_DIRS: &[&str] = &[
+    ".git",
+    "target",
+    "node_modules",
+    "build",
+    ".gradle",
+    ".ripseek",
+    "dist",
+    ".next",
+    "venv",
+    ".venv",
+    "__pycache__",
+    "vendor",
+];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Symbol {
@@ -45,7 +58,13 @@ struct MappedFile {
 
 /// Entry point for `ripseek map`.
 pub fn run(args: MapArgs) -> Result<(), String> {
-    let rendered = map_text(&args.path, args.max_lines, args.max_filesize, args.json)?;
+    let rendered = map_text_capped(
+        &args.path,
+        args.max_lines,
+        args.max_filesize,
+        args.max_per_file,
+        args.json,
+    )?;
     let stdout = io::stdout();
     let mut out = BufWriter::new(stdout.lock());
     out.write_all(rendered.as_bytes())
@@ -61,18 +80,33 @@ pub fn map_text(
     max_filesize: u64,
     json: bool,
 ) -> Result<String, String> {
+    map_text_capped(root, max_lines, max_filesize, 0, json)
+}
+
+/// Render a structural map with an optional per-file symbol cap.
+///
+/// A zero cap means unlimited. Direct single-file mapping ignores the cap so
+/// explicit requests for one file always show its complete outline.
+pub(crate) fn map_text_capped(
+    root: &Path,
+    max_lines: usize,
+    max_filesize: u64,
+    max_per_file: usize,
+    json: bool,
+) -> Result<String, String> {
     if !root.exists() {
         return Err(format!("path does not exist: {}", root.display()));
     }
+    let max_per_file = if root.is_file() { 0 } else { max_per_file };
 
     let mut files = collect_files(root, max_filesize)?;
     prioritize(&mut files);
 
     let mut out = Vec::new();
     if json {
-        render_json(&files, max_lines, &mut out)?;
+        render_json(&files, max_lines, max_per_file, &mut out)?;
     } else {
-        render_text(&files, max_lines, &mut out)?;
+        render_text(&files, max_lines, max_per_file, &mut out)?;
     }
     String::from_utf8(out).map_err(|err| format!("map produced invalid UTF-8 output: {err}"))
 }
@@ -250,6 +284,7 @@ fn prioritize(files: &mut [MappedFile]) {
 fn render_text<W: Write>(
     files: &[MappedFile],
     max_lines: usize,
+    max_per_file: usize,
     out: &mut W,
 ) -> Result<(), String> {
     let mut used = 0usize;
@@ -267,11 +302,20 @@ fn render_text<W: Write>(
         writeln!(out, "{} ({} symbols)", file.display, file.symbols.len())
             .map_err(|err| format!("failed to write output: {err}"))?;
         used += 1;
-        for symbol in &file.symbols {
+        let limit = per_file_limit(file.symbols.len(), max_per_file);
+        let mut shown = 0usize;
+        for symbol in &file.symbols[..limit] {
             if used >= max_lines {
                 break;
             }
             writeln!(out, "  {} | {}", symbol.line, symbol.signature)
+                .map_err(|err| format!("failed to write output: {err}"))?;
+            used += 1;
+            shown += 1;
+        }
+        let omitted = file.symbols.len() - shown;
+        if max_per_file > 0 && omitted > 0 && used < max_lines {
+            writeln!(out, "  ... (+{omitted} more)")
                 .map_err(|err| format!("failed to write output: {err}"))?;
             used += 1;
         }
@@ -282,11 +326,13 @@ fn render_text<W: Write>(
 fn render_json<W: Write>(
     files: &[MappedFile],
     max_lines: usize,
+    max_per_file: usize,
     out: &mut W,
 ) -> Result<(), String> {
     for file in files.iter().take(max_lines) {
-        let symbols: Vec<serde_json::Value> = file
-            .symbols
+        let limit = per_file_limit(file.symbols.len(), max_per_file);
+        let omitted = file.symbols.len() - limit;
+        let symbols: Vec<serde_json::Value> = file.symbols[..limit]
             .iter()
             .map(|symbol| {
                 let mut object = serde_json::Map::new();
@@ -304,7 +350,7 @@ fn render_json<W: Write>(
             .language
             .map(LanguageId::name)
             .unwrap_or(file.text_language);
-        let record = serde_json::json!({
+        let mut record = serde_json::json!({
             "type": "file",
             "path": file.path.display().to_string(),
             "language": language,
@@ -312,9 +358,21 @@ fn render_json<W: Write>(
             "supported": file.language.is_some(),
             "symbols": symbols,
         });
+        if max_per_file > 0 && omitted > 0 {
+            record["symbols_total"] = file.symbols.len().into();
+            record["symbols_omitted"] = omitted.into();
+        }
         writeln!(out, "{record}").map_err(|err| format!("failed to write output: {err}"))?;
     }
     Ok(())
+}
+
+fn per_file_limit(total: usize, max_per_file: usize) -> usize {
+    if max_per_file == 0 {
+        total
+    } else {
+        total.min(max_per_file)
+    }
 }
 
 /// Map file paths to symbols for tests and callers that want the structured

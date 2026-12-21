@@ -484,10 +484,11 @@ fn map_impl(workspace: &Workspace, params: MapParams) -> Result<String, String> 
         Some(raw) => workspace.resolve(raw)?,
         None => ".".to_string(),
     };
-    map::map_text(
+    map::map_text_capped(
         Path::new(&path),
         params.max_lines,
         params.max_filesize,
+        params.max_per_file,
         params.json,
     )
 }
