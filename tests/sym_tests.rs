@@ -199,6 +199,30 @@ fn sym_signature_only_omits_bodies_and_supports_direct_files() {
 }
 
 #[test]
+fn sym_parallel_walk_returns_sorted_deterministic_matches() {
+    let dir = TestDir::new();
+    for index in 0..24 {
+        dir.write(
+            &format!("src/mod{index:02}/file.rs"),
+            &format!("pub fn target() {{ let value = {index}; }}\n"),
+        );
+    }
+
+    let first = ripseek(dir.path(), &["sym", "target", ".", "--json"]);
+    assert!(first.status.success(), "stderr: {}", stderr(&first));
+    let second = ripseek(dir.path(), &["sym", "target", ".", "--json"]);
+    assert!(second.status.success(), "stderr: {}", stderr(&second));
+    assert_eq!(stdout(&first), stdout(&second));
+
+    let records = json_lines(&first);
+    assert_eq!(records.len(), 24, "{records:?}");
+    let paths: Vec<String> = records.iter().map(normalized_path).collect();
+    let mut sorted = paths.clone();
+    sorted.sort();
+    assert_eq!(paths, sorted, "matches must be sorted by path");
+}
+
+#[test]
 fn sym_handles_no_matches_missing_paths_and_bad_arguments() {
     let dir = TestDir::new();
     dir.write("src/app.rs", "pub fn existing() {}\n");

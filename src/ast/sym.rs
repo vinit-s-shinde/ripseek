@@ -6,11 +6,12 @@ use crate::cli::SymArgs;
 use crate::index::build::HARD_SKIP_DIRS;
 use crate::index::graph;
 use crate::index::reuse::{self, FreshIndex, WarmIndexProvider};
-use ignore::{DirEntry, WalkBuilder};
+use ignore::{DirEntry, ParallelVisitor, ParallelVisitorBuilder, WalkBuilder, WalkState};
 use std::collections::HashSet;
 use std::fs::File;
 use std::io::{self, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc;
 use tree_sitter::Parser;
 
 /// Files larger than this are skipped to keep symbol lookup fast.
@@ -219,11 +220,11 @@ fn find_matches(root: &Path, name: &str) -> Result<Vec<SymbolMatch>, String> {
 }
 
 fn find_matches_many(root: &Path, names: &[String]) -> Result<Vec<SymbolMatch>, String> {
-    let names: HashSet<&str> = names.iter().map(String::as_str).collect();
-    let mut parser = Parser::new();
+    let names: HashSet<String> = names.iter().cloned().collect();
     let mut matches = Vec::new();
 
     if root.is_file() {
+        let mut parser = Parser::new();
         collect_from_file(root, &names, &mut parser, &mut matches);
     } else {
         let mut builder = WalkBuilder::new(root);
@@ -237,14 +238,16 @@ fn find_matches_many(root: &Path, names: &[String]) -> Result<Vec<SymbolMatch>, 
             .require_git(false)
             .filter_entry(|entry| !is_hard_skipped_dir(entry));
 
-        for result in builder.build() {
-            let Ok(entry) = result else {
-                continue;
-            };
-            if !entry.file_type().is_some_and(|ft| ft.is_file()) {
-                continue;
-            }
-            collect_from_file(entry.path(), &names, &mut parser, &mut matches);
+        let (sender, receiver) = mpsc::channel();
+        let mut collector = SymMatchCollector {
+            sender,
+            names: &names,
+        };
+        builder.build_parallel().visit(&mut collector);
+        drop(collector);
+
+        for batch in receiver {
+            matches.extend(batch);
         }
     }
 
@@ -256,6 +259,55 @@ fn find_matches_many(root: &Path, names: &[String]) -> Result<Vec<SymbolMatch>, 
             .then_with(|| a.symbol.name.cmp(&b.symbol.name))
     });
     Ok(matches)
+}
+
+struct SymMatchCollector<'a> {
+    sender: mpsc::Sender<Vec<SymbolMatch>>,
+    names: &'a HashSet<String>,
+}
+
+impl<'s, 'a: 's> ParallelVisitorBuilder<'s> for SymMatchCollector<'a> {
+    fn build(&mut self) -> Box<dyn ParallelVisitor + 's> {
+        Box::new(SymMatchVisitor {
+            sender: self.sender.clone(),
+            names: self.names,
+            parser: Parser::new(),
+            matches: Vec::new(),
+        })
+    }
+}
+
+struct SymMatchVisitor<'a> {
+    sender: mpsc::Sender<Vec<SymbolMatch>>,
+    names: &'a HashSet<String>,
+    parser: Parser,
+    matches: Vec<SymbolMatch>,
+}
+
+impl ParallelVisitor for SymMatchVisitor<'_> {
+    fn visit(&mut self, entry: Result<DirEntry, ignore::Error>) -> WalkState {
+        let Ok(entry) = entry else {
+            return WalkState::Continue;
+        };
+        if !entry.file_type().is_some_and(|ft| ft.is_file()) {
+            return WalkState::Continue;
+        }
+        collect_from_file(
+            entry.path(),
+            self.names,
+            &mut self.parser,
+            &mut self.matches,
+        );
+        WalkState::Continue
+    }
+}
+
+impl Drop for SymMatchVisitor<'_> {
+    fn drop(&mut self) {
+        if !self.matches.is_empty() {
+            let _ = self.sender.send(std::mem::take(&mut self.matches));
+        }
+    }
 }
 
 fn is_path_argument(value: &str) -> bool {
@@ -283,7 +335,7 @@ fn is_hard_skipped_dir(entry: &DirEntry) -> bool {
 
 fn collect_from_file(
     path: &Path,
-    names: &HashSet<&str>,
+    names: &HashSet<String>,
     parser: &mut Parser,
     matches: &mut Vec<SymbolMatch>,
 ) {
