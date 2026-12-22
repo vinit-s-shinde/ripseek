@@ -14,8 +14,144 @@ import {
 	measuredEnvironments,
 	pendingEnvironments,
 	rowById,
+	type BenchmarkRow,
 	type MeasuredEnvironment,
 } from '~/data/benchmarks';
+
+type FeatureRow = BenchmarkRow & {
+	outputBytes?: number;
+	firstCallOnlyMs?: number | null;
+};
+
+interface IndexSidecar {
+	name: string;
+	bytes: number;
+	exists: boolean;
+}
+
+interface FanoutSide {
+	version?: string;
+	schemaVersion?: number;
+	files?: number;
+	symbols?: number;
+	imports?: number;
+	rawCalls?: number;
+	edges?: number;
+	indexSizeBytes?: number;
+	indexSizeMb?: number;
+	error?: string;
+}
+
+interface FanoutStress {
+	definitions?: number;
+	callerCount?: number;
+	before?: FanoutSide | null;
+	after?: FanoutSide | null;
+	edgeReductionPct?: number | null;
+	sizeReductionPct?: number | null;
+	note?: string;
+	error?: string;
+}
+
+interface IndexSummary {
+	schemaVersion?: number;
+	files?: number;
+	symbols?: number;
+	imports?: number;
+	rawCalls?: number;
+	edges?: number;
+	indexSizeBytes?: number;
+	indexSizeMb?: number;
+	sidecars?: IndexSidecar[];
+	fanout?: {
+		cap?: number;
+		before?: FanoutSide | null;
+		after?: FanoutSide | null;
+		edgeReductionPct?: number | null;
+		sizeReductionPct?: number | null;
+		note?: string;
+		stress?: FanoutStress | null;
+	};
+}
+
+interface DeltaVariant {
+	targetCount?: number;
+	firstBytes?: number;
+	stubBytes?: number;
+	bytesSaved?: number;
+	bytesSavedPct?: number;
+	firstTokensEst?: number;
+	stubTokensEst?: number;
+	tokensSavedEst?: number;
+	stubHashes?: string[];
+}
+
+interface DeltaSummary {
+	targetCount?: number;
+	targets?: string[];
+	tokensEstimate?: string;
+	session?: DeltaVariant | null;
+	delta?: DeltaVariant | null;
+}
+
+interface EditSummary {
+	filesEdited?: number;
+	filePaths?: string[];
+	workspace?: string;
+	checkpointDirs?: number;
+	checkpointFiles?: number;
+	checkpointBytes?: number;
+	verifiedRestore?: boolean;
+	error?: string;
+}
+
+interface McpSummary {
+	protocolVersion?: string;
+	serverInfo?: { name?: string; version?: string } | null;
+	transport?: string;
+	initializeRuns?: number;
+	firstCallMode?: string;
+	warmCallMode?: string;
+	readNote?: string;
+}
+
+type FeatureEnvironment = MeasuredEnvironment & {
+	index?: FeatureRow[];
+	indexed?: FeatureRow[];
+	impact?: FeatureRow[];
+	pack?: FeatureRow[];
+	delta?: FeatureRow[];
+	edit?: FeatureRow[];
+	mcp?: FeatureRow[];
+	indexSummary?: IndexSummary;
+	deltaSummary?: DeltaSummary;
+	editSummary?: EditSummary;
+	mcpSummary?: McpSummary;
+};
+
+const formatCount = (value: number | null | undefined): string =>
+	typeof value === 'number' ? formatInt(value) : '—';
+
+const formatBytes = (value: number | null | undefined): string => {
+	if (typeof value !== 'number') return '—';
+	if (value >= 1024 * 1024) return `${(value / (1024 * 1024)).toFixed(2)} MB`;
+	if (value >= 1024) return `${(value / 1024).toFixed(1)} KB`;
+	return `${value.toFixed(0)} B`;
+};
+
+const formatSignedPct = (value: number | null | undefined): string => {
+	if (typeof value !== 'number') return '—';
+	if (value > 0) return `-${value.toFixed(1)}%`;
+	if (value < 0) return `+${Math.abs(value).toFixed(1)}%`;
+	return '0.0%';
+};
+
+const formatHashes = (hashes: string[] | undefined): string => {
+	if (!hashes || hashes.length === 0) return '—';
+	const first = hashes.slice(0, 2).map((hash) => `@${hash}`);
+	const suffix = hashes.length > 2 ? ` (+${hashes.length - 2} more)` : '';
+	return `${first.join(', ')}${suffix}`;
+};
 
 const base = import.meta.env.BASE_URL.endsWith('/')
 	? import.meta.env.BASE_URL
@@ -114,7 +250,7 @@ const environmentMeta = (env: MeasuredEnvironment) => {
 	return parts.join(' · ');
 };
 
-const measuredViews = measuredEnvironments.map((env) => {
+const measuredViews = (measuredEnvironments as FeatureEnvironment[]).map((env) => {
 	const rsStartup = rowById(env.startup, 'ripseek_version');
 	const pwshStartup = rowById(env.startup, 'pwsh_startup');
 	const powershellStartup = rowById(env.startup, 'powershell_startup');
@@ -151,8 +287,34 @@ const measuredViews = measuredEnvironments.map((env) => {
 	const startupRuns = env.startupRuns ?? env.startup[0]?.runsMs?.length;
 	const benchmarkRuns = env.runs ?? env.search[0]?.runsMs?.length;
 	const generatedAt = env.generatedAt ?? env.environment.generatedAt;
+	const indexSummary = env.indexSummary;
+	const deltaSummary = env.deltaSummary;
+	const editSummary = env.editSummary;
+	const mcpSummary = env.mcpSummary;
+	const deltaVariants: { label: string; variant: DeltaVariant }[] = [];
+	if (deltaSummary?.session) deltaVariants.push({ label: '--session', variant: deltaSummary.session });
+	if (deltaSummary?.delta) deltaVariants.push({ label: '--delta', variant: deltaSummary.delta });
+	const fanout = indexSummary?.fanout;
+	const fanoutBefore = fanout?.before ?? null;
+	const fanoutAfter = fanout?.after ?? null;
+	const fanoutStress = fanout?.stress ?? null;
 
-	return { env, highlights, startupRuns, benchmarkRuns, generatedAt };
+	return {
+		env,
+		highlights,
+		startupRuns,
+		benchmarkRuns,
+		generatedAt,
+		indexSummary,
+		deltaSummary,
+		editSummary,
+		mcpSummary,
+		deltaVariants,
+		fanout,
+		fanoutBefore,
+		fanoutAfter,
+		fanoutStress,
+	};
 });
 ---
 
@@ -168,7 +330,8 @@ const measuredViews = measuredEnvironments.map((env) => {
 			<h1 class="heading-3 mx-auto max-w-screen-lg sm:heading-2 lg:heading-1">ripseek benchmarks</h1>
 			<p class="max-w-3xl text-base font-light text-astro-gray-200 md:text-lg">
 				End-to-end timings on a {corpusSize} mixed corpus — startup, search, map, and batch read
-				against the OS built-ins they replace.
+				against the OS built-ins they replace, plus indexing, impact, pack, delta reads, edit
+				safety, and warm MCP.
 			</p>
 			<p class="max-w-2xl text-xs text-astro-gray-300">
 				Generated {formatDate(data.generatedAt)} · one JSON summary (<a
@@ -265,7 +428,23 @@ const measuredViews = measuredEnvironments.map((env) => {
 			</div>
 		</section>
 
-		{measuredViews.map(({ env, highlights, startupRuns, benchmarkRuns, generatedAt }) => (
+		{measuredViews.map(
+			({
+				env,
+				highlights,
+				startupRuns,
+				benchmarkRuns,
+				generatedAt,
+				indexSummary,
+				deltaSummary,
+				editSummary,
+				mcpSummary,
+				deltaVariants,
+				fanout,
+				fanoutBefore,
+				fanoutAfter,
+				fanoutStress,
+			}) => (
 			<section class="space-y-10">
 				<div class="flex flex-wrap items-end justify-between gap-4 border-b border-astro-gray-500/30 pb-5">
 					<div>
@@ -277,7 +456,7 @@ const measuredViews = measuredEnvironments.map((env) => {
 						</h2>
 						<p class="mt-2 text-sm text-astro-gray-300">{environmentMeta(env)}</p>
 						<p class="mt-1 text-xs text-astro-gray-300">
-							Median of {startupRuns ?? '—'} startup runs and {benchmarkRuns ?? '—'} search/map/read
+							Median of {startupRuns ?? '—'} startup runs and {benchmarkRuns ?? '—'} search/map/read/feature
 							runs · measured {formatDate(generatedAt)}
 							{env.environment.runUrl && (
 								<>
@@ -342,6 +521,360 @@ const measuredViews = measuredEnvironments.map((env) => {
 					rows={env.read}
 					footnote="Each baseline run uses one shell process with one Get-Content / Select-Object pass per target. ripseek memory-maps each target and emits only the requested lines."
 				/>
+
+				{env.index && env.index.length > 0 && (
+					<div class="space-y-4">
+						<BenchmarkTable
+							title="Indexing and reuse"
+							description="Cold full build (index --rebuild), incremental reuse (index), stats inspection, and freshness checks on the same corpus."
+							rows={env.index}
+							footnote="Unindexed rows are measured with .ripseek/ absent. Sidecars live under .ripseek/ and are measured after the index rows."
+						/>
+
+						{indexSummary && (
+							<div class="grid grid-cols-1 gap-6 lg:grid-cols-2">
+								<div class="rounded-xl border border-astro-gray-500/60 bg-astro-dark-800/80 p-6">
+									<h4 class="font-heading text-base font-semibold text-white">Index summary</h4>
+									<dl class="mt-4 grid grid-cols-2 gap-x-6 gap-y-3 text-sm sm:grid-cols-3">
+										<div>
+											<dt class="text-xs uppercase tracking-wider text-astro-gray-300">
+												Indexed files
+											</dt>
+											<dd class="mt-0.5 font-mono tabular-nums text-white">
+												{formatCount(indexSummary.files)}
+											</dd>
+										</div>
+										<div>
+											<dt class="text-xs uppercase tracking-wider text-astro-gray-300">
+												Symbols
+											</dt>
+											<dd class="mt-0.5 font-mono tabular-nums text-white">
+												{formatCount(indexSummary.symbols)}
+											</dd>
+										</div>
+										<div>
+											<dt class="text-xs uppercase tracking-wider text-astro-gray-300">
+												Imports
+											</dt>
+											<dd class="mt-0.5 font-mono tabular-nums text-white">
+												{formatCount(indexSummary.imports)}
+											</dd>
+										</div>
+										<div>
+											<dt class="text-xs uppercase tracking-wider text-astro-gray-300">
+												Raw calls
+											</dt>
+											<dd class="mt-0.5 font-mono tabular-nums text-white">
+												{formatCount(indexSummary.rawCalls)}
+											</dd>
+										</div>
+										<div>
+											<dt class="text-xs uppercase tracking-wider text-astro-gray-300">
+												Stored call-graph edges
+											</dt>
+											<dd class="mt-0.5 font-mono tabular-nums text-white">
+												{formatCount(indexSummary.edges)}
+											</dd>
+										</div>
+										<div>
+											<dt class="text-xs uppercase tracking-wider text-astro-gray-300">
+												index.bin size
+											</dt>
+											<dd class="mt-0.5 font-mono tabular-nums text-white">
+												{formatBytes(indexSummary.indexSizeBytes)}
+											</dd>
+										</div>
+									</dl>
+									{indexSummary.sidecars && indexSummary.sidecars.length > 0 && (
+										<p class="mt-4 text-xs leading-relaxed text-astro-gray-300">
+											Sidecars:{' '}
+											{indexSummary.sidecars.map((sidecar, index) => (
+												<span>
+													{index > 0 && ' · '}
+													<code class="font-mono text-astro-gray-200">{sidecar.name}</code>{' '}
+													{formatBytes(sidecar.bytes)}
+												</span>
+											))}
+										</p>
+									)}
+								</div>
+
+								<div class="rounded-xl border border-astro-gray-500/60 bg-astro-dark-800/80 p-6">
+									<h4 class="font-heading text-base font-semibold text-white">
+										Cross-file edge fanout cap
+									</h4>
+									<p class="mt-1 text-xs text-astro-gray-300">
+										<code class="font-mono text-astro-gray-200">
+											MAX_CROSS_FILE_FANOUT = {fanout?.cap ?? 32}
+										</code>
+									</p>
+									<table class="mt-4 w-full text-left text-sm">
+										<thead>
+											<tr class="border-b border-astro-gray-500/40 text-xs uppercase tracking-wider text-astro-gray-300">
+												<th scope="col" class="py-2 pr-4 font-medium">Metric</th>
+												<th scope="col" class="py-2 pr-4 text-right font-medium">Before cap</th>
+												<th scope="col" class="py-2 pr-4 text-right font-medium">After cap</th>
+												<th scope="col" class="py-2 text-right font-medium">Change</th>
+											</tr>
+										</thead>
+										<tbody class="divide-y divide-astro-gray-500/25">
+											<tr>
+												<td class="py-2.5 pr-4 text-astro-gray-200">Call-graph edges</td>
+												<td class="py-2.5 pr-4 text-right font-mono tabular-nums text-astro-gray-300">
+													{formatCount(fanoutBefore?.edges)}
+												</td>
+												<td class="py-2.5 pr-4 text-right font-mono tabular-nums text-white">
+													{formatCount(fanoutAfter?.edges)}
+												</td>
+												<td class="py-2.5 text-right font-mono tabular-nums text-astro-gray-200">
+													{formatSignedPct(fanout?.edgeReductionPct)}
+												</td>
+											</tr>
+											<tr>
+												<td class="py-2.5 pr-4 text-astro-gray-200">
+													<code class="font-mono">index.bin</code> size
+												</td>
+												<td class="py-2.5 pr-4 text-right font-mono tabular-nums text-astro-gray-300">
+													{formatBytes(fanoutBefore?.indexSizeBytes)}
+												</td>
+												<td class="py-2.5 pr-4 text-right font-mono tabular-nums text-white">
+													{formatBytes(fanoutAfter?.indexSizeBytes)}
+												</td>
+												<td class="py-2.5 text-right font-mono tabular-nums text-astro-gray-200">
+													{formatSignedPct(fanout?.sizeReductionPct)}
+												</td>
+											</tr>
+										</tbody>
+									</table>
+									{(fanoutBefore?.version || fanoutAfter?.version) && (
+										<p class="mt-3 text-xs leading-relaxed text-astro-gray-300">
+											Before:{' '}
+											<code class="font-mono text-astro-gray-200">
+												{fanoutBefore?.version ?? 'pre-cap binary'}
+											</code>{' '}
+											· After:{' '}
+											<code class="font-mono text-astro-gray-200">
+												{fanoutAfter?.version ?? 'current binary'}
+											</code>
+											. Negative percentages are reductions.
+										</p>
+									)}
+									{fanoutBefore?.error && (
+										<p class="mt-3 text-xs leading-relaxed text-astro-red">{fanoutBefore.error}</p>
+									)}
+									{fanout?.note && (
+										<p class="mt-3 text-xs leading-relaxed text-astro-gray-300">{fanout.note}</p>
+									)}
+									{fanoutStress && !fanoutStress.error && (
+										<div class="mt-5 border-t border-astro-gray-500/30 pt-4">
+											<h5 class="font-heading text-sm font-semibold text-white">
+												High-fanout stress check
+											</h5>
+											<p class="mt-1 text-xs leading-relaxed text-astro-gray-300">
+												Deterministic micro-corpus: {formatCount(fanoutStress.definitions)} Rust files
+												each define <code class="font-mono text-astro-gray-200">shared_target()</code>,
+												and one caller invokes it without importing any of them.
+											</p>
+											<table class="mt-3 w-full text-left text-sm">
+												<thead>
+													<tr class="border-b border-astro-gray-500/40 text-xs uppercase tracking-wider text-astro-gray-300">
+														<th scope="col" class="py-2 pr-4 font-medium">Metric</th>
+														<th scope="col" class="py-2 pr-4 text-right font-medium">Before cap</th>
+														<th scope="col" class="py-2 pr-4 text-right font-medium">After cap</th>
+														<th scope="col" class="py-2 text-right font-medium">Change</th>
+													</tr>
+												</thead>
+												<tbody class="divide-y divide-astro-gray-500/25">
+													<tr>
+														<td class="py-2.5 pr-4 text-astro-gray-200">Call-graph edges</td>
+														<td class="py-2.5 pr-4 text-right font-mono tabular-nums text-astro-gray-300">
+															{formatCount(fanoutStress.before?.edges)}
+														</td>
+														<td class="py-2.5 pr-4 text-right font-mono tabular-nums text-white">
+															{formatCount(fanoutStress.after?.edges)}
+														</td>
+														<td class="py-2.5 text-right font-mono tabular-nums text-astro-gray-200">
+															{formatSignedPct(fanoutStress.edgeReductionPct)}
+														</td>
+													</tr>
+													<tr>
+														<td class="py-2.5 pr-4 text-astro-gray-200">
+															<code class="font-mono">index.bin</code> size
+														</td>
+														<td class="py-2.5 pr-4 text-right font-mono tabular-nums text-astro-gray-300">
+															{formatBytes(fanoutStress.before?.indexSizeBytes)}
+														</td>
+														<td class="py-2.5 pr-4 text-right font-mono tabular-nums text-white">
+															{formatBytes(fanoutStress.after?.indexSizeBytes)}
+														</td>
+														<td class="py-2.5 text-right font-mono tabular-nums text-astro-gray-200">
+															{formatSignedPct(fanoutStress.sizeReductionPct)}
+														</td>
+													</tr>
+												</tbody>
+											</table>
+											{fanoutStress.note && (
+												<p class="mt-3 text-xs leading-relaxed text-astro-gray-300">
+													{fanoutStress.note}
+												</p>
+											)}
+										</div>
+									)}
+									{fanoutStress?.error && (
+										<p class="mt-3 text-xs leading-relaxed text-astro-red">{fanoutStress.error}</p>
+									)}
+								</div>
+							</div>
+						)}
+					</div>
+				)}
+
+				{env.indexed && env.indexed.length > 0 && (
+					<BenchmarkTable
+						title="Indexed vs unindexed"
+						description="map, sym, search --shape, and search --dedup measured with .ripseek/index.bin absent and with a fresh index. sym compares full bodies against --signature-only."
+						rows={env.indexed}
+						footnote="Unindexed feature rows run before the cold index build. Indexed rows reuse the fresh index. map includes --max-per-file; search --shape and --dedup scan multiple paths (src/rust, src/java)."
+					/>
+				)}
+
+				{env.impact && env.impact.length > 0 && (
+					<BenchmarkTable
+						title="Impact"
+						description="Blast-radius diffusion on representative Rust and TypeScript symbols at --depth 2 and the default depth (4)."
+						rows={env.impact}
+						footnote="Impact paths read from the fresh .ripseek/index.bin built above."
+					/>
+				)}
+
+				{env.pack && env.pack.length > 0 && (
+					<BenchmarkTable
+						title="Pack"
+						description="Token-budgeted context packing for a representative query at 400, 1,500, and 4,000 token budgets."
+						rows={env.pack}
+						footnote="Each row returns the densest relevant context slice under the requested hard output budget."
+					/>
+				)}
+
+				{env.delta && env.delta.length > 0 && (
+					<div class="space-y-4">
+						<BenchmarkTable
+							title="Delta reads"
+							description="First read versus an unchanged @hash stub in the same session. Session state is reset before each first-read iteration."
+							rows={env.delta}
+							footnote="Bytes are measured from raw UTF-8 stdout output. Token savings are approximate (UTF-8 characters // 4)."
+						/>
+						{deltaVariants.length > 0 && (
+							<div class="overflow-x-auto rounded-xl border border-astro-gray-500/60 bg-astro-dark-800/80">
+								<table class="w-full min-w-[780px] text-left text-sm">
+									<thead>
+										<tr class="border-b border-astro-gray-500/50 text-xs uppercase tracking-wider text-astro-gray-300">
+											<th scope="col" class="px-6 py-3.5 font-medium">Read mode</th>
+											<th scope="col" class="px-6 py-3.5 text-right font-medium">First read</th>
+											<th scope="col" class="px-6 py-3.5 text-right font-medium">Unchanged stub</th>
+											<th scope="col" class="px-6 py-3.5 text-right font-medium">Bytes saved</th>
+											<th scope="col" class="px-6 py-3.5 text-right font-medium">Tokens saved (est.)</th>
+											<th scope="col" class="px-6 py-3.5 font-medium">Stub hashes</th>
+										</tr>
+									</thead>
+									<tbody class="divide-y divide-astro-gray-500/30">
+										{deltaVariants.map(({ label, variant }) => (
+											<tr>
+												<td class="px-6 py-3.5 align-top whitespace-nowrap">
+													<code class="font-mono text-xs text-astro-gray-100">{label}</code>
+												</td>
+												<td class="px-6 py-3.5 text-right align-top font-mono tabular-nums text-astro-gray-200 whitespace-nowrap">
+													{formatBytes(variant.firstBytes)}
+												</td>
+												<td class="px-6 py-3.5 text-right align-top font-mono tabular-nums text-astro-gray-200 whitespace-nowrap">
+													{formatBytes(variant.stubBytes)}
+												</td>
+												<td class="px-6 py-3.5 text-right align-top font-mono tabular-nums text-white whitespace-nowrap">
+													{formatBytes(variant.bytesSaved)} ({typeof variant.bytesSavedPct === 'number'
+														? variant.bytesSavedPct.toFixed(1)
+														: '—'}%)
+												</td>
+												<td class="px-6 py-3.5 text-right align-top font-mono tabular-nums text-astro-gray-200 whitespace-nowrap">
+													{formatCount(variant.tokensSavedEst)}
+												</td>
+												<td class="px-6 py-3.5 align-top font-mono text-xs text-astro-gray-300">
+													{formatHashes(variant.stubHashes)}
+												</td>
+											</tr>
+										))}
+									</tbody>
+								</table>
+							</div>
+						)}
+						{deltaSummary && (
+							<p class="text-xs leading-relaxed text-astro-gray-300">
+								Delta targets: {deltaSummary.targetCount ?? 0} files
+								{deltaSummary.tokensEstimate && (
+									<> · token estimate: <code class="font-mono">{deltaSummary.tokensEstimate}</code></>
+								)}
+								.
+							</p>
+						)}
+					</div>
+				)}
+
+				{env.edit && env.edit.length > 0 && (
+					<div class="space-y-4">
+						<BenchmarkTable
+							title="Edit and undo safety"
+							description="edit --stdin and undo run against a temporary copy of three Rust files; the corpus is never modified."
+							rows={env.edit}
+							footnote="Each edit creates a checkpoint; the following undo restores it. Restored files are verified byte-for-byte."
+						/>
+						{editSummary && (
+							<p class="text-xs leading-relaxed text-astro-gray-300">
+								Edited <strong class="font-medium text-astro-gray-100">{editSummary.filesEdited ?? 0}</strong>
+								{' '}files in a temporary copy; checkpoint{' '}
+								<code class="font-mono text-astro-gray-200">{editSummary.checkpointFiles ?? 0}</code>
+								{' '}artifacts ({formatBytes(editSummary.checkpointBytes)}); restore verified:{' '}
+								<strong class="font-medium text-astro-gray-100">
+									{editSummary.verifiedRestore ? 'yes' : 'no'}
+								</strong>
+								.
+								{editSummary.error && (
+									<span class="text-astro-red"> {editSummary.error}</span>
+								)}
+							</p>
+						)}
+					</div>
+				)}
+
+				{env.mcp && env.mcp.length > 0 && (
+					<div class="space-y-4">
+						<BenchmarkTable
+							title="Warm MCP (serve --mcp)"
+							description="Newline-delimited JSON-RPC over stdio: initialize handshake, fresh-server first calls, and repeated warm calls on one initialized server."
+							rows={env.mcp}
+							footnote="First-call rows spawn a fresh server per run and include spawn + initialize + tools/call + shutdown, comparable to fresh CLI rows. Warm rows reuse one initialized server after a discarded warmup call and time tools/call only. Warm read --session calls return unchanged @hash stubs and are compared with the CLI unchanged-stub row."
+						/>
+						{mcpSummary && (
+							<p class="text-xs leading-relaxed text-astro-gray-300">
+								Transport: {mcpSummary.transport ?? 'newline-delimited JSON-RPC over stdio'}
+								{' · '}protocol{' '}
+								<code class="font-mono text-astro-gray-200">
+									{mcpSummary.protocolVersion ?? '2025-06-18'}
+								</code>
+								{mcpSummary.serverInfo?.name && (
+									<>
+										{' · server '}
+										<code class="font-mono text-astro-gray-200">
+											{mcpSummary.serverInfo.name}
+											{mcpSummary.serverInfo.version
+												? ` ${mcpSummary.serverInfo.version}`
+												: ''}
+										</code>
+									</>
+								)}
+								.
+							</p>
+						)}
+					</div>
+				)}
 			</section>
 		))}
 
@@ -397,8 +930,9 @@ const measuredViews = measuredEnvironments.map((env) => {
 						the median wall-clock time is reported.
 					</li>
 					<li>
-						<strong class="font-medium text-white">Search, map, read:</strong> one warmup run, then the
-						configured number of runs (three by default); the median is reported with min–max spread.
+						<strong class="font-medium text-white">Search, map, read, features:</strong> one warmup run,
+						then the configured number of runs (three by default); the median is reported with min–max
+						spread. Delta reads, edit/undo cycles, and MCP first calls reset state between iterations.
 					</li>
 					<li>
 						<strong class="font-medium text-white">Peak memory:</strong>
@@ -427,6 +961,41 @@ const measuredViews = measuredEnvironments.map((env) => {
 						<strong class="font-medium text-white">Agent mode is an early exit:</strong>
 						<code class="font-mono text-xs">-a</code> stops at 100 results by default, so its time is
 						not directly comparable to a full-corpus count.
+					</li>
+					<li>
+						<strong class="font-medium text-white">Index state is isolated:</strong> the harness removes
+						<code class="font-mono text-xs">.ripseek/</code> before the core baseline and before the cold
+						<code class="font-mono text-xs">index --rebuild</code> rows. Unindexed feature rows run with
+						<code class="font-mono text-xs">index.bin</code> absent; indexed rows and
+						<code class="font-mono text-xs">impact</code>/<code class="font-mono text-xs">pack</code>
+						run against a fresh index. Sidecar sizes are measured after the index rows.
+					</li>
+					<li>
+						<strong class="font-medium text-white">Fanout before/after:</strong> pass
+						<code class="font-mono text-xs">--fanout-baseline-binary</code> pointing at a binary built
+						before commit <code class="font-mono text-xs">b4462bf</code> (for example v1.1.0) to measure
+						the pre-<code class="font-mono text-xs">MAX_CROSS_FILE_FANOUT = 32</code> edge count and
+						<code class="font-mono text-xs">index.bin</code> size on the same corpus.
+					</li>
+					<li>
+						<strong class="font-medium text-white">Delta reads and edit safety:</strong> delta read bytes
+						come from raw UTF-8 stdout; token savings are approximate (UTF-8 characters // 4). Session
+						state is reset before each first-read run. <code class="font-mono text-xs">edit</code> and
+						<code class="font-mono text-xs">undo</code> run on a temporary copy of three Rust files and
+						verify restored bytes, so the corpus is never modified.
+					</li>
+					<li>
+						<strong class="font-medium text-white">Warm MCP:</strong> the MCP transport is
+						newline-delimited JSON-RPC over stdio, not <code class="font-mono text-xs">Content-Length</code>
+						framing. <code class="font-mono text-xs">initialize</code> uses protocol
+						<code class="font-mono text-xs">2025-06-18</code> followed by
+						<code class="font-mono text-xs">notifications/initialized</code>. First-call rows spawn a fresh
+						server per run and include spawn + initialize + call + shutdown; warm rows reuse one
+						initialized server after a discarded warmup call and time
+						<code class="font-mono text-xs">tools/call</code> only. Warm
+						<code class="font-mono text-xs">read --session</code> calls return unchanged
+						<code class="font-mono text-xs">@&lt;hash&gt;</code> stubs and are compared with the CLI
+						unchanged-stub row.
 					</li>
 					<li>
 						<strong class="font-medium text-white">Runners vary:</strong> hardware and runner load
@@ -533,6 +1102,9 @@ const measuredViews = measuredEnvironments.map((env) => {
 python benches/benchmark.py run --binary target/release/ripseek
 python benches/benchmark.py run --binary target/release/ripseek --quick
 
+# Optional: pre-fanout baseline for index before/after (built before b4462bf, e.g. v1.1.0)
+python benches/benchmark.py run --binary target/release/ripseek --fanout-baseline-binary path/to/v1.1.0/ripseek
+
 # Merge per-OS JSON and regenerate BENCHMARKS.md + site/src/data/benchmarks.json
 python benches/benchmark.py merge --input-dir bench-results`}</code></pre>
 				<p class="mt-3 text-xs text-astro-gray-300">
@@ -542,7 +1114,9 @@ python benches/benchmark.py merge --input-dir bench-results`}</code></pre>
 						>benches/benchmark.py</a
 					>
 					for every option, including <code class="font-mono">--runs</code>,
-					<code class="font-mono">--startup-runs</code>, and <code class="font-mono">--source-files-per-language</code>.
+					<code class="font-mono">--startup-runs</code>,
+					<code class="font-mono">--fanout-baseline-binary</code>, and
+					<code class="font-mono">--source-files-per-language</code>.
 				</p>
 			</div>
 		</section>
