@@ -6,37 +6,72 @@ interface Props {
 	title: string;
 	description?: string;
 	footnote?: string;
+	id?: string;
+	defaultOpen?: boolean;
 }
 
-const { rows, title, description, footnote } = Astro.props;
+const { rows, title, description, footnote, id, defaultOpen = true } = Astro.props;
 const maxMedian = Math.max(...rows.map((row) => row.medianMs ?? 0), 1);
 const runCount = rows.find((row) => (row.runsMs?.length ?? 0) > 0)?.runsMs?.length ?? 0;
 const runLabel = runCount > 0 ? `${runCount} run${runCount === 1 ? '' : 's'}` : 'measured runs';
+const scrollable = rows.length > 10;
 ---
 
-<section>
-	<div class="flex flex-wrap items-baseline justify-between gap-2 mb-4">
-		<div>
+<details
+	id={id}
+	open={defaultOpen}
+	class="group scroll-mt-40 overflow-hidden rounded-xl border border-astro-gray-500/60 bg-astro-dark-800/80"
+>
+	<summary class="benchmark-summary flex cursor-pointer list-none flex-col gap-2 px-5 py-4 transition-colors hover:bg-astro-gray-500/10 sm:flex-row sm:items-start sm:justify-between sm:gap-4 sm:px-6">
+		<div class="min-w-0">
 			<h3 class="font-heading text-lg font-semibold text-white md:text-xl">{title}</h3>
 			{description && <p class="mt-1 max-w-3xl text-sm text-astro-gray-300">{description}</p>}
 		</div>
-		<span class="text-xs text-astro-gray-300">Lower is better · median of {runLabel}</span>
-	</div>
+		<div class="flex shrink-0 items-center gap-3 sm:pt-1">
+			<span class="text-xs text-astro-gray-300">
+				{rows.length} rows · lower is better · median of {runLabel}
+			</span>
+			<svg
+				class="h-4 w-4 shrink-0 text-astro-gray-300 transition-transform duration-200 group-open:rotate-180"
+				viewBox="0 0 20 20"
+				fill="none"
+				aria-hidden="true"
+			>
+				<path
+					d="m5 7.5 5 5 5-5"
+					stroke="currentColor"
+					stroke-width="1.75"
+					stroke-linecap="round"
+					stroke-linejoin="round"
+				></path>
+			</svg>
+		</div>
+	</summary>
 
-	<div class="overflow-x-auto rounded-xl border border-astro-gray-500/60 bg-astro-dark-800/80">
-		<table class="w-full min-w-[780px] text-left text-sm">
-			<thead>
-				<tr class="border-b border-astro-gray-500/50 text-xs uppercase tracking-wider text-astro-gray-300">
-					<th scope="col" class="px-6 py-3.5 font-medium">Tool</th>
-					<th scope="col" class="px-6 py-3.5 font-medium">Mode</th>
-					<th scope="col" class="px-6 py-3.5 font-medium w-52">Relative time</th>
-					<th scope="col" class="px-6 py-3.5 text-right font-medium">Median</th>
-					<th scope="col" class="px-6 py-3.5 text-right font-medium">Peak memory</th>
-				</tr>
-			</thead>
-			<tbody class="divide-y divide-astro-gray-500/30">
-				{
-					rows.map((row) => {
+	<div class="border-t border-astro-gray-500/30">
+		<div class:list={['overflow-x-auto', scrollable && 'max-h-[30rem] overflow-y-auto']}>
+			<table class="w-full min-w-[780px] text-left text-sm">
+				<thead class="sticky top-0 z-10 bg-astro-dark-800">
+					<tr class="border-b border-astro-gray-500/50 text-xs uppercase tracking-wider text-astro-gray-300">
+						<th scope="col" class="px-6 py-3.5 font-medium">
+							Tool
+						</th>
+						<th scope="col" class="px-6 py-3.5 font-medium">
+							Mode
+						</th>
+						<th scope="col" class="px-6 py-3.5 font-medium w-52">
+							Relative time
+						</th>
+						<th scope="col" class="px-6 py-3.5 text-right font-medium">
+							Median
+						</th>
+						<th scope="col" class="px-6 py-3.5 text-right font-medium">
+							Peak memory
+						</th>
+					</tr>
+				</thead>
+				<tbody class="divide-y divide-astro-gray-500/30">
+					{rows.map((row) => {
 						const highlight = row.tool === 'ripseek';
 						const pct = barWidth(row.medianMs, maxMedian);
 						return (
@@ -52,7 +87,9 @@ const runLabel = runCount > 0 ? `${runCount} run${runCount === 1 ? '' : 's'}` : 
 								<td class="px-6 py-4 align-top">
 									<code class="font-mono text-xs text-astro-gray-100">{row.mode}</code>
 									{row.note && (
-										<p class="mt-1 max-w-md text-[11px] leading-snug text-astro-gray-300">{row.note}</p>
+										<p class="mt-1 max-w-md text-[11px] leading-snug text-astro-gray-300">
+											{row.note}
+										</p>
 									)}
 								</td>
 								<td class="px-6 py-4 align-top">
@@ -105,11 +142,26 @@ const runLabel = runCount > 0 ? `${runCount} run${runCount === 1 ? '' : 's'}` : 
 								</td>
 							</tr>
 						);
-					})
-				}
-			</tbody>
-		</table>
-	</div>
+					})}
+				</tbody>
+			</table>
+		</div>
 
-	{footnote && <p class="mt-3 max-w-4xl text-xs leading-relaxed text-astro-gray-300">{footnote}</p>}
-</section>
+		{scrollable && (
+			<p class="border-t border-astro-gray-500/20 px-5 py-2 text-[11px] text-astro-gray-300 sm:px-6">
+				Scroll inside the table to view all {rows.length} rows.
+			</p>
+		)}
+		{footnote && (
+			<p class="border-t border-astro-gray-500/20 px-5 py-3 max-w-4xl text-xs leading-relaxed text-astro-gray-300 sm:px-6">
+				{footnote}
+			</p>
+		)}
+	</div>
+</details>
+
+<style>
+	.benchmark-summary::-webkit-details-marker {
+		display: none;
+	}
+</style>

@@ -3,7 +3,6 @@ import MainLayout from '~/layouts/MainLayout.astro';
 import BenchmarkTable from '../_components/BenchmarkTable.astro';
 import Link from '../_components/Link.astro';
 import {
-	barWidth,
 	benchmarksData as data,
 	fasterFactor,
 	formatCorpusSize,
@@ -196,21 +195,16 @@ const languageRows = Object.entries(corpus.languages).map(([key, stats]) => ({
 	bytesLabel: formatCorpusSize(stats.bytes),
 }));
 
-const corpusCards = [
+const corpusQuickCards = [
 	{
 		count: formatInt(corpus.sourceFiles),
 		label: 'Source files',
 		detail: `${formatInt(corpus.sourceLines)} lines across ${languageRows.length} languages`,
 	},
 	{
-		count: formatInt(corpus.sourceLines),
-		label: 'Source lines',
-		detail: `${corpus.lineRange} lines per generated source file`,
-	},
-	{
-		count: formatInt(corpus.configFiles),
-		label: 'Config files',
-		detail: '50-line TOML, YAML, and JSON configs',
+		count: corpusSize,
+		label: 'Corpus size',
+		detail: `${formatInt(corpus.totalFiles)} total files · max depth ${formatInt(corpus.maxDepth)}`,
 	},
 	{
 		count: formatInt(corpus.ignoredFiles),
@@ -222,15 +216,23 @@ const corpusCards = [
 		label: 'Large files',
 		detail: 'Generated and minified; exercises memmap2',
 	},
+];
+
+const corpusDetailCards = [
+	{
+		count: formatInt(corpus.sourceLines),
+		label: 'Source lines',
+		detail: `${corpus.lineRange} lines per generated source file`,
+	},
+	{
+		count: formatInt(corpus.configFiles),
+		label: 'Config files',
+		detail: '50-line TOML, YAML, and JSON configs',
+	},
 	{
 		count: formatInt(corpus.binaryFiles),
 		label: 'Binary blobs',
 		detail: 'NUL-byte detection and clean skipping',
-	},
-	{
-		count: formatInt(corpus.totalFiles),
-		label: 'Total files',
-		detail: `${corpusSize} total corpus size`,
 	},
 	{
 		count: formatInt(corpus.maxDepth),
@@ -238,6 +240,12 @@ const corpusCards = [
 		detail: 'Deeply nested project trees',
 	},
 ];
+
+const coresLabel = (env: MeasuredEnvironment): string => {
+	const count = env.environment.cpuCount;
+	if (!count) return 'unknown core count';
+	return `${count} logical core${count === 1 ? '' : 's'}`;
+};
 
 const environmentMeta = (env: MeasuredEnvironment) => {
 	const parts: string[] = [];
@@ -251,36 +259,54 @@ const environmentMeta = (env: MeasuredEnvironment) => {
 };
 
 const measuredViews = (measuredEnvironments as FeatureEnvironment[]).map((env) => {
+	const isWindows = env.os === 'windows';
 	const rsStartup = rowById(env.startup, 'ripseek_version');
 	const pwshStartup = rowById(env.startup, 'pwsh_startup');
 	const powershellStartup = rowById(env.startup, 'powershell_startup');
+	const grepStartup = rowById(env.startup, 'grep_startup');
 	const rsCount = rowById(env.search, 'rs_count_literal');
 	const findstr = rowById(env.search, 'findstr_literal');
+	const grepLiteral = rowById(env.search, 'grep_literal');
 	const rsMap = rowById(env.map, 'rs_map_text');
 	const pwshDefs = rowById(env.map, 'pwsh_definitions');
+	const grepDefs = rowById(env.map, 'grep_definitions');
 	const rsRead = rowById(env.read, 'rs_read_text');
 	const pwshRead = rowById(env.read, 'pwsh_read');
+	const sedRead = rowById(env.read, 'sed_read');
+
+	const startupDetail = isWindows
+		? `vs ${formatMs(pwshStartup?.medianMs)} pwsh and ${formatMs(powershellStartup?.medianMs)} Windows PowerShell`
+		: `vs ${formatMs(grepStartup?.medianMs)} grep --version`;
+	const countDetail = isWindows
+		? `${fasterFactor(findstr?.medianMs, rsCount?.medianMs)} faster than findstr /S /N /C`
+		: `${fasterFactor(grepLiteral?.medianMs, rsCount?.medianMs)} faster than grep -rcF`;
+	const readDetail = isWindows
+		? `${fasterFactor(pwshRead?.medianMs, rsRead?.medianMs)} faster than PowerShell Get-Content`
+		: `${fasterFactor(sedRead?.medianMs, rsRead?.medianMs)} faster than sed loop`;
+	const mapDetail = isWindows
+		? `tree-sitter outline vs ${formatMs(pwshDefs?.medianMs)} PowerShell regex approximation`
+		: `tree-sitter outline vs ${formatMs(grepDefs?.medianMs)} grep regex approximation`;
 
 	const highlights = [
 		{
 			label: 'Warm startup',
 			value: formatMs(rsStartup?.medianMs),
-			detail: `vs ${formatMs(pwshStartup?.medianMs)} pwsh and ${formatMs(powershellStartup?.medianMs)} Windows PowerShell`,
+			detail: startupDetail,
 		},
 		{
 			label: 'Count search',
 			value: formatMs(rsCount?.medianMs),
-			detail: `${fasterFactor(findstr?.medianMs, rsCount?.medianMs)} faster than findstr /S /N /C`,
+			detail: countDetail,
 		},
 		{
 			label: 'Batch read',
 			value: formatMs(rsRead?.medianMs),
-			detail: `${fasterFactor(pwshRead?.medianMs, rsRead?.medianMs)} faster than PowerShell Get-Content`,
+			detail: readDetail,
 		},
 		{
 			label: 'AST map',
 			value: formatMs(rsMap?.medianMs),
-			detail: `tree-sitter outline vs ${formatMs(pwshDefs?.medianMs)} PowerShell regex approximation`,
+			detail: mapDetail,
 		},
 	];
 
@@ -292,12 +318,27 @@ const measuredViews = (measuredEnvironments as FeatureEnvironment[]).map((env) =
 	const editSummary = env.editSummary;
 	const mcpSummary = env.mcpSummary;
 	const deltaVariants: { label: string; variant: DeltaVariant }[] = [];
-	if (deltaSummary?.session) deltaVariants.push({ label: '--session', variant: deltaSummary.session });
+	if (deltaSummary?.session)
+		deltaVariants.push({ label: '--session', variant: deltaSummary.session });
 	if (deltaSummary?.delta) deltaVariants.push({ label: '--delta', variant: deltaSummary.delta });
 	const fanout = indexSummary?.fanout;
 	const fanoutBefore = fanout?.before ?? null;
 	const fanoutAfter = fanout?.after ?? null;
 	const fanoutStress = fanout?.stress ?? null;
+
+	const sectionLinks = [
+		{ key: 'startup', label: 'Startup' },
+		{ key: 'search', label: 'Search' },
+		{ key: 'map', label: 'Map' },
+		{ key: 'read', label: 'Read' },
+		...(env.index?.length ? [{ key: 'index', label: 'Index' }] : []),
+		...(env.indexed?.length ? [{ key: 'indexed', label: 'Indexed' }] : []),
+		...(env.impact?.length ? [{ key: 'impact', label: 'Impact' }] : []),
+		...(env.pack?.length ? [{ key: 'pack', label: 'Pack' }] : []),
+		...(env.delta?.length ? [{ key: 'delta', label: 'Delta' }] : []),
+		...(env.edit?.length ? [{ key: 'edit', label: 'Edit' }] : []),
+		...(env.mcp?.length ? [{ key: 'mcp', label: 'MCP' }] : []),
+	];
 
 	return {
 		env,
@@ -314,6 +355,7 @@ const measuredViews = (measuredEnvironments as FeatureEnvironment[]).map((env) =
 		fanoutBefore,
 		fanoutAfter,
 		fanoutStress,
+		sectionLinks,
 	};
 });
 ---
@@ -331,7 +373,7 @@ const measuredViews = (measuredEnvironments as FeatureEnvironment[]).map((env) =
 			<p class="max-w-3xl text-base font-light text-astro-gray-200 md:text-lg">
 				End-to-end timings on a {corpusSize} mixed corpus — startup, search, map, and batch read
 				against the OS built-ins they replace, plus indexing, impact, pack, delta reads, edit
-				safety, and warm MCP.
+				safety, and warm MCP. Choose Windows, macOS, or Linux below.
 			</p>
 			<p class="max-w-2xl text-xs text-astro-gray-300">
 				Generated {formatDate(data.generatedAt)} · one JSON summary (<a
@@ -350,6 +392,54 @@ const measuredViews = (measuredEnvironments as FeatureEnvironment[]).map((env) =
 	</div>
 
 	<div class="mx-auto w-full max-w-screen-xl px-4 sm:px-8 space-y-16 lg:space-y-20">
+		<section class="relative overflow-hidden rounded-2xl border border-astro-purple/30 bg-astro-purple/[0.07] p-5 sm:p-6">
+			<div class="pointer-events-none absolute -right-20 -top-24 h-64 w-64 rounded-full bg-astro-purple/15 blur-3xl"></div>
+			<div class="relative flex flex-col gap-4 sm:flex-row sm:items-start">
+				<div class="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl border border-astro-purple/40 bg-astro-purple/15 text-astro-purple-light">
+					<svg
+						class="h-5 w-5"
+						viewBox="0 0 24 24"
+						fill="none"
+						stroke="currentColor"
+						stroke-width="1.8"
+						stroke-linecap="round"
+						stroke-linejoin="round"
+						aria-hidden="true"
+					>
+						<rect x="7" y="7" width="10" height="10" rx="1.5"></rect>
+						<path d="M9 3v4M15 3v4M9 17v4M15 17v4M3 9h4M3 15h4M17 9h4M17 15h4"></path>
+					</svg>
+				</div>
+				<div class="min-w-0">
+					<p class="font-mono text-xs uppercase tracking-wider text-astro-purple-light">
+						Hardware scaling
+					</p>
+					<h2 class="mt-1 font-heading text-lg font-semibold text-white md:text-xl">
+						More CPU cores and faster hardware widen the gap
+					</h2>
+					<p class="mt-2 max-w-4xl text-sm leading-relaxed text-astro-gray-200">
+						These results were measured on modest GitHub-hosted runners with 3–4 logical cores.
+						<strong class="font-medium text-white">ripseek</strong> parallelizes traversal, search,
+						map, and indexing across CPU cores, while OS built-ins such as
+						<code class="font-mono text-xs">findstr</code>,
+						<code class="font-mono text-xs">Select-String</code>, and
+						<code class="font-mono text-xs">grep</code> are largely single-threaded. On the same
+						hardware, more cores and faster CPU/storage performance should let ripseek pull further
+						ahead on parallel workloads — treat these CI numbers as a conservative baseline, not a
+						ceiling for a modern laptop or desktop.
+					</p>
+					<div class="mt-3 flex flex-wrap gap-2">
+						{measuredEnvironments.map((env) => (
+							<span class="inline-flex items-center gap-1.5 rounded-full border border-astro-gray-500/60 bg-astro-dark-900/50 px-2.5 py-1 font-mono text-[11px] text-astro-gray-200">
+								<span class="h-1.5 w-1.5 rounded-full bg-astro-purple-light"></span>
+								{env.label}: {coresLabel(env)}
+							</span>
+						))}
+					</div>
+				</div>
+			</div>
+		</section>
+
 		<section>
 			<div class="mb-5 flex flex-wrap items-baseline justify-between gap-2">
 				<h2 class="font-heading text-xl font-semibold text-white md:text-2xl">Test corpus</h2>
@@ -367,7 +457,7 @@ const measuredViews = (measuredEnvironments as FeatureEnvironment[]).map((env) =
 			</div>
 
 			<div class="grid grid-cols-2 gap-4 lg:grid-cols-4">
-				{corpusCards.map((item) => (
+				{corpusQuickCards.map((item) => (
 					<div class="rounded-xl border border-astro-gray-500/60 bg-astro-dark-800/80 p-5">
 						<p class="font-heading text-2xl sm:text-3xl font-bold text-white tabular-nums">
 							{item.count}
@@ -378,323 +468,416 @@ const measuredViews = (measuredEnvironments as FeatureEnvironment[]).map((env) =
 				))}
 			</div>
 
-			<div class="mt-6 grid grid-cols-1 gap-6 lg:grid-cols-5">
-				<div class="lg:col-span-3 overflow-x-auto rounded-xl border border-astro-gray-500/60 bg-astro-dark-800/80">
-					<table class="w-full min-w-[520px] text-left text-sm">
-						<thead>
-							<tr class="border-b border-astro-gray-500/50 text-xs uppercase tracking-wider text-astro-gray-300">
-								<th scope="col" class="px-6 py-3.5 font-medium">Language</th>
-								<th scope="col" class="px-6 py-3.5 text-right font-medium">Files</th>
-								<th scope="col" class="px-6 py-3.5 text-right font-medium">Lines</th>
-								<th scope="col" class="px-6 py-3.5 text-right font-medium">Size</th>
-							</tr>
-						</thead>
-						<tbody class="divide-y divide-astro-gray-500/30">
-							{languageRows.map((language) => (
-								<tr>
-									<td class="px-6 py-3.5 font-medium text-white">{language.label}</td>
-									<td class="px-6 py-3.5 text-right font-mono tabular-nums text-astro-gray-200">
-										{formatInt(language.files)}
-									</td>
-									<td class="px-6 py-3.5 text-right font-mono tabular-nums text-astro-gray-200">
-										{formatInt(language.lines)}
-									</td>
-									<td class="px-6 py-3.5 text-right font-mono tabular-nums text-astro-gray-300">
-										{language.bytesLabel}
-									</td>
-								</tr>
-							))}
-						</tbody>
-					</table>
-				</div>
+			<details class="group mt-5 overflow-hidden rounded-xl border border-astro-gray-500/60 bg-astro-dark-800/80">
+				<summary class="corpus-summary flex cursor-pointer list-none items-center justify-between gap-4 px-5 py-4 text-sm font-medium text-astro-gray-100 transition-colors hover:bg-astro-gray-500/10 sm:px-6">
+					<span>
+						Corpus composition, language breakdown, and ignored trees
+						<span class="mt-1 block text-xs font-normal text-astro-gray-300 sm:mt-0 sm:ml-2 sm:inline">
+							{formatInt(corpus.sourceLines)} source lines · {languageRows.length} languages ·{' '}
+							{formatInt(corpus.configFiles)} configs · {formatInt(corpus.binaryFiles)} binary blobs
+						</span>
+					</span>
+					<svg
+						class="h-4 w-4 shrink-0 text-astro-gray-300 transition-transform duration-200 group-open:rotate-180"
+						viewBox="0 0 20 20"
+						fill="none"
+						aria-hidden="true"
+					>
+						<path
+							d="m5 7.5 5 5 5-5"
+							stroke="currentColor"
+							stroke-width="1.75"
+							stroke-linecap="round"
+							stroke-linejoin="round"
+						></path>
+					</svg>
+				</summary>
+				<div class="border-t border-astro-gray-500/30 p-5 sm:p-6">
+					<div class="grid grid-cols-2 gap-4 lg:grid-cols-4">
+						{corpusDetailCards.map((item) => (
+							<div class="rounded-xl border border-astro-gray-500/60 bg-astro-dark-800/80 p-5">
+								<p class="font-heading text-2xl sm:text-3xl font-bold text-white tabular-nums">
+									{item.count}
+								</p>
+								<p class="mt-1.5 text-sm font-medium text-astro-gray-100">{item.label}</p>
+								<p class="mt-1 text-xs text-astro-gray-300">{item.detail}</p>
+							</div>
+						))}
+					</div>
 
-				<div class="lg:col-span-2 rounded-xl border border-astro-gray-500/60 bg-astro-dark-800/80 p-6">
-					<h3 class="font-heading text-lg font-semibold text-white">What is inside</h3>
-					<p class="mt-2 text-sm leading-relaxed text-astro-gray-300">
-						The corpus mixes 50-line TOML/YAML/JSON configs, 500–5,000-line
-						Rust/Java/Python/TypeScript/JavaScript sources, 5 MB minified and generated files, deep
-						directory nesting, <code class="font-mono text-astro-gray-200">.gitignore</code>d
-						<code class="font-mono text-astro-gray-200">node_modules/</code>,
-						<code class="font-mono text-astro-gray-200">target/</code>, and
-						<code class="font-mono text-astro-gray-200">dist/</code> trees, and binary
-						<code class="font-mono text-astro-gray-200">.dat</code> blobs.
-					</p>
-					<p class="mt-3 text-sm leading-relaxed text-astro-gray-300">
-						Ignored files also contain the search token, so an ignore-aware tool must skip them to
-						produce the correct result. Every run regenerates the corpus deterministically from
-						<code class="font-mono text-astro-gray-200">benches/benchmark.py</code>.
-					</p>
+					<div class="mt-6 grid grid-cols-1 gap-6 lg:grid-cols-5">
+						<div class="lg:col-span-3 overflow-x-auto rounded-xl border border-astro-gray-500/60 bg-astro-dark-800/80">
+							<table class="w-full min-w-[520px] text-left text-sm">
+								<thead>
+									<tr class="border-b border-astro-gray-500/50 text-xs uppercase tracking-wider text-astro-gray-300">
+										<th scope="col" class="px-6 py-3.5 font-medium">
+											Language
+										</th>
+										<th scope="col" class="px-6 py-3.5 text-right font-medium">
+											Files
+										</th>
+										<th scope="col" class="px-6 py-3.5 text-right font-medium">
+											Lines
+										</th>
+										<th scope="col" class="px-6 py-3.5 text-right font-medium">
+											Size
+										</th>
+									</tr>
+								</thead>
+								<tbody class="divide-y divide-astro-gray-500/30">
+									{languageRows.map((language) => (
+										<tr>
+											<td class="px-6 py-3.5 font-medium text-white">{language.label}</td>
+											<td class="px-6 py-3.5 text-right font-mono tabular-nums text-astro-gray-200">
+												{formatInt(language.files)}
+											</td>
+											<td class="px-6 py-3.5 text-right font-mono tabular-nums text-astro-gray-200">
+												{formatInt(language.lines)}
+											</td>
+											<td class="px-6 py-3.5 text-right font-mono tabular-nums text-astro-gray-300">
+												{language.bytesLabel}
+											</td>
+										</tr>
+									))}
+								</tbody>
+							</table>
+						</div>
+
+						<div class="lg:col-span-2 rounded-xl border border-astro-gray-500/60 bg-astro-dark-800/80 p-6">
+							<h3 class="font-heading text-lg font-semibold text-white">What is inside</h3>
+							<p class="mt-2 text-sm leading-relaxed text-astro-gray-300">
+								The corpus mixes 50-line TOML/YAML/JSON configs, 500–5,000-line
+								Rust/Java/Python/TypeScript/JavaScript sources, 5 MB minified and generated files,
+								deep directory nesting,{' '}
+								<code class="font-mono text-astro-gray-200">.gitignore</code>d
+								<code class="font-mono text-astro-gray-200">node_modules/</code>,
+								<code class="font-mono text-astro-gray-200">target/</code>, and
+								<code class="font-mono text-astro-gray-200">dist/</code> trees, and binary
+								<code class="font-mono text-astro-gray-200">.dat</code> blobs.
+							</p>
+							<p class="mt-3 text-sm leading-relaxed text-astro-gray-300">
+								Ignored files also contain the search token, so an ignore-aware tool must skip them
+								to produce the correct result. Every run regenerates the corpus deterministically
+								from
+								<code class="font-mono text-astro-gray-200">benches/benchmark.py</code>.
+							</p>
+						</div>
+					</div>
 				</div>
-			</div>
+			</details>
 		</section>
 
-		{measuredViews.map(
-			({
-				env,
-				highlights,
-				startupRuns,
-				benchmarkRuns,
-				generatedAt,
-				indexSummary,
-				deltaSummary,
-				editSummary,
-				mcpSummary,
-				deltaVariants,
-				fanout,
-				fanoutBefore,
-				fanoutAfter,
-				fanoutStress,
-			}) => (
-			<section class="space-y-10">
-				<div class="flex flex-wrap items-end justify-between gap-4 border-b border-astro-gray-500/30 pb-5">
-					<div>
-						<p class="font-mono text-xs uppercase tracking-wider text-astro-purple-light">
-							Measured · {env.runner}
-						</p>
-						<h2 class="mt-1 font-heading text-2xl font-semibold text-white md:text-3xl">
-							{env.label}
-						</h2>
-						<p class="mt-2 text-sm text-astro-gray-300">{environmentMeta(env)}</p>
-						<p class="mt-1 text-xs text-astro-gray-300">
-							Median of {startupRuns ?? '—'} startup runs and {benchmarkRuns ?? '—'} search/map/read/feature
-							runs · measured {formatDate(generatedAt)}
-							{env.environment.runUrl && (
-								<>
-									{' · '}
-									<a
-										class="link-underline"
-										href={env.environment.runUrl}
-										target="_blank"
-										rel="noopener noreferrer"
-									>
-										workflow run
-									</a>
-								</>
-							)}
-							{env.environment.commit && (
-								<> · commit <code class="font-mono">{env.environment.commit.slice(0, 12)}</code></>
-							)}
-						</p>
-					</div>
-					<span class="inline-flex items-center gap-1.5 rounded-full border border-astro-green/40 bg-astro-green/10 px-3 py-1 text-xs font-mono text-astro-green">
-						<span class="h-1.5 w-1.5 rounded-full bg-astro-green"></span>
-						Measured
-					</span>
+		<section id="platform-results" class="scroll-mt-40 space-y-6">
+			<div class="flex flex-wrap items-end justify-between gap-3">
+				<div>
+					<p class="font-mono text-xs uppercase tracking-wider text-astro-purple-light">
+						Cross-platform results
+					</p>
+					<h2 class="mt-1 font-heading text-xl font-semibold text-white md:text-2xl">
+						Choose a platform
+					</h2>
+					<p class="mt-1 max-w-2xl text-sm text-astro-gray-300">
+						Only the selected operating system is shown, so results stay focused and easy to scan.
+					</p>
 				</div>
+				<p class="hidden text-xs text-astro-gray-300 sm:block">
+					Tip: use
+					<kbd class="rounded border border-astro-gray-500/60 bg-astro-dark-800 px-1.5 py-0.5 font-mono text-[10px]">
+						←
+					</kbd>
+					<kbd class="rounded border border-astro-gray-500/60 bg-astro-dark-800 px-1.5 py-0.5 font-mono text-[10px]">
+						→
+					</kbd>
+					to switch tabs
+				</p>
+			</div>
 
-				<div class="grid grid-cols-2 gap-4 lg:grid-cols-4">
-					{highlights.map((item) => (
-						<div class="rounded-xl border border-astro-purple/30 bg-astro-purple/[0.06] p-4 sm:p-5">
-							<p class="text-xs uppercase tracking-wider text-astro-gray-300">{item.label}</p>
-							<p class="mt-1 font-heading text-2xl font-bold text-white tabular-nums">
-								{item.value}
-							</p>
-							<p class="mt-1 text-[11px] leading-snug text-astro-gray-300">{item.detail}</p>
+			<div
+				class="sticky top-20 z-20 rounded-2xl border border-astro-gray-500/60 bg-astro-dark-900/90 p-2 shadow-xl backdrop-blur-md"
+				data-platform-switcher
+			>
+				<div role="tablist" aria-label="Benchmark platform" class="grid grid-cols-3 gap-2">
+					{measuredViews.map(({ env }, index) => {
+						const active = index === 0;
+						return (
+							<button
+								type="button"
+								role="tab"
+								id={`platform-tab-${env.os}`}
+								aria-controls={`platform-panel-${env.os}`}
+								aria-selected={active ? 'true' : 'false'}
+								tabindex={active ? 0 : -1}
+								data-platform-tab={env.os}
+								class="platform-tab flex min-w-0 items-center justify-between gap-2 rounded-xl border border-transparent px-3 py-2.5 text-left transition sm:gap-3 sm:px-4"
+							>
+								<span class="min-w-0">
+									<span class="block truncate text-sm font-semibold sm:text-base">{env.label}</span>
+									<span class="tab-meta mt-0.5 block truncate text-[11px] text-astro-gray-300">
+										{coresLabel(env)}
+										<span class="hidden sm:inline"> · {env.runner}</span>
+									</span>
+								</span>
+								<span class="hidden shrink-0 items-center gap-1.5 rounded-full border border-astro-green/30 bg-astro-green/10 px-2 py-0.5 font-mono text-[10px] text-astro-green md:inline-flex">
+									<span class="h-1.5 w-1.5 rounded-full bg-astro-green"></span>
+									Measured
+								</span>
+							</button>
+						);
+					})}
+				</div>
+			</div>
+
+			<noscript>
+				<style>
+					[data-platform-panel][hidden] {
+						display: block !important;
+					}
+				</style>
+			</noscript>
+
+			{measuredViews.map(
+				(
+					{
+						env,
+						highlights,
+						startupRuns,
+						benchmarkRuns,
+						generatedAt,
+						indexSummary,
+						deltaSummary,
+						editSummary,
+						mcpSummary,
+						deltaVariants,
+						fanout,
+						fanoutBefore,
+						fanoutAfter,
+						fanoutStress,
+						sectionLinks,
+					},
+					envIndex,
+				) => (
+					<div
+						id={`platform-panel-${env.os}`}
+						role="tabpanel"
+						aria-labelledby={`platform-tab-${env.os}`}
+						data-platform-panel={env.os}
+						hidden={envIndex !== 0}
+						class="scroll-mt-40 space-y-8 outline-none"
+					>
+						<div class="flex flex-wrap items-start justify-between gap-4 rounded-2xl border border-astro-gray-500/60 bg-gradient-to-br from-astro-dark-800/90 to-astro-dark-900/60 p-5 sm:p-6">
+							<div>
+								<p class="font-mono text-xs uppercase tracking-wider text-astro-purple-light">
+									Measured · {env.runner}
+								</p>
+								<h3 class="mt-1 font-heading text-2xl font-semibold text-white md:text-3xl">
+									{env.label}
+								</h3>
+								<p class="mt-2 text-sm text-astro-gray-300">{environmentMeta(env)}</p>
+								<p class="mt-1 text-xs text-astro-gray-300">
+									Median of {startupRuns ?? '—'} startup runs and {benchmarkRuns ?? '—'}{' '}
+									search/map/read/feature runs · measured {formatDate(generatedAt)}
+									{env.environment.runUrl && (
+										<>
+											{' · '}
+											<a
+												class="link-underline"
+												href={env.environment.runUrl}
+												target="_blank"
+												rel="noopener noreferrer"
+											>
+												workflow run
+											</a>
+										</>
+									)}
+									{env.environment.commit && (
+										<>
+											{' '}
+											· commit <code class="font-mono">{env.environment.commit.slice(0, 12)}</code>
+										</>
+									)}
+								</p>
+							</div>
+							<span class="inline-flex items-center gap-1.5 rounded-full border border-astro-green/40 bg-astro-green/10 px-3 py-1 text-xs font-mono text-astro-green">
+								<span class="h-1.5 w-1.5 rounded-full bg-astro-green"></span>
+								Measured
+							</span>
 						</div>
-					))}
-				</div>
 
-				<BenchmarkTable
-					title="Startup and memory"
-					description="Warm invocations of ripseek --version against the host shells. Peak memory is the OS-reported peak working set."
-					rows={env.startup}
-					footnote="One warmup run is discarded before timing. Shell baselines include the shell process itself."
-				/>
+						<div class="grid grid-cols-2 gap-4 lg:grid-cols-4">
+							{highlights.map((item) => (
+								<div class="rounded-xl border border-astro-purple/30 bg-astro-purple/[0.06] p-4 sm:p-5">
+									<p class="text-xs uppercase tracking-wider text-astro-gray-300">{item.label}</p>
+									<p class="mt-1 font-heading text-2xl font-bold text-white tabular-nums">
+										{item.value}
+									</p>
+									<p class="mt-1 text-[11px] leading-snug text-astro-gray-300">{item.detail}</p>
+								</div>
+							))}
+						</div>
 
-				<BenchmarkTable
-					title="Search"
-					description="Count, agent-mode, extension-filtered, regex, and --no-ignore scans against findstr and PowerShell Select-String."
-					rows={env.search}
-					footnote="ripseek rows respect .gitignore unless --no-ignore is shown. OS built-ins are not ignore-aware, so their timings include node_modules/, target/, and dist/. Agent mode (-a) stops at the default 100-result cap and is an early-exit workload, not identical work to a full count."
-				/>
+						<nav
+							aria-label={`${env.label} benchmark sections`}
+							class="flex flex-wrap items-center gap-2"
+						>
+							<span class="mr-1 font-mono text-[11px] uppercase tracking-wider text-astro-gray-300">
+								Jump to
+							</span>
+							{sectionLinks.map((link) => (
+								<a
+									href={`#${env.os}-${link.key}`}
+									class="rounded-full border border-astro-gray-500/60 bg-astro-dark-800/70 px-3 py-1 text-xs text-astro-gray-200 transition hover:border-astro-purple/60 hover:text-white"
+								>
+									{link.label}
+								</a>
+							))}
+						</nav>
 
-				<BenchmarkTable
-					title="Map"
-					description="Tree-sitter structural outline (text and JSON) compared with line-oriented regex definition scans."
-					rows={env.map}
-					footnote="map output is capped at 300 lines/symbols. The findstr and PowerShell baselines find definition-like lines with regexes; they do not parse an AST, strip function bodies, or emit signatures."
-				/>
-
-				<BenchmarkTable
-					title="Read"
-					description="Twelve files and inclusive 1-indexed line slices in one invocation versus a PowerShell pipeline."
-					rows={env.read}
-					footnote="Each baseline run uses one shell process with one Get-Content / Select-Object pass per target. ripseek memory-maps each target and emits only the requested lines."
-				/>
-
-				{env.index && env.index.length > 0 && (
-					<div class="space-y-4">
 						<BenchmarkTable
-							title="Indexing and reuse"
-							description="Cold full build (index --rebuild), incremental reuse (index), stats inspection, and freshness checks on the same corpus."
-							rows={env.index}
-							footnote="Unindexed rows are measured with .ripseek/ absent. Sidecars live under .ripseek/ and are measured after the index rows."
+							id={`${env.os}-startup`}
+							title="Startup and memory"
+							description="Warm invocations of ripseek --version against the host shells. Peak memory is the OS-reported peak working set."
+							rows={env.startup}
+							footnote="One warmup run is discarded before timing. Shell baselines include the shell process itself."
 						/>
 
-						{indexSummary && (
-							<div class="grid grid-cols-1 gap-6 lg:grid-cols-2">
-								<div class="rounded-xl border border-astro-gray-500/60 bg-astro-dark-800/80 p-6">
-									<h4 class="font-heading text-base font-semibold text-white">Index summary</h4>
-									<dl class="mt-4 grid grid-cols-2 gap-x-6 gap-y-3 text-sm sm:grid-cols-3">
-										<div>
-											<dt class="text-xs uppercase tracking-wider text-astro-gray-300">
-												Indexed files
-											</dt>
-											<dd class="mt-0.5 font-mono tabular-nums text-white">
-												{formatCount(indexSummary.files)}
-											</dd>
-										</div>
-										<div>
-											<dt class="text-xs uppercase tracking-wider text-astro-gray-300">
-												Symbols
-											</dt>
-											<dd class="mt-0.5 font-mono tabular-nums text-white">
-												{formatCount(indexSummary.symbols)}
-											</dd>
-										</div>
-										<div>
-											<dt class="text-xs uppercase tracking-wider text-astro-gray-300">
-												Imports
-											</dt>
-											<dd class="mt-0.5 font-mono tabular-nums text-white">
-												{formatCount(indexSummary.imports)}
-											</dd>
-										</div>
-										<div>
-											<dt class="text-xs uppercase tracking-wider text-astro-gray-300">
-												Raw calls
-											</dt>
-											<dd class="mt-0.5 font-mono tabular-nums text-white">
-												{formatCount(indexSummary.rawCalls)}
-											</dd>
-										</div>
-										<div>
-											<dt class="text-xs uppercase tracking-wider text-astro-gray-300">
-												Stored call-graph edges
-											</dt>
-											<dd class="mt-0.5 font-mono tabular-nums text-white">
-												{formatCount(indexSummary.edges)}
-											</dd>
-										</div>
-										<div>
-											<dt class="text-xs uppercase tracking-wider text-astro-gray-300">
-												index.bin size
-											</dt>
-											<dd class="mt-0.5 font-mono tabular-nums text-white">
-												{formatBytes(indexSummary.indexSizeBytes)}
-											</dd>
-										</div>
-									</dl>
-									{indexSummary.sidecars && indexSummary.sidecars.length > 0 && (
-										<p class="mt-4 text-xs leading-relaxed text-astro-gray-300">
-											Sidecars:{' '}
-											{indexSummary.sidecars.map((sidecar, index) => (
-												<span>
-													{index > 0 && ' · '}
-													<code class="font-mono text-astro-gray-200">{sidecar.name}</code>{' '}
-													{formatBytes(sidecar.bytes)}
-												</span>
-											))}
-										</p>
-									)}
-								</div>
+						<BenchmarkTable
+							id={`${env.os}-search`}
+							title="Search"
+							description="Count, agent-mode, extension-filtered, regex, and --no-ignore scans against findstr and PowerShell Select-String."
+							rows={env.search}
+							footnote="ripseek rows respect .gitignore unless --no-ignore is shown. OS built-ins are not ignore-aware, so their timings include node_modules/, target/, and dist/. Agent mode (-a) stops at the default 100-result cap and is an early-exit workload, not identical work to a full count."
+						/>
 
-								<div class="rounded-xl border border-astro-gray-500/60 bg-astro-dark-800/80 p-6">
-									<h4 class="font-heading text-base font-semibold text-white">
-										Cross-file edge fanout cap
-									</h4>
-									<p class="mt-1 text-xs text-astro-gray-300">
-										<code class="font-mono text-astro-gray-200">
-											MAX_CROSS_FILE_FANOUT = {fanout?.cap ?? 32}
-										</code>
-									</p>
-									<table class="mt-4 w-full text-left text-sm">
-										<thead>
-											<tr class="border-b border-astro-gray-500/40 text-xs uppercase tracking-wider text-astro-gray-300">
-												<th scope="col" class="py-2 pr-4 font-medium">Metric</th>
-												<th scope="col" class="py-2 pr-4 text-right font-medium">Baseline</th>
-												<th scope="col" class="py-2 pr-4 text-right font-medium">Current</th>
-												<th scope="col" class="py-2 text-right font-medium">Change</th>
-											</tr>
-										</thead>
-										<tbody class="divide-y divide-astro-gray-500/25">
-											<tr>
-												<td class="py-2.5 pr-4 text-astro-gray-200">Call-graph edges</td>
-												<td class="py-2.5 pr-4 text-right font-mono tabular-nums text-astro-gray-300">
-													{formatCount(fanoutBefore?.edges)}
-												</td>
-												<td class="py-2.5 pr-4 text-right font-mono tabular-nums text-white">
-													{formatCount(fanoutAfter?.edges)}
-												</td>
-												<td class="py-2.5 text-right font-mono tabular-nums text-astro-gray-200">
-													{formatSignedPct(fanout?.edgeReductionPct)}
-												</td>
-											</tr>
-											<tr>
-												<td class="py-2.5 pr-4 text-astro-gray-200">
-													<code class="font-mono">index.bin</code> size
-												</td>
-												<td class="py-2.5 pr-4 text-right font-mono tabular-nums text-astro-gray-300">
-													{formatBytes(fanoutBefore?.indexSizeBytes)}
-												</td>
-												<td class="py-2.5 pr-4 text-right font-mono tabular-nums text-white">
-													{formatBytes(fanoutAfter?.indexSizeBytes)}
-												</td>
-												<td class="py-2.5 text-right font-mono tabular-nums text-astro-gray-200">
-													{formatSignedPct(fanout?.sizeReductionPct)}
-												</td>
-											</tr>
-										</tbody>
-									</table>
-									{(fanoutBefore?.version || fanoutAfter?.version) && (
-										<p class="mt-3 text-xs leading-relaxed text-astro-gray-300">
-											Baseline:{' '}
-											<code class="font-mono text-astro-gray-200">
-												{fanoutBefore?.version ?? 'baseline binary'}
-											</code>{' '}
-											· Current:{' '}
-											<code class="font-mono text-astro-gray-200">
-												{fanoutAfter?.version ?? 'current binary'}
-											</code>
-											. Negative percentages are reductions.
-										</p>
-									)}
-									{fanoutBefore?.error && (
-										<p class="mt-3 text-xs leading-relaxed text-astro-red">{fanoutBefore.error}</p>
-									)}
-									{fanout?.note && (
-										<p class="mt-3 text-xs leading-relaxed text-astro-gray-300">{fanout.note}</p>
-									)}
-									{fanoutStress && !fanoutStress.error && (
-										<div class="mt-5 border-t border-astro-gray-500/30 pt-4">
-											<h5 class="font-heading text-sm font-semibold text-white">
-												High-fanout stress check
-											</h5>
-											<p class="mt-1 text-xs leading-relaxed text-astro-gray-300">
-												Deterministic micro-corpus: {formatCount(fanoutStress.definitions)} Rust files
-												each define <code class="font-mono text-astro-gray-200">shared_target()</code>,
-												and one caller invokes it without importing any of them.
+						<BenchmarkTable
+							id={`${env.os}-map`}
+							title="Map"
+							description="Tree-sitter structural outline (text and JSON) compared with line-oriented regex definition scans."
+							rows={env.map}
+							footnote="map output is capped at 300 lines/symbols. The findstr and PowerShell baselines find definition-like lines with regexes; they do not parse an AST, strip function bodies, or emit signatures."
+						/>
+
+						<BenchmarkTable
+							id={`${env.os}-read`}
+							title="Read"
+							description="Twelve files and inclusive 1-indexed line slices in one invocation versus a PowerShell pipeline."
+							rows={env.read}
+							footnote="Each baseline run uses one shell process with one Get-Content / Select-Object pass per target. ripseek memory-maps each target and emits only the requested lines."
+						/>
+
+						{env.index && env.index.length > 0 && (
+							<div id={`${env.os}-index`} class="scroll-mt-40 space-y-4">
+								<BenchmarkTable
+									title="Indexing and reuse"
+									description="Cold full build (index --rebuild), incremental reuse (index), stats inspection, and freshness checks on the same corpus."
+									rows={env.index}
+									footnote="Unindexed rows are measured with .ripseek/ absent. Sidecars live under .ripseek/ and are measured after the index rows."
+								/>
+
+								{indexSummary && (
+									<div class="grid grid-cols-1 gap-6 lg:grid-cols-2">
+										<div class="rounded-xl border border-astro-gray-500/60 bg-astro-dark-800/80 p-6">
+											<h4 class="font-heading text-base font-semibold text-white">Index summary</h4>
+											<dl class="mt-4 grid grid-cols-2 gap-x-6 gap-y-3 text-sm sm:grid-cols-3">
+												<div>
+													<dt class="text-xs uppercase tracking-wider text-astro-gray-300">
+														Indexed files
+													</dt>
+													<dd class="mt-0.5 font-mono tabular-nums text-white">
+														{formatCount(indexSummary.files)}
+													</dd>
+												</div>
+												<div>
+													<dt class="text-xs uppercase tracking-wider text-astro-gray-300">
+														Symbols
+													</dt>
+													<dd class="mt-0.5 font-mono tabular-nums text-white">
+														{formatCount(indexSummary.symbols)}
+													</dd>
+												</div>
+												<div>
+													<dt class="text-xs uppercase tracking-wider text-astro-gray-300">
+														Imports
+													</dt>
+													<dd class="mt-0.5 font-mono tabular-nums text-white">
+														{formatCount(indexSummary.imports)}
+													</dd>
+												</div>
+												<div>
+													<dt class="text-xs uppercase tracking-wider text-astro-gray-300">
+														Raw calls
+													</dt>
+													<dd class="mt-0.5 font-mono tabular-nums text-white">
+														{formatCount(indexSummary.rawCalls)}
+													</dd>
+												</div>
+												<div>
+													<dt class="text-xs uppercase tracking-wider text-astro-gray-300">
+														Stored call-graph edges
+													</dt>
+													<dd class="mt-0.5 font-mono tabular-nums text-white">
+														{formatCount(indexSummary.edges)}
+													</dd>
+												</div>
+												<div>
+													<dt class="text-xs uppercase tracking-wider text-astro-gray-300">
+														index.bin size
+													</dt>
+													<dd class="mt-0.5 font-mono tabular-nums text-white">
+														{formatBytes(indexSummary.indexSizeBytes)}
+													</dd>
+												</div>
+											</dl>
+											{indexSummary.sidecars && indexSummary.sidecars.length > 0 && (
+												<p class="mt-4 text-xs leading-relaxed text-astro-gray-300">
+													Sidecars:{' '}
+													{indexSummary.sidecars.map((sidecar, index) => (
+														<span>
+															{index > 0 && ' · '}
+															<code class="font-mono text-astro-gray-200">{sidecar.name}</code>{' '}
+															{formatBytes(sidecar.bytes)}
+														</span>
+													))}
+												</p>
+											)}
+										</div>
+
+										<div class="rounded-xl border border-astro-gray-500/60 bg-astro-dark-800/80 p-6">
+											<h4 class="font-heading text-base font-semibold text-white">
+												Cross-file edge fanout cap
+											</h4>
+											<p class="mt-1 text-xs text-astro-gray-300">
+												<code class="font-mono text-astro-gray-200">
+													MAX_CROSS_FILE_FANOUT = {fanout?.cap ?? 32}
+												</code>
 											</p>
-											<table class="mt-3 w-full text-left text-sm">
+											<table class="mt-4 w-full text-left text-sm">
 												<thead>
 													<tr class="border-b border-astro-gray-500/40 text-xs uppercase tracking-wider text-astro-gray-300">
-														<th scope="col" class="py-2 pr-4 font-medium">Metric</th>
-														<th scope="col" class="py-2 pr-4 text-right font-medium">Baseline</th>
-														<th scope="col" class="py-2 pr-4 text-right font-medium">Current</th>
-														<th scope="col" class="py-2 text-right font-medium">Change</th>
+														<th scope="col" class="py-2 pr-4 font-medium">
+															Metric
+														</th>
+														<th scope="col" class="py-2 pr-4 text-right font-medium">
+															Baseline
+														</th>
+														<th scope="col" class="py-2 pr-4 text-right font-medium">
+															Current
+														</th>
+														<th scope="col" class="py-2 text-right font-medium">
+															Change
+														</th>
 													</tr>
 												</thead>
 												<tbody class="divide-y divide-astro-gray-500/25">
 													<tr>
 														<td class="py-2.5 pr-4 text-astro-gray-200">Call-graph edges</td>
 														<td class="py-2.5 pr-4 text-right font-mono tabular-nums text-astro-gray-300">
-															{formatCount(fanoutStress.before?.edges)}
+															{formatCount(fanoutBefore?.edges)}
 														</td>
 														<td class="py-2.5 pr-4 text-right font-mono tabular-nums text-white">
-															{formatCount(fanoutStress.after?.edges)}
+															{formatCount(fanoutAfter?.edges)}
 														</td>
 														<td class="py-2.5 text-right font-mono tabular-nums text-astro-gray-200">
-															{formatSignedPct(fanoutStress.edgeReductionPct)}
+															{formatSignedPct(fanout?.edgeReductionPct)}
 														</td>
 													</tr>
 													<tr>
@@ -702,188 +885,289 @@ const measuredViews = (measuredEnvironments as FeatureEnvironment[]).map((env) =
 															<code class="font-mono">index.bin</code> size
 														</td>
 														<td class="py-2.5 pr-4 text-right font-mono tabular-nums text-astro-gray-300">
-															{formatBytes(fanoutStress.before?.indexSizeBytes)}
+															{formatBytes(fanoutBefore?.indexSizeBytes)}
 														</td>
 														<td class="py-2.5 pr-4 text-right font-mono tabular-nums text-white">
-															{formatBytes(fanoutStress.after?.indexSizeBytes)}
+															{formatBytes(fanoutAfter?.indexSizeBytes)}
 														</td>
 														<td class="py-2.5 text-right font-mono tabular-nums text-astro-gray-200">
-															{formatSignedPct(fanoutStress.sizeReductionPct)}
+															{formatSignedPct(fanout?.sizeReductionPct)}
 														</td>
 													</tr>
 												</tbody>
 											</table>
-											{fanoutStress.note && (
+											{(fanoutBefore?.version || fanoutAfter?.version) && (
 												<p class="mt-3 text-xs leading-relaxed text-astro-gray-300">
-													{fanoutStress.note}
+													Baseline:{' '}
+													<code class="font-mono text-astro-gray-200">
+														{fanoutBefore?.version ?? 'baseline binary'}
+													</code>{' '}
+													· Current:{' '}
+													<code class="font-mono text-astro-gray-200">
+														{fanoutAfter?.version ?? 'current binary'}
+													</code>
+													. Negative percentages are reductions.
+												</p>
+											)}
+											{fanoutBefore?.error && (
+												<p class="mt-3 text-xs leading-relaxed text-astro-red">
+													{fanoutBefore.error}
+												</p>
+											)}
+											{fanout?.note && (
+												<p class="mt-3 text-xs leading-relaxed text-astro-gray-300">
+													{fanout.note}
+												</p>
+											)}
+											{fanoutStress && !fanoutStress.error && (
+												<div class="mt-5 border-t border-astro-gray-500/30 pt-4">
+													<h5 class="font-heading text-sm font-semibold text-white">
+														High-fanout stress check
+													</h5>
+													<p class="mt-1 text-xs leading-relaxed text-astro-gray-300">
+														Deterministic micro-corpus: {formatCount(fanoutStress.definitions)} Rust
+														files each define{' '}
+														<code class="font-mono text-astro-gray-200">shared_target()</code>, and
+														one caller invokes it without importing any of them.
+													</p>
+													<table class="mt-3 w-full text-left text-sm">
+														<thead>
+															<tr class="border-b border-astro-gray-500/40 text-xs uppercase tracking-wider text-astro-gray-300">
+																<th scope="col" class="py-2 pr-4 font-medium">
+																	Metric
+																</th>
+																<th scope="col" class="py-2 pr-4 text-right font-medium">
+																	Baseline
+																</th>
+																<th scope="col" class="py-2 pr-4 text-right font-medium">
+																	Current
+																</th>
+																<th scope="col" class="py-2 text-right font-medium">
+																	Change
+																</th>
+															</tr>
+														</thead>
+														<tbody class="divide-y divide-astro-gray-500/25">
+															<tr>
+																<td class="py-2.5 pr-4 text-astro-gray-200">Call-graph edges</td>
+																<td class="py-2.5 pr-4 text-right font-mono tabular-nums text-astro-gray-300">
+																	{formatCount(fanoutStress.before?.edges)}
+																</td>
+																<td class="py-2.5 pr-4 text-right font-mono tabular-nums text-white">
+																	{formatCount(fanoutStress.after?.edges)}
+																</td>
+																<td class="py-2.5 text-right font-mono tabular-nums text-astro-gray-200">
+																	{formatSignedPct(fanoutStress.edgeReductionPct)}
+																</td>
+															</tr>
+															<tr>
+																<td class="py-2.5 pr-4 text-astro-gray-200">
+																	<code class="font-mono">index.bin</code> size
+																</td>
+																<td class="py-2.5 pr-4 text-right font-mono tabular-nums text-astro-gray-300">
+																	{formatBytes(fanoutStress.before?.indexSizeBytes)}
+																</td>
+																<td class="py-2.5 pr-4 text-right font-mono tabular-nums text-white">
+																	{formatBytes(fanoutStress.after?.indexSizeBytes)}
+																</td>
+																<td class="py-2.5 text-right font-mono tabular-nums text-astro-gray-200">
+																	{formatSignedPct(fanoutStress.sizeReductionPct)}
+																</td>
+															</tr>
+														</tbody>
+													</table>
+													{fanoutStress.note && (
+														<p class="mt-3 text-xs leading-relaxed text-astro-gray-300">
+															{fanoutStress.note}
+														</p>
+													)}
+												</div>
+											)}
+											{fanoutStress?.error && (
+												<p class="mt-3 text-xs leading-relaxed text-astro-red">
+													{fanoutStress.error}
 												</p>
 											)}
 										</div>
-									)}
-									{fanoutStress?.error && (
-										<p class="mt-3 text-xs leading-relaxed text-astro-red">{fanoutStress.error}</p>
-									)}
-								</div>
+									</div>
+								)}
 							</div>
 						)}
-					</div>
-				)}
 
-				{env.indexed && env.indexed.length > 0 && (
-					<BenchmarkTable
-						title="Indexed vs unindexed"
-						description="map, sym, search --shape, and search --dedup measured with .ripseek/index.bin absent and with a fresh index. sym compares full bodies against --signature-only."
-						rows={env.indexed}
-						footnote="Unindexed feature rows run before the cold index build. Indexed rows reuse the fresh index. map includes --max-per-file; search --shape and --dedup scan multiple paths (src/rust, src/java)."
-					/>
-				)}
+						{env.indexed && env.indexed.length > 0 && (
+							<BenchmarkTable
+								id={`${env.os}-indexed`}
+								title="Indexed vs unindexed"
+								description="map, sym, search --shape, and search --dedup measured with .ripseek/index.bin absent and with a fresh index. sym compares full bodies against --signature-only."
+								rows={env.indexed}
+								footnote="Unindexed feature rows run before the cold index build. Indexed rows reuse the fresh index. map includes --max-per-file; search --shape and --dedup scan multiple paths (src/rust, src/java)."
+							/>
+						)}
 
-				{env.impact && env.impact.length > 0 && (
-					<BenchmarkTable
-						title="Impact"
-						description="Blast-radius diffusion on representative Rust and TypeScript symbols at --depth 2 and the default depth (4)."
-						rows={env.impact}
-						footnote="Impact paths read from the fresh .ripseek/index.bin built above."
-					/>
-				)}
+						{env.impact && env.impact.length > 0 && (
+							<BenchmarkTable
+								id={`${env.os}-impact`}
+								title="Impact"
+								description="Blast-radius diffusion on representative Rust and TypeScript symbols at --depth 2 and the default depth (4)."
+								rows={env.impact}
+								footnote="Impact paths read from the fresh .ripseek/index.bin built above."
+							/>
+						)}
 
-				{env.pack && env.pack.length > 0 && (
-					<BenchmarkTable
-						title="Pack"
-						description="Token-budgeted context packing for a representative query at 400, 1,500, and 4,000 token budgets."
-						rows={env.pack}
-						footnote="Each row returns the densest relevant context slice under the requested hard output budget."
-					/>
-				)}
+						{env.pack && env.pack.length > 0 && (
+							<BenchmarkTable
+								id={`${env.os}-pack`}
+								title="Pack"
+								description="Token-budgeted context packing for a representative query at 400, 1,500, and 4,000 token budgets."
+								rows={env.pack}
+								footnote="Each row returns the densest relevant context slice under the requested hard output budget."
+							/>
+						)}
 
-				{env.delta && env.delta.length > 0 && (
-					<div class="space-y-4">
-						<BenchmarkTable
-							title="Delta reads"
-							description="First read versus an unchanged @hash stub in the same session. Session state is reset before each first-read iteration."
-							rows={env.delta}
-							footnote="Bytes are measured from raw UTF-8 stdout output. Token savings are approximate (UTF-8 characters // 4)."
-						/>
-						{deltaVariants.length > 0 && (
-							<div class="overflow-x-auto rounded-xl border border-astro-gray-500/60 bg-astro-dark-800/80">
-								<table class="w-full min-w-[780px] text-left text-sm">
-									<thead>
-										<tr class="border-b border-astro-gray-500/50 text-xs uppercase tracking-wider text-astro-gray-300">
-											<th scope="col" class="px-6 py-3.5 font-medium">Read mode</th>
-											<th scope="col" class="px-6 py-3.5 text-right font-medium">First read</th>
-											<th scope="col" class="px-6 py-3.5 text-right font-medium">Unchanged stub</th>
-											<th scope="col" class="px-6 py-3.5 text-right font-medium">Bytes saved</th>
-											<th scope="col" class="px-6 py-3.5 text-right font-medium">Tokens saved (est.)</th>
-											<th scope="col" class="px-6 py-3.5 font-medium">Stub hashes</th>
-										</tr>
-									</thead>
-									<tbody class="divide-y divide-astro-gray-500/30">
-										{deltaVariants.map(({ label, variant }) => (
-											<tr>
-												<td class="px-6 py-3.5 align-top whitespace-nowrap">
-													<code class="font-mono text-xs text-astro-gray-100">{label}</code>
-												</td>
-												<td class="px-6 py-3.5 text-right align-top font-mono tabular-nums text-astro-gray-200 whitespace-nowrap">
-													{formatBytes(variant.firstBytes)}
-												</td>
-												<td class="px-6 py-3.5 text-right align-top font-mono tabular-nums text-astro-gray-200 whitespace-nowrap">
-													{formatBytes(variant.stubBytes)}
-												</td>
-												<td class="px-6 py-3.5 text-right align-top font-mono tabular-nums text-white whitespace-nowrap">
-													{formatBytes(variant.bytesSaved)} ({typeof variant.bytesSavedPct === 'number'
-														? variant.bytesSavedPct.toFixed(1)
-														: '—'}%)
-												</td>
-												<td class="px-6 py-3.5 text-right align-top font-mono tabular-nums text-astro-gray-200 whitespace-nowrap">
-													{formatCount(variant.tokensSavedEst)}
-												</td>
-												<td class="px-6 py-3.5 align-top font-mono text-xs text-astro-gray-300">
-													{formatHashes(variant.stubHashes)}
-												</td>
-											</tr>
-										))}
-									</tbody>
-								</table>
+						{env.delta && env.delta.length > 0 && (
+							<div id={`${env.os}-delta`} class="scroll-mt-40 space-y-4">
+								<BenchmarkTable
+									title="Delta reads"
+									description="First read versus an unchanged @hash stub in the same session. Session state is reset before each first-read iteration."
+									rows={env.delta}
+									footnote="Bytes are measured from raw UTF-8 stdout output. Token savings are approximate (UTF-8 characters // 4)."
+								/>
+								{deltaVariants.length > 0 && (
+									<div class="overflow-x-auto rounded-xl border border-astro-gray-500/60 bg-astro-dark-800/80">
+										<table class="w-full min-w-[780px] text-left text-sm">
+											<thead>
+												<tr class="border-b border-astro-gray-500/50 text-xs uppercase tracking-wider text-astro-gray-300">
+													<th scope="col" class="px-6 py-3.5 font-medium">
+														Read mode
+													</th>
+													<th scope="col" class="px-6 py-3.5 text-right font-medium">
+														First read
+													</th>
+													<th scope="col" class="px-6 py-3.5 text-right font-medium">
+														Unchanged stub
+													</th>
+													<th scope="col" class="px-6 py-3.5 text-right font-medium">
+														Bytes saved
+													</th>
+													<th scope="col" class="px-6 py-3.5 text-right font-medium">
+														Tokens saved (est.)
+													</th>
+													<th scope="col" class="px-6 py-3.5 font-medium">
+														Stub hashes
+													</th>
+												</tr>
+											</thead>
+											<tbody class="divide-y divide-astro-gray-500/30">
+												{deltaVariants.map(({ label, variant }) => (
+													<tr>
+														<td class="px-6 py-3.5 align-top whitespace-nowrap">
+															<code class="font-mono text-xs text-astro-gray-100">{label}</code>
+														</td>
+														<td class="px-6 py-3.5 text-right align-top font-mono tabular-nums text-astro-gray-200 whitespace-nowrap">
+															{formatBytes(variant.firstBytes)}
+														</td>
+														<td class="px-6 py-3.5 text-right align-top font-mono tabular-nums text-astro-gray-200 whitespace-nowrap">
+															{formatBytes(variant.stubBytes)}
+														</td>
+														<td class="px-6 py-3.5 text-right align-top font-mono tabular-nums text-white whitespace-nowrap">
+																													{formatBytes(variant.bytesSaved)} ({typeof variant.bytesSavedPct === 'number'
+															? variant.bytesSavedPct.toFixed(1)
+															: '—'}%)
+														</td>
+														<td class="px-6 py-3.5 text-right align-top font-mono tabular-nums text-astro-gray-200 whitespace-nowrap">
+															{formatCount(variant.tokensSavedEst)}
+														</td>
+														<td class="px-6 py-3.5 align-top font-mono text-xs text-astro-gray-300">
+															{formatHashes(variant.stubHashes)}
+														</td>
+													</tr>
+												))}
+											</tbody>
+										</table>
+									</div>
+								)}
+								{deltaSummary && (
+									<p class="text-xs leading-relaxed text-astro-gray-300">
+										Delta targets: {deltaSummary.targetCount ?? 0} files
+										{deltaSummary.tokensEstimate && (
+											<>
+												{' '}
+												· token estimate:{' '}
+												<code class="font-mono">{deltaSummary.tokensEstimate}</code>
+											</>
+										)}
+										.
+									</p>
+								)}
 							</div>
 						)}
-						{deltaSummary && (
-							<p class="text-xs leading-relaxed text-astro-gray-300">
-								Delta targets: {deltaSummary.targetCount ?? 0} files
-								{deltaSummary.tokensEstimate && (
-									<> · token estimate: <code class="font-mono">{deltaSummary.tokensEstimate}</code></>
-								)}
-								.
-							</p>
-						)}
-					</div>
-				)}
 
-				{env.edit && env.edit.length > 0 && (
-					<div class="space-y-4">
-						<BenchmarkTable
-							title="Edit and undo safety"
-							description="edit --stdin and undo run against a temporary copy of three Rust files; the corpus is never modified."
-							rows={env.edit}
-							footnote="Each edit creates a checkpoint; the following undo restores it. Restored files are verified byte-for-byte."
-						/>
-						{editSummary && (
-							<p class="text-xs leading-relaxed text-astro-gray-300">
-								Edited <strong class="font-medium text-astro-gray-100">{editSummary.filesEdited ?? 0}</strong>
-								{' '}files in a temporary copy; checkpoint{' '}
-								<code class="font-mono text-astro-gray-200">{editSummary.checkpointFiles ?? 0}</code>
-								{' '}artifacts ({formatBytes(editSummary.checkpointBytes)}); restore verified:{' '}
-								<strong class="font-medium text-astro-gray-100">
-									{editSummary.verifiedRestore ? 'yes' : 'no'}
-								</strong>
-								.
-								{editSummary.error && (
-									<span class="text-astro-red"> {editSummary.error}</span>
-								)}
-							</p>
-						)}
-					</div>
-				)}
-
-				{env.mcp && env.mcp.length > 0 && (
-					<div class="space-y-4">
-						<BenchmarkTable
-							title="Warm MCP (serve --mcp)"
-							description="Newline-delimited JSON-RPC over stdio: initialize handshake, fresh-server first calls, and repeated warm calls on one initialized server."
-							rows={env.mcp}
-							footnote="First-call rows spawn a fresh server per run and include spawn + initialize + tools/call + shutdown, comparable to fresh CLI rows. Warm rows reuse one initialized server after a discarded warmup call and time tools/call only. Warm read --session calls return unchanged @hash stubs and are compared with the CLI unchanged-stub row."
-						/>
-						{mcpSummary && (
-							<p class="text-xs leading-relaxed text-astro-gray-300">
-								Transport: {mcpSummary.transport ?? 'newline-delimited JSON-RPC over stdio'}
-								{' · '}protocol{' '}
-								<code class="font-mono text-astro-gray-200">
-									{mcpSummary.protocolVersion ?? '2025-06-18'}
-								</code>
-								{mcpSummary.serverInfo?.name && (
-									<>
-										{' · server '}
+						{env.edit && env.edit.length > 0 && (
+							<div id={`${env.os}-edit`} class="scroll-mt-40 space-y-4">
+								<BenchmarkTable
+									title="Edit and undo safety"
+									description="edit --stdin and undo run against a temporary copy of three Rust files; the corpus is never modified."
+									rows={env.edit}
+									footnote="Each edit creates a checkpoint; the following undo restores it. Restored files are verified byte-for-byte."
+								/>
+								{editSummary && (
+									<p class="text-xs leading-relaxed text-astro-gray-300">
+										Edited{' '}
+										<strong class="font-medium text-astro-gray-100">
+											{editSummary.filesEdited ?? 0}
+										</strong>{' '}
+										files in a temporary copy; checkpoint{' '}
 										<code class="font-mono text-astro-gray-200">
-											{mcpSummary.serverInfo.name}
-											{mcpSummary.serverInfo.version
-												? ` ${mcpSummary.serverInfo.version}`
-												: ''}
-										</code>
-									</>
+											{editSummary.checkpointFiles ?? 0}
+										</code>{' '}
+										artifacts ({formatBytes(editSummary.checkpointBytes)}); restore verified:{' '}
+										<strong class="font-medium text-astro-gray-100">
+											{editSummary.verifiedRestore ? 'yes' : 'no'}
+										</strong>
+										.{editSummary.error && <span class="text-astro-red"> {editSummary.error}</span>}
+									</p>
 								)}
-								.
-							</p>
+							</div>
+						)}
+
+						{env.mcp && env.mcp.length > 0 && (
+							<div id={`${env.os}-mcp`} class="scroll-mt-40 space-y-4">
+								<BenchmarkTable
+									title="Warm MCP (serve --mcp)"
+									description="Newline-delimited JSON-RPC over stdio: initialize handshake, fresh-server first calls, and repeated warm calls on one initialized server."
+									rows={env.mcp}
+									footnote="First-call rows spawn a fresh server per run and include spawn + initialize + tools/call + shutdown, comparable to fresh CLI rows. Warm rows reuse one initialized server after a discarded warmup call and time tools/call only. Warm read --session calls return unchanged @hash stubs and are compared with the CLI unchanged-stub row."
+								/>
+								{mcpSummary && (
+									<p class="text-xs leading-relaxed text-astro-gray-300">
+										Transport: {mcpSummary.transport ?? 'newline-delimited JSON-RPC over stdio'}
+										{' · '}protocol{' '}
+										<code class="font-mono text-astro-gray-200">
+											{mcpSummary.protocolVersion ?? '2025-06-18'}
+										</code>
+										{mcpSummary.serverInfo?.name && (
+											<>
+												{' · server '}
+												<code class="font-mono text-astro-gray-200">
+													{mcpSummary.serverInfo.name}
+													{mcpSummary.serverInfo.version ? ` ${mcpSummary.serverInfo.version}` : ''}
+												</code>
+											</>
+										)}
+										.
+									</p>
+								)}
+							</div>
 						)}
 					</div>
-				)}
-			</section>
-		))}
+				),
+			)}
+		</section>
 
 		{pendingEnvironments.length > 0 && (
 			<section>
 				<div class="mb-5 flex flex-wrap items-baseline justify-between gap-2">
-					<h2 class="font-heading text-xl font-semibold text-white md:text-2xl">
-						Pending runners
-					</h2>
+					<h2 class="font-heading text-xl font-semibold text-white md:text-2xl">Pending runners</h2>
 					<a
 						class="link-underline text-xs text-astro-gray-300"
 						href={actionsUrl}
@@ -907,8 +1191,10 @@ const measuredViews = (measuredEnvironments as FeatureEnvironment[]).map((env) =
 							</p>
 							<p class="mt-2 text-sm leading-relaxed text-astro-gray-300">
 								The Cross-Platform Benchmarks workflow measures this operating system against its
-								native baselines and uploads <code class="font-mono text-astro-gray-200">bench-results/{env.os}.json</code>.
-								Merged results are auto-committed after the workflow run and appear here and in BENCHMARKS.md.
+								native baselines and uploads{' '}
+								<code class="font-mono text-astro-gray-200">bench-results/{env.os}.json</code>.
+								Merged results are auto-committed after the workflow run and appear here and in
+								BENCHMARKS.md.
 							</p>
 						</article>
 					))}
@@ -926,24 +1212,28 @@ const measuredViews = (measuredEnvironments as FeatureEnvironment[]).map((env) =
 			<div class="rounded-xl border border-astro-gray-500/60 bg-astro-dark-800/80 p-6">
 				<ul class="space-y-2.5 text-sm leading-relaxed text-astro-gray-200">
 					<li>
-						<strong class="font-medium text-white">Warm startup:</strong> one warmup run, then ten runs;
-						the median wall-clock time is reported.
+						<strong class="font-medium text-white">Warm startup:</strong> one warmup run, then ten
+						runs; the median wall-clock time is reported.
 					</li>
 					<li>
-						<strong class="font-medium text-white">Search, map, read, features:</strong> one warmup run,
-						then the configured number of runs (three by default); the median is reported with min–max
-						spread. Delta reads, edit/undo cycles, and MCP first calls reset state between iterations.
+						<strong class="font-medium text-white">Search, map, read, features:</strong> one warmup
+						run, then the configured number of runs (three by default); the median is reported with
+						min–max spread. Delta reads, edit/undo cycles, and MCP first calls reset state between
+						iterations.
 					</li>
 					<li>
 						<strong class="font-medium text-white">Peak memory:</strong>
 						<code class="font-mono text-xs">PeakWorkingSetSize</code> on Windows and
-						<code class="font-mono text-xs">ru_maxrss</code> from <code class="font-mono text-xs">wait4</code>
-						on macOS/Linux. Values are per measured process; shell baselines include the shell process.
+						<code class="font-mono text-xs">ru_maxrss</code> from{' '}
+						<code class="font-mono text-xs">wait4</code>
+						on macOS/Linux. Values are per measured process; shell baselines include the shell
+						process.
 					</li>
 					<li>
 						<strong class="font-medium text-white">End-to-end commands:</strong> every row includes
 						process startup, traversal, matching, and output formatting. Output is discarded to
-						<code class="font-mono text-xs">NUL</code> or <code class="font-mono text-xs">/dev/null</code>
+						<code class="font-mono text-xs">NUL</code> or{' '}
+						<code class="font-mono text-xs">/dev/null</code>
 						so terminal rendering does not dominate.
 					</li>
 					<li>
@@ -954,18 +1244,21 @@ const measuredViews = (measuredEnvironments as FeatureEnvironment[]).map((env) =
 						<code class="font-mono text-xs">node_modules/</code>,
 						<code class="font-mono text-xs">target/</code>, and
 						<code class="font-mono text-xs">dist/</code> too. The
-						<code class="font-mono text-xs">ripseek --no-ignore</code> row shows the same file set for a
-						like-for-like throughput comparison.
+						<code class="font-mono text-xs">ripseek --no-ignore</code> row shows the same file set
+						for a like-for-like throughput comparison.
 					</li>
 					<li>
 						<strong class="font-medium text-white">Agent mode is an early exit:</strong>
-						<code class="font-mono text-xs">-a</code> stops at 100 results by default, so its time is
-						not directly comparable to a full-corpus count.
+						<code class="font-mono text-xs">-a</code> stops at 100 results by default, so its time
+						is not directly comparable to a full-corpus count.
 					</li>
 					<li>
-						<strong class="font-medium text-white">Index state is isolated:</strong> the harness removes
-						<code class="font-mono text-xs">.ripseek/</code> before the core baseline and before the cold
-						<code class="font-mono text-xs">index --rebuild</code> rows. Unindexed feature rows run with
+						<strong class="font-medium text-white">Index state is isolated:</strong> the harness
+						removes
+						<code class="font-mono text-xs">.ripseek/</code> before the core baseline and before the
+						cold
+						<code class="font-mono text-xs">index --rebuild</code> rows. Unindexed feature rows run
+						with
 						<code class="font-mono text-xs">index.bin</code> absent; indexed rows and
 						<code class="font-mono text-xs">impact</code>/<code class="font-mono text-xs">pack</code>
 						run against a fresh index. Sidecar sizes are measured after the index rows.
@@ -974,33 +1267,40 @@ const measuredViews = (measuredEnvironments as FeatureEnvironment[]).map((env) =
 						<strong class="font-medium text-white">Fanout baseline/current:</strong> pass
 						<code class="font-mono text-xs">--fanout-baseline-binary</code> pointing at a baseline
 						binary (for example built from tag <code class="font-mono text-xs">v1.1.1</code>) to
-						compare <code class="font-mono text-xs">MAX_CROSS_FILE_FANOUT = 32</code> edge counts and
+						compare <code class="font-mono text-xs">MAX_CROSS_FILE_FANOUT = 32</code> edge counts
+						and
 						<code class="font-mono text-xs">index.bin</code> size on the same corpus.
 					</li>
 					<li>
-						<strong class="font-medium text-white">Delta reads and edit safety:</strong> delta read bytes
-						come from raw UTF-8 stdout; token savings are approximate (UTF-8 characters // 4). Session
-						state is reset before each first-read run. <code class="font-mono text-xs">edit</code> and
-						<code class="font-mono text-xs">undo</code> run on a temporary copy of three Rust files and
-						verify restored bytes, so the corpus is never modified.
+						<strong class="font-medium text-white">Delta reads and edit safety:</strong> delta read
+						bytes come from raw UTF-8 stdout; token savings are approximate (UTF-8 characters // 4).
+						Session state is reset before each first-read run.{' '}
+						<code class="font-mono text-xs">edit</code> and
+						<code class="font-mono text-xs">undo</code> run on a temporary copy of three Rust files
+						and verify restored bytes, so the corpus is never modified.
 					</li>
 					<li>
 						<strong class="font-medium text-white">Warm MCP:</strong> the MCP transport is
-						newline-delimited JSON-RPC over stdio, not <code class="font-mono text-xs">Content-Length</code>
+						newline-delimited JSON-RPC over stdio, not{' '}
+						<code class="font-mono text-xs">Content-Length</code>
 						framing. <code class="font-mono text-xs">initialize</code> uses protocol
 						<code class="font-mono text-xs">2025-06-18</code> followed by
-						<code class="font-mono text-xs">notifications/initialized</code>. First-call rows spawn a fresh
-						server per run and include spawn + initialize + call + shutdown; warm rows reuse one
-						initialized server after a discarded warmup call and time
+						<code class="font-mono text-xs">notifications/initialized</code>. First-call rows spawn
+						a fresh server per run and include spawn + initialize + call + shutdown; warm rows reuse
+						one initialized server after a discarded warmup call and time
 						<code class="font-mono text-xs">tools/call</code> only. Warm
 						<code class="font-mono text-xs">read --session</code> calls return unchanged
 						<code class="font-mono text-xs">@&lt;hash&gt;</code> stubs and are compared with the CLI
 						unchanged-stub row.
 					</li>
 					<li>
-						<strong class="font-medium text-white">Runners vary:</strong> hardware and runner load
-						change between machines; GitHub-hosted runners also share hosts. Treat small differences as
-						noise and compare orders of magnitude, not single-digit percentages.
+						<strong class="font-medium text-white">Runners vary:</strong> these results come from
+						GitHub-hosted runners with 3–4 logical cores. Hardware and runner load change between
+						machines, and GitHub-hosted runners share hosts. ripseek parallelizes search, map, and
+						indexing while the OS baselines are largely single-threaded, so more cores and faster
+						hardware on the same machine should widen ripseek's relative advantage on parallel
+						workloads. Treat small differences as noise and compare orders of magnitude, not
+						single-digit percentages.
 					</li>
 				</ul>
 			</div>
@@ -1008,77 +1308,114 @@ const measuredViews = (measuredEnvironments as FeatureEnvironment[]).map((env) =
 
 		{legacyBenchmark && (
 			<section>
-				<div class="mb-5">
-					<span class="inline-block rounded-full border border-astro-orange/40 bg-astro-orange/10 px-2.5 py-0.5 text-xs font-medium text-astro-orange">
-						Historical · not comparable
-					</span>
-					<h2 class="mt-3 font-heading text-xl font-semibold text-white md:text-2xl">
-						Previous 100,000-file benchmark
-					</h2>
-					<p class="mt-2 max-w-4xl text-sm leading-relaxed text-astro-gray-300">
-						{legacyBenchmark.label} — kept for historical comparison. This run used a different
-						corpus ({legacyBenchmark.corpus}) and older measurement methodology, so its numbers are
-						<strong class="font-medium text-astro-gray-100">not comparable</strong> with the mixed-corpus
-						tables above.
-					</p>
-					{legacyBenchmark.runUrl && (
-						<p class="mt-2 text-xs text-astro-gray-300">
-							Workflow run:
-							<a
-								class="link-underline"
-								href={legacyBenchmark.runUrl}
-								target="_blank"
-								rel="noopener noreferrer"
-							>
-								{legacyBenchmark.runUrl}
-							</a>
-						</p>
-					)}
-				</div>
-				<div class="space-y-6">
-					{legacyBenchmark.environments.map((env) => (
+				<details class="group overflow-hidden rounded-xl border border-astro-orange/30 bg-astro-dark-800/60">
+					<summary class="corpus-summary flex cursor-pointer list-none items-start justify-between gap-4 p-5 transition-colors hover:bg-astro-gray-500/10 sm:p-6">
 						<div>
-							<h3 class="mb-2 font-heading text-base font-semibold text-astro-gray-100">
-								{env.label}
-							</h3>
-							<div class="overflow-x-auto rounded-xl border border-astro-gray-500/50 bg-astro-dark-800/60">
-								<table class="w-full min-w-[680px] text-left text-sm">
-									<thead>
-										<tr class="border-b border-astro-gray-500/40 text-xs uppercase tracking-wider text-astro-gray-300">
-											<th scope="col" class="px-6 py-3 font-medium">Tool</th>
-											<th scope="col" class="px-6 py-3 font-medium">Mode</th>
-											<th scope="col" class="px-6 py-3 text-right font-medium">Time</th>
-											<th scope="col" class="px-6 py-3 text-right font-medium">Comparison</th>
-										</tr>
-									</thead>
-									<tbody class="divide-y divide-astro-gray-500/25">
-										{env.rows.map((row) => (
-											<tr>
-												<td
-													class:list={[
-														'px-6 py-3.5 font-medium whitespace-nowrap',
-														row.tool === 'ripseek' ? 'text-astro-gray-100' : 'text-astro-gray-300',
-													]}
-												>
-													{row.tool}
-												</td>
-												<td class="px-6 py-3.5 font-mono text-xs text-astro-gray-300 whitespace-nowrap">
-													{row.mode}
-												</td>
-												<td class="px-6 py-3.5 text-right font-mono tabular-nums text-astro-gray-200 whitespace-nowrap">
-													{row.time}
-												</td>
-												<td class="px-6 py-3.5 text-right text-xs text-astro-gray-300 whitespace-nowrap">
-													{row.comparison}
-												</td>
-											</tr>
-										))}
-									</tbody>
-								</table>
-							</div>
+							<span class="inline-block rounded-full border border-astro-orange/40 bg-astro-orange/10 px-2.5 py-0.5 text-xs font-medium text-astro-orange">
+								Historical · not comparable
+							</span>
+							<h2 class="mt-3 font-heading text-xl font-semibold text-white md:text-2xl">
+								Previous 100,000-file benchmark
+							</h2>
+							<p class="mt-2 max-w-4xl text-sm leading-relaxed text-astro-gray-300">
+								{legacyBenchmark.label} — kept for historical comparison. This run used a different
+								corpus ({legacyBenchmark.corpus}) and older measurement methodology, so its numbers
+								are
+								<strong class="font-medium text-astro-gray-100">not comparable</strong> with the
+								mixed-corpus tables above. Expand to inspect the archived tables.
+							</p>
 						</div>
-					))}
-				</div>
+						<svg
+							class="mt-1 h-4 w-4 shrink-0 text-astro-gray-300 transition-transform duration-200 group-open:rotate-180"
+							viewBox="0 0 20 20"
+							fill="none"
+							aria-hidden="true"
+						>
+							<path
+								d="m5 7.5 5 5 5-5"
+								stroke="currentColor"
+								stroke-width="1.75"
+								stroke-linecap="round"
+								stroke-linejoin="round"
+							></path>
+						</svg>
+					</summary>
+					<div class="border-t border-astro-gray-500/30 p-5 sm:p-6">
+						{legacyBenchmark.runUrl && (
+							<p class="mb-4 text-xs text-astro-gray-300">
+								Workflow run:
+								<a
+									class="link-underline"
+									href={legacyBenchmark.runUrl}
+									target="_blank"
+									rel="noopener noreferrer"
+								>
+									{legacyBenchmark.runUrl}
+								</a>
+							</p>
+						)}
+						<div class="space-y-6">
+							{legacyBenchmark.environments.map((env) => (
+								<div>
+									<h3 class="mb-2 font-heading text-base font-semibold text-astro-gray-100">
+										{env.label}
+									</h3>
+									<div class="overflow-x-auto rounded-xl border border-astro-gray-500/50 bg-astro-dark-800/60">
+										<table class="w-full min-w-[680px] text-left text-sm">
+											<thead>
+												<tr class="border-b border-astro-gray-500/40 text-xs uppercase tracking-wider text-astro-gray-300">
+													<th scope="col" class="px-6 py-3 font-medium">
+														Tool
+													</th>
+													<th scope="col" class="px-6 py-3 font-medium">
+														Mode
+													</th>
+													<th scope="col" class="px-6 py-3 text-right font-medium">
+														Time
+													</th>
+													<th scope="col" class="px-6 py-3 text-right font-medium">
+														Comparison
+													</th>
+												</tr>
+											</thead>
+											<tbody class="divide-y divide-astro-gray-500/25">
+												{env.rows.map((row) => (
+													<tr>
+														<td
+															class:list={[
+																'px-6 py-3.5 font-medium whitespace-nowrap',
+																row.tool === 'ripseek'
+																	? 'text-astro-gray-100'
+																	: 'text-astro-gray-300',
+															]}
+														>
+															{row.tool}
+														</td>
+														<td class="px-6 py-3.5 font-mono text-xs text-astro-gray-300 whitespace-nowrap">
+															{row.mode}
+														</td>
+														<td class="px-6 py-3.5 text-right font-mono tabular-nums text-astro-gray-200 whitespace-nowrap">
+															{row.time}
+														</td>
+														<td class="px-6 py-3.5 text-right text-xs text-astro-gray-300 whitespace-nowrap">
+															{row.comparison}
+														</td>
+													</tr>
+												))}
+											</tbody>
+										</table>
+									</div>
+								</div>
+							))}
+						</div>
+						<p class="mt-4 max-w-4xl text-xs leading-relaxed text-astro-gray-300">
+							Note: the archived comparison column mixes baselines from the original run. Agent mode
+							(<code class="font-mono text-astro-gray-200">-a</code>) stops at 100 matches and is an
+							early-exit workload, not equivalent to a full findstr/grep scan; use the full-count
+							rows for like-for-like comparisons.
+						</p>
+					</div>
+				</details>
 			</section>
 		)}
 
@@ -1086,8 +1423,8 @@ const measuredViews = (measuredEnvironments as FeatureEnvironment[]).map((env) =
 			<div class="mb-5">
 				<h2 class="font-heading text-xl font-semibold text-white md:text-2xl">Reproduce locally</h2>
 				<p class="mt-1 max-w-3xl text-sm text-astro-gray-300">
-					Generate the same corpus, benchmark your machine, and inspect per-run medians and memory use.
-					The manual GitHub Actions workflow runs the harness one OS at a time on fresh
+					Generate the same corpus, benchmark your machine, and inspect per-run medians and memory
+					use. The manual GitHub Actions workflow runs the harness in parallel on fresh
 					<code class="font-mono text-xs">windows-latest</code>,
 					<code class="font-mono text-xs">macos-latest</code>, and
 					<code class="font-mono text-xs">ubuntu-latest</code> runners, then merges the results and
@@ -1110,9 +1447,9 @@ python benches/benchmark.py merge --input-dir bench-results`}</code></pre>
 				<p class="mt-3 text-xs text-astro-gray-300">
 					Results are written to <code class="font-mono">bench-results/&lt;os&gt;.json</code> and
 					<code class="font-mono">bench-results/&lt;os&gt;.md</code>. See
-					<a class="link-underline" href={harnessUrl} target="_blank" rel="noopener noreferrer"
-						>benches/benchmark.py</a
-					>
+					<a class="link-underline" href={harnessUrl} target="_blank" rel="noopener noreferrer">
+						benches/benchmark.py
+					</a>
 					for every option, including <code class="font-mono">--runs</code>,
 					<code class="font-mono">--startup-runs</code>,
 					<code class="font-mono">--fanout-baseline-binary</code>, and
@@ -1125,13 +1462,20 @@ python benches/benchmark.py merge --input-dir bench-results`}</code></pre>
 			<div>
 				<h2 class="font-heading text-lg font-semibold text-white">Put the toolkit to work</h2>
 				<p class="mt-1 max-w-xl text-sm text-astro-gray-300">
-					Learn the five commands, complete flag tables, JSONL schemas, and copy-paste agent workflows.
+					Learn the five commands, complete flag tables, JSONL schemas, and copy-paste agent
+					workflows.
 				</p>
 			</div>
 			<div class="flex flex-wrap items-center gap-3 shrink-0">
-				<Link href={`${base}docs/`} class="primary">Read Docs</Link>
-				<Link href={`${base}releases/`} class="secondary">Releases</Link>
-				<Link href={actionsUrl} class="secondary">Workflow runs</Link>
+				<Link href={`${base}docs/`} class="primary">
+					Read Docs
+				</Link>
+				<Link href={`${base}releases/`} class="secondary">
+					Releases
+				</Link>
+				<Link href={actionsUrl} class="secondary">
+					Workflow runs
+				</Link>
 			</div>
 		</section>
 	</div>
@@ -1139,8 +1483,115 @@ python benches/benchmark.py merge --input-dir bench-results`}</code></pre>
 	<div class="h-20 sm:h-28"></div>
 </MainLayout>
 
+<script>
+	const root = document.querySelector<HTMLElement>('[data-platform-switcher]');
+	if (root) {
+		const tabs = Array.from(root.querySelectorAll<HTMLButtonElement>('[data-platform-tab]'));
+		const panels = Array.from(document.querySelectorAll<HTMLElement>('[data-platform-panel]'));
+		const platformIds = tabs
+			.map((tab) => tab.dataset.platformTab)
+			.filter((id): id is string => Boolean(id));
+		const normalize = (value: string | null | undefined): string | null => {
+			if (!value) return null;
+			const normalized = value.trim().toLowerCase();
+			return platformIds.includes(normalized) ? normalized : null;
+		};
+		const storageKey = 'ripseek-benchmark-platform';
+		const detectPlatform = (): string | null => {
+			const userAgent = navigator.userAgent || '';
+			if (/Windows/i.test(userAgent)) return 'windows';
+			if (/Mac OS X|Macintosh/i.test(userAgent)) return 'macos';
+			if (/Linux|X11/i.test(userAgent)) return 'linux';
+			return null;
+		};
+		const readStored = (): string | null => {
+			try {
+				return window.localStorage.getItem(storageKey);
+			} catch {
+				return null;
+			}
+		};
+		const store = (platform: string) => {
+			try {
+				window.localStorage.setItem(storageKey, platform);
+			} catch {
+				// Ignore storage failures (private mode, disabled storage).
+			}
+		};
+		const updateUrl = (platform: string) => {
+			const url = new URL(window.location.href);
+			url.searchParams.set('os', platform);
+			window.history.replaceState(null, '', url);
+		};
+		const activate = (
+			platform: string,
+			options: { focus?: boolean; updateUrl?: boolean; persist?: boolean } = {},
+		) => {
+			if (!platformIds.includes(platform)) return;
+			for (const tab of tabs) {
+				const active = tab.dataset.platformTab === platform;
+				tab.setAttribute('aria-selected', active ? 'true' : 'false');
+				tab.tabIndex = active ? 0 : -1;
+				if (active && options.focus) tab.focus();
+			}
+			for (const panel of panels) {
+				panel.hidden = panel.dataset.platformPanel !== platform;
+			}
+			if (options.updateUrl) updateUrl(platform);
+			if (options.persist) store(platform);
+		};
+
+		const params = new URLSearchParams(window.location.search);
+		const initial =
+			normalize(params.get('os')) ??
+			normalize(readStored()) ??
+			normalize(detectPlatform()) ??
+			platformIds[0];
+		if (initial) activate(initial);
+
+		for (const tab of tabs) {
+			tab.addEventListener('click', () => {
+				const platform = tab.dataset.platformTab;
+				if (!platform) return;
+				activate(platform, { updateUrl: true, persist: true });
+			});
+			tab.addEventListener('keydown', (event) => {
+				if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
+				event.preventDefault();
+				const current = tabs.indexOf(tab);
+				const next =
+					event.key === 'ArrowRight'
+						? (current + 1) % tabs.length
+						: event.key === 'ArrowLeft'
+							? (current - 1 + tabs.length) % tabs.length
+							: event.key === 'Home'
+								? 0
+								: tabs.length - 1;
+				const nextPlatform = tabs[next]?.dataset.platformTab;
+				if (nextPlatform) {
+					activate(nextPlatform, { focus: true, updateUrl: true, persist: true });
+				}
+			});
+		}
+	}
+</script>
+
 <style>
 	.bg-grid {
 		mask-image: linear-gradient(to bottom, white 0%, white 33%, transparent 90%);
+	}
+	.platform-tab[aria-selected='true'] {
+		background-image: linear-gradient(83.21deg, #3245ff 0%, #b845ed 100%);
+		color: #ffffff;
+		box-shadow: 0 12px 32px -18px rgba(50, 69, 255, 0.9);
+	}
+	.platform-tab[aria-selected='true'] .tab-meta {
+		color: rgba(255, 255, 255, 0.82);
+	}
+	.platform-tab[aria-selected='false']:hover {
+		background-color: rgba(52, 56, 65, 0.45);
+	}
+	.corpus-summary::-webkit-details-marker {
+		display: none;
 	}
 </style>
