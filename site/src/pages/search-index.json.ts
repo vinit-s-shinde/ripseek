@@ -85,6 +85,14 @@ export const GET: APIRoute = async () => {
 			body: 'ripseek multi-core Rust CLI MCP server code search AI coding agents toolkit search shape dedup map sym index impact pack read delta skip limit lines edit undo hooks memory diff blame err report setup startup memory benchmarks grep ripgrep findstr measured 9.28 ms',
 		},
 		{
+			title: 'Download',
+			url: '/download/',
+			category: 'Page',
+			excerpt:
+				'Download ripseek v1.1.1 prebuilt binaries for Windows, macOS, and Linux, or install with the one-line script or Cargo — plus setup steps for PATH, AI agents, MCP, and the project index.',
+			body: 'ripseek download install v1.1.1 Windows macOS Linux ripseek.exe ripseek-macos ripseek-linux PowerShell irm install.ps1 curl install.sh cargo binstall cargo install PATH ripseek setup --global --project --mcp dry-run Official MCP Registry io.github.vinit-s-shinde/ripseek ripseek index . impact pack map sym',
+		},
+		{
 			title: 'Benchmarks',
 			url: '/benchmarks/',
 			category: 'Page',

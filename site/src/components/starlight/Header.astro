@@ -10,6 +10,7 @@ const githubUrl = 'https://github.com/vinit-s-shinde/ripseek';
 const releasesUrl = `${githubUrl}/releases/tag/v1.0.0`;
 const links = [
 	{ href: `${base}docs/`, label: 'Docs' },
+	{ href: `${base}download/`, label: 'Download' },
 	{ href: `${base}benchmarks/`, label: 'Benchmarks' },
 	{ href: `${base}releases/`, label: 'Releases' },
 ];
@@ -84,6 +85,7 @@ const links = [
 	<div class="ripseek-sl-drawer" data-ripseek-sl-drawer hidden>
 		<nav aria-label="Mobile Primary" class="ripseek-sl-drawer-nav">
 			<a href={`${base}docs/`} data-astro-prefetch>Docs</a>
+			<a href={`${base}download/`} data-astro-prefetch>Download</a>
 			<a href={`${base}benchmarks/`} data-astro-prefetch>Benchmarks</a>
 			<a href={`${base}releases/`} data-astro-prefetch>Releases</a>
 			<a href={releasesUrl} target="_blank" rel="noopener noreferrer">Releases (v1.0.0)</a>
