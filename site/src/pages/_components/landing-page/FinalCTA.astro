@@ -1,6 +1,7 @@
 ---
 import { Image } from 'astro:assets';
 import CodeBlock from '~/components/CodeBlock.astro';
+import { APP_VERSION_TAG } from '~/data/version';
 import Link from '../Link.astro';
 import bg from './_assets/final-cta.webp';
 
@@ -34,7 +35,7 @@ const releasesUrl = 'https://github.com/vinit-s-shinde/ripseek/releases/latest';
 			<div class="w-full max-w-xl flex flex-col gap-2">
 				<div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
 					<Link href={releasesUrl} class="primary w-full h-fit">
-						Download v1.2.0
+						Download {APP_VERSION_TAG}
 					</Link>
 					<Link href={`${base}docs/`} class="secondary w-full h-fit">
 						Read Docs

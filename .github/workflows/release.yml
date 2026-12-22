@@ -23,16 +23,30 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
+  validate-version:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Validate version metadata
+        shell: bash
+        run: |
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            python3 scripts/version.py check --release --tag "${GITHUB_REF_NAME}"
+          else
+            python3 scripts/version.py check
+          fi
+
   build-windows:
+    needs: validate-version
     runs-on: windows-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v6
-        with:
-          fetch-depth: 0
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -56,36 +70,19 @@ jobs:
       - name: Build release binary
         run: cargo build --release --target x86_64-pc-windows-msvc
 
-      - name: Generate release notes from Conventional Commits
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: orhun/git-cliff-action@v4
-        with:
-          config: cliff.toml
-          args: --latest --strip header
-        env:
-          OUTPUT: RELEASE_NOTES.md
-
       - name: Upload ripseek.exe artifact
         uses: actions/upload-artifact@v6
         with:
           name: ripseek-windows-x86_64
           path: target/x86_64-pc-windows-msvc/release/ripseek.exe
-
-      - name: Attach Windows binary to Release
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
-        with:
-          files: target/x86_64-pc-windows-msvc/release/ripseek.exe
-          body_path: RELEASE_NOTES.md
-          fail_on_unmatched_files: true
+          if-no-files-found: error
 
   build-macos:
+    needs: validate-version
     runs-on: macos-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v6
-        with:
-          fetch-depth: 0
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -106,15 +103,6 @@ jobs:
 
       - name: Build release binary
         run: cargo build --release
-
-      - name: Generate release notes from Conventional Commits
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: orhun/git-cliff-action@v4
-        with:
-          config: cliff.toml
-          args: --latest --strip header
-        env:
-          OUTPUT: RELEASE_NOTES.md
 
       - name: Rename macOS binary
         run: cp target/release/ripseek target/release/ripseek-macos
@@ -124,22 +112,14 @@ jobs:
         with:
           name: ripseek-macos
           path: target/release/ripseek-macos
-
-      - name: Attach macOS binary to Release
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
-        with:
-          files: target/release/ripseek-macos
-          body_path: RELEASE_NOTES.md
-          fail_on_unmatched_files: true
+          if-no-files-found: error
 
   build-linux:
+    needs: validate-version
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v6
-        with:
-          fetch-depth: 0
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -161,15 +141,6 @@ jobs:
       - name: Build release binary
         run: cargo build --release
 
-      - name: Generate release notes from Conventional Commits
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: orhun/git-cliff-action@v4
-        with:
-          config: cliff.toml
-          args: --latest --strip header
-        env:
-          OUTPUT: RELEASE_NOTES.md
-
       - name: Rename Linux binary
         run: cp target/release/ripseek target/release/ripseek-linux
 
@@ -178,11 +149,189 @@ jobs:
         with:
           name: ripseek-linux
           path: target/release/ripseek-linux
+          if-no-files-found: error
 
-      - name: Attach Linux binary to Release
-        if: startsWith(github.ref, 'refs/tags/v')
+  publish-crates:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [validate-version, build-windows, build-macos, build-linux]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-publish-${{ hashFiles('**/Cargo.toml') }}
+
+      - name: Read version and check crates.io
+        id: crates_check
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="$(python3 scripts/version.py show)"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          STATUS="$(curl --silent --show-error --output /dev/null --write-out '%{http_code}' \
+            -H 'User-Agent: ripseek-release-workflow (https://github.com/vinit-s-shinde/ripseek)' \
+            "https://crates.io/api/v1/crates/ripseek/${VERSION}")"
+          case "${STATUS}" in
+            200)
+              echo "exists=true" >> "$GITHUB_OUTPUT"
+              echo "ripseek ${VERSION} is already published on crates.io; skipping publish."
+              ;;
+            404)
+              echo "exists=false" >> "$GITHUB_OUTPUT"
+              ;;
+            *)
+              echo "::error::Unexpected crates.io API status ${STATUS} for ripseek ${VERSION}"
+              exit 1
+              ;;
+          esac
+
+      - name: Authenticate with crates.io (trusted publishing)
+        id: auth
+        if: steps.crates_check.outputs.exists == 'false' && env.CARGO_REGISTRY_TOKEN == ''
+        uses: rust-lang/crates-io-auth-action@v1
+
+      - name: Publish to crates.io (token)
+        if: steps.crates_check.outputs.exists == 'false' && env.CARGO_REGISTRY_TOKEN != ''
+        run: cargo publish
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+
+      - name: Publish to crates.io (trusted publishing)
+        if: steps.crates_check.outputs.exists == 'false' && env.CARGO_REGISTRY_TOKEN == ''
+        run: cargo publish
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+
+  publish-mcp:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [validate-version, publish-crates]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      MCP_PUBLISHER_VERSION: v1.8.41
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Check MCP Registry
+        id: registry_check
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="$(python3 scripts/version.py show)"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          LATEST="$(curl --silent --show-error --fail \
+            -H 'User-Agent: ripseek-release-workflow (https://github.com/vinit-s-shinde/ripseek)' \
+            'https://registry.modelcontextprotocol.io/v0/servers?search=io.github.vinit-s-shinde/ripseek' \
+            | jq -r '[.servers[]?
+              | select(.server.name == "io.github.vinit-s-shinde/ripseek")
+              | select((._meta["io.modelcontextprotocol.registry/official"].isLatest // false) == true)
+              | .server.version][0] // empty')"
+          if [[ "${LATEST}" == "${VERSION}" ]]; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+            echo "io.github.vinit-s-shinde/ripseek@${VERSION} is already published on the MCP Registry; skipping publish."
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install cosign
+        if: steps.registry_check.outputs.exists == 'false'
+        uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
+
+      - name: Download and verify mcp-publisher
+        if: steps.registry_check.outputs.exists == 'false'
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="mcp-publisher_linux_amd64.tar.gz"
+          base_url="https://github.com/modelcontextprotocol/registry/releases/download/${MCP_PUBLISHER_VERSION}"
+          curl --fail --location --silent --show-error --output "$archive" "$base_url/$archive"
+          curl --fail --location --silent --show-error --output "$archive.sigstore.json" "$base_url/$archive.sigstore.json"
+          cosign verify-blob \
+            --bundle "$archive.sigstore.json" \
+            --certificate-identity "https://github.com/modelcontextprotocol/registry/.github/workflows/release.yml@refs/tags/${MCP_PUBLISHER_VERSION}" \
+            --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
+            "$archive"
+          tar xzf "$archive" mcp-publisher
+          rm -f "$archive" "$archive.sigstore.json"
+
+      - name: Authenticate to MCP Registry
+        if: steps.registry_check.outputs.exists == 'false'
+        run: ./mcp-publisher login github-oidc
+
+      - name: Publish server to MCP Registry
+        if: steps.registry_check.outputs.exists == 'false'
+        shell: bash
+        run: |
+          set -euo pipefail
+          for attempt in 1 2 3 4 5 6; do
+            if ./mcp-publisher publish; then
+              exit 0
+            fi
+            if [[ "$attempt" -eq 6 ]]; then
+              exit 1
+            fi
+            echo "MCP Registry publish failed (attempt ${attempt}/6); retrying in 20s for crates.io propagation..."
+            sleep 20
+          done
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [validate-version, publish-crates, publish-mcp]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Download release artifacts
+        uses: actions/download-artifact@v6
+        with:
+          path: artifacts
+
+      - name: Verify downloaded artifacts
+        shell: bash
+        run: |
+          set -euo pipefail
+          ls -l artifacts/ripseek-windows-x86_64/ripseek.exe \
+            artifacts/ripseek-macos/ripseek-macos \
+            artifacts/ripseek-linux/ripseek-linux
+
+      - name: Generate release notes from Conventional Commits
+        uses: orhun/git-cliff-action@v4
+        with:
+          config: cliff.toml
+          args: --latest --strip header
+        env:
+          OUTPUT: RELEASE_NOTES.md
+
+      - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          files: target/release/ripseek-linux
+          files: |
+            artifacts/ripseek-windows-x86_64/ripseek.exe
+            artifacts/ripseek-macos/ripseek-macos
+            artifacts/ripseek-linux/ripseek-linux
           body_path: RELEASE_NOTES.md
           fail_on_unmatched_files: true

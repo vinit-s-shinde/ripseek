@@ -6,8 +6,27 @@ import tailwind from '@astrojs/tailwind';
 import { defineConfig } from 'astro/config';
 import astroExpressiveCode from 'astro-expressive-code';
 import icon from 'astro-icon';
+import { readFileSync } from 'node:fs';
 import houston from './houston.theme.json';
 import starlight from '@astrojs/starlight';
+
+function readCargoVersion() {
+	const cargoToml = readFileSync(new URL('../Cargo.toml', import.meta.url), 'utf8');
+	let inPackage = false;
+	for (const line of cargoToml.split(/\r?\n/)) {
+		const trimmed = line.trim();
+		if (trimmed.startsWith('[') && trimmed.endsWith(']')) {
+			inPackage = trimmed === '[package]';
+			continue;
+		}
+		if (!inPackage) continue;
+		const match = trimmed.match(/^version\s*=\s*"([^"]+)"/);
+		if (match) return match[1];
+	}
+	throw new Error('Unable to read [package].version from Cargo.toml');
+}
+
+const appVersion = readCargoVersion();
 
 // https://astro.build/config
 export default defineConfig({
@@ -132,6 +151,9 @@ export default defineConfig({
 		}),
 	],
 	vite: {
+		define: {
+			__APP_VERSION__: JSON.stringify(appVersion),
+		},
 		build: {
 			rollupOptions: {
 				onwarn(warning, warn) {

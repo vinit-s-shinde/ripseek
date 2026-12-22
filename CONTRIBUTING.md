@@ -33,6 +33,7 @@ cargo fmt --check
 cargo clippy --all-targets --all-features -- -D warnings
 cargo test --all-features
 cargo bench --no-run
+python scripts/version.py check
 ```
 
 Please include relevant tests with behavior changes and explain user-visible

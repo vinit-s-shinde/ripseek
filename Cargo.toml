@@ -9,6 +9,16 @@ homepage = "https://ripseek.netlify.app"
 documentation = "https://ripseek.netlify.app/docs/"
 keywords = ["cli", "search", "tree-sitter", "ast", "ai-agents"]
 categories = ["command-line-utilities", "development-tools"]
+include = [
+    "/src/**",
+    "/tests/**",
+    "/benches/search.rs",
+    "/benches/search_bench.rs",
+    "/Cargo.toml",
+    "/README.md",
+    "/LICENSE",
+    "/CHANGELOG.md",
+]
 
 [[bin]]
 name = "ripseek"

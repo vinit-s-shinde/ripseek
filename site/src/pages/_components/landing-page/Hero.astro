@@ -1,6 +1,7 @@
 ---
 import CodeBlock from '~/components/CodeBlock.astro';
 import PageTitleBlock from '~/components/PageTitleBlock.astro';
+import { APP_VERSION_TAG } from '~/data/version';
 import Link from '../Link.astro';
 import HeroBackground from './HeroBackground.astro';
 
@@ -8,7 +9,7 @@ const base = import.meta.env.BASE_URL.endsWith('/')
 	? import.meta.env.BASE_URL
 	: `${import.meta.env.BASE_URL}/`;
 
-const releasesUrl = 'https://github.com/vinit-s-shinde/ripseek/releases/tag/v1.2.0';
+const releasesUrl = `https://github.com/vinit-s-shinde/ripseek/releases/tag/${APP_VERSION_TAG}`;
 ---
 
 <section class="relative">
@@ -35,7 +36,7 @@ const releasesUrl = 'https://github.com/vinit-s-shinde/ripseek/releases/tag/v1.2
 
 		<div class="flex flex-wrap items-center justify-center gap-3">
 			<Link href={releasesUrl} class="primary">
-				Download v1.2.0
+				Download {APP_VERSION_TAG}
 			</Link>
 			<Link href={`${base}docs/`} class="secondary">
 				Read Docs

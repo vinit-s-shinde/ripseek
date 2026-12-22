@@ -1,4 +1,6 @@
 ---
+import { APP_VERSION } from '~/data/version';
+
 export type Image = {
 	src: string;
 	alt: string;
@@ -124,7 +126,7 @@ const globalSchemaGraph: Record<string, unknown>[] = [
 		operatingSystem: 'Windows, macOS, Linux',
 		programmingLanguage: ['Rust'],
 		runtimePlatform: ['Windows', 'macOS', 'Linux'],
-		softwareVersion: '1.2.0',
+		softwareVersion: APP_VERSION,
 		codeRepository: repoUrl,
 		license: licenseUrl,
 		offers: {

@@ -1,5 +1,6 @@
 import { getCollection } from 'astro:content';
 import type { APIRoute } from 'astro';
+import { APP_VERSION_TAG } from '~/data/version';
 
 interface SearchEntry {
 	title: string;
@@ -88,9 +89,8 @@ export const GET: APIRoute = async () => {
 			title: 'Download',
 			url: '/download/',
 			category: 'Page',
-			excerpt:
-				'Download ripseek v1.2.0 prebuilt binaries for Windows, macOS, and Linux, or install with the one-line script or Cargo — plus setup steps for PATH, AI agents, MCP, and the project index.',
-			body: 'ripseek download install v1.2.0 Windows macOS Linux ripseek.exe ripseek-macos ripseek-linux PowerShell irm install.ps1 curl install.sh cargo binstall cargo install PATH ripseek setup --global --project --mcp dry-run Official MCP Registry io.github.vinit-s-shinde/ripseek ripseek index . impact pack map sym',
+			excerpt: `Download ripseek ${APP_VERSION_TAG} prebuilt binaries for Windows, macOS, and Linux, or install with the one-line script or Cargo — plus setup steps for PATH, AI agents, MCP, and the project index.`,
+			body: `ripseek download install ${APP_VERSION_TAG} Windows macOS Linux ripseek.exe ripseek-macos ripseek-linux PowerShell irm install.ps1 curl install.sh cargo binstall cargo install PATH ripseek setup --global --project --mcp dry-run Official MCP Registry io.github.vinit-s-shinde/ripseek ripseek index . impact pack map sym`,
 		},
 		{
 			title: 'Benchmarks',

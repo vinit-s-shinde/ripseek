@@ -60,6 +60,15 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v6
 
+      - name: Validate version metadata
+        shell: bash
+        run: |
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            python3 scripts/version.py check --release --tag "${GITHUB_REF_NAME}"
+          else
+            python3 scripts/version.py check
+          fi
+
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:

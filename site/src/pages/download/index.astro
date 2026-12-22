@@ -1,5 +1,6 @@
 ---
 import { Icon } from 'astro-icon/components';
+import { APP_VERSION, APP_VERSION_TAG } from '~/data/version';
 import MainLayout from '~/layouts/MainLayout.astro';
 import Link from '../_components/Link.astro';
 import CommandBox from './_components/CommandBox.astro';
@@ -8,7 +9,7 @@ const base = import.meta.env.BASE_URL.endsWith('/')
 	? import.meta.env.BASE_URL
 	: `${import.meta.env.BASE_URL}/`;
 
-const version = '1.2.0';
+const version = APP_VERSION;
 const repoUrl = 'https://github.com/vinit-s-shinde/ripseek';
 const releasesUrl = `${repoUrl}/releases/tag/v${version}`;
 const downloadBase = `${repoUrl}/releases/download/v${version}`;
@@ -88,7 +89,7 @@ const inlineCode =
 <MainLayout
 	bgClass="bg-astro-dark-900"
 	title="Download ripseek"
-	description="Download ripseek v1.2.0 for Windows, macOS, or Linux, or install with a one-line script or Cargo. Includes step-by-step PATH, AI agent, MCP server, and project index setup."
+	description={`Download ripseek ${APP_VERSION_TAG} for Windows, macOS, or Linux, or install with a one-line script or Cargo. Includes step-by-step PATH, AI agent, MCP server, and project index setup.`}
 	image={{ src: '/og/social.png', alt: 'Download ripseek' }}
 >
 	<section class="relative overflow-hidden border-b border-astro-dark-100/10">
@@ -140,8 +141,8 @@ const inlineCode =
 				</a>
 			</div>
 
-			<p data-detected-os hidden class="font-mono text-xs text-astro-gray-300">
-				Detected your OS — the matching v{version} download is highlighted below.
+			<p data-detected-os data-version={APP_VERSION_TAG} hidden class="font-mono text-xs text-astro-gray-300">
+				Detected your OS — the matching {APP_VERSION_TAG} download is highlighted below.
 			</p>
 			<p class="font-mono text-xs text-astro-gray-400">
 				Free &amp; open source · Apache-2.0 · no runtime dependencies
@@ -531,7 +532,8 @@ const inlineCode =
 
 		const detectedNote = document.querySelector<HTMLElement>('[data-detected-os]');
 		if (detectedNote) {
-			detectedNote.textContent = `Detected ${platformLabels[platform]} — the v1.2.0 binary for your OS is highlighted below.`;
+			const versionLabel = detectedNote.dataset.version ?? '';
+			detectedNote.textContent = `Detected ${platformLabels[platform]} — the ${versionLabel} binary for your OS is highlighted below.`;
 			detectedNote.hidden = false;
 		}
 	}

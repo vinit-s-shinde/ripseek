@@ -1,5 +1,6 @@
 ---
 import siteInfo from '~/data/site-info.js';
+import { APP_VERSION_TAG } from '~/data/version';
 import SocialLinks from './SocialLinks.astro';
 
 interface Props {
@@ -13,7 +14,7 @@ const base = import.meta.env.BASE_URL.endsWith('/')
 	: `${import.meta.env.BASE_URL}/`;
 
 const githubUrl = 'https://github.com/vinit-s-shinde/ripseek';
-const releasesUrl = `${githubUrl}/releases/tag/v1.2.0`;
+const releasesUrl = `${githubUrl}/releases/tag/${APP_VERSION_TAG}`;
 
 type Link = {
 	href: string;
@@ -40,7 +41,7 @@ const groups: LinkGroup[] = [
 		title: 'Project',
 		links: [
 			{ label: 'GitHub', href: githubUrl, external: true },
-			{ label: 'Releases (v1.2.0)', href: releasesUrl, external: true },
+			{ label: `Releases (${APP_VERSION_TAG})`, href: releasesUrl, external: true },
 			{ label: 'Apache-2.0 License', href: `${githubUrl}/blob/main/LICENSE`, external: true },
 		],
 	},

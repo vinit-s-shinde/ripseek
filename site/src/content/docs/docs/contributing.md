@@ -50,6 +50,7 @@ On Windows the release binary is `target\release\ripseek.exe`; on macOS and Linu
 | `benches/benchmark.py` | Cross-platform mixed-corpus harness (`run` and `merge`) |
 | `benches/legacy-benchmarks.json` | Historical 100,000-file results retained only as labeled historical data |
 | `benches/search.rs`, `benches/search_bench.rs` | Criterion micro-benchmarks and synthetic walk/CLI comparisons |
+| `scripts/version.py` | Version source-of-truth helper (`show`, `sync`, `check`, `bump`) for `Cargo.toml`, `server.json`, tags, and release notes |
 | `site/` | Astro + Starlight documentation site and shared benchmark/release data |
 | `.github/workflows/` | `release.yml`, `benchmark.yml`, and `security.yml` |
 
@@ -146,7 +147,7 @@ Where things live:
 
 - **Docs pages:** `site/src/content/docs/docs/*.md`. Each page starts with YAML frontmatter containing `title` and `description`.
 - **Sidebar:** `site/astro.config.mjs`. The sidebar is explicit; a new Markdown file will build as a route but will not appear in navigation until it is added to a group. Use `{ label: '...', slug: 'docs/<slug>' }` for docs pages and `{ label: 'Benchmarks', link: '/benchmarks/' }` for standalone pages.
-- **Shared data:** `site/src/data/benchmarks.json` + `benchmarks.ts` (benchmarks page, landing stats), and `site/src/data/releases.ts` (release listing and `/releases/<slug>/` pages). Release pages are generated from `site/src/data/releases.ts` by `site/src/pages/releases/[slug].astro`.
+- **Shared data:** `site/src/data/benchmarks.json` + `benchmarks.ts` (benchmarks page, landing stats), `site/src/data/releases.ts` (release listing and `/releases/<slug>/` pages), and `site/src/data/version.ts` (`APP_VERSION`/`APP_VERSION_TAG` injected from root `Cargo.toml` via `__APP_VERSION__` at build time). Release pages are generated from `site/src/data/releases.ts` by `site/src/pages/releases/[slug].astro`.
 - **Landing page:** `site/src/pages/index.astro`; standalone pages under `site/src/pages/`. Keep the existing visual system (Astro + Starlight, Quantum Violet / Cosmic Dark palette, shared components such as `BenchmarkTable.astro` and `StatsFeature.astro`).
 - **Cross-links:** use root-relative URLs such as `/docs/cli-reference/` and `/benchmarks/` so links work from any route.
 
@@ -157,15 +158,15 @@ When adding or editing docs:
 3. Run `npm run build` and check that internal links and anchors resolve and no replacement characters (`U+FFFD`) appear.
 4. Keep `README.md`, `BENCHMARKS.md`, and the site consistent when behavior, output formats, or benchmark numbers change.
 
-If a page documents release facts, update `site/src/data/releases.ts` rather than duplicating release pages manually. Never edit `site/dist/`, `site/node_modules/`, or `bench-results/` into commits; they are ignored build/output directories.
+If a page documents release facts, update `site/src/data/releases.ts` rather than duplicating release pages manually. Never hardcode the current version in components or pages — import `APP_VERSION` / `APP_VERSION_TAG` from `~/data/version`. Bump the version with `python scripts/version.py bump X.Y.Z` (it updates `Cargo.toml` and `server.json`), then validate with `python scripts/version.py check --release --tag vX.Y.Z` after updating the release notes/docs. Never edit `site/dist/`, `site/node_modules/`, or `bench-results/` into commits; they are ignored build/output directories.
 
 ## Continuous integration workflows
 
 | Workflow | Triggers | What it runs |
 | --- | --- | --- |
-| `release.yml` | Code/workflow pushes to `main`/`master` or `v*` tags, pull requests, manual dispatch; site-only and benchmark-data-only changes are ignored | `cargo test` and release build on Windows (`x86_64-pc-windows-msvc`) and macOS; uploads artifacts; on `v*` tags attaches `ripseek.exe` and `ripseek-macos` to the GitHub Release |
+| `release.yml` | Code/workflow pushes to `main`/`master` or `v*` tags, pull requests, manual dispatch; site-only and benchmark-data-only changes are ignored | `validate-version` (`scripts/version.py check`, plus `--release --tag` on tags); `cargo test` and release build on Windows (`x86_64-pc-windows-msvc`), macOS, and Linux; uploads artifacts. On `v*` tags, after all builds pass, `publish-crates` publishes to `crates.io` via Trusted Publishing or `CARGO_REGISTRY_TOKEN` (idempotent skip if the version exists), `publish-mcp` updates the Official MCP Registry via GitHub OIDC, and the final `release` job attaches `ripseek.exe`, `ripseek-macos`, and `ripseek-linux` to the GitHub Release with `git-cliff` notes |
 | `benchmark.yml` | Manual dispatch only (concurrency-limited) | Sequential 3-OS release build + mixed-corpus harness (one fresh VM per OS, one OS at a time), per-OS artifact upload, then a merge job that produces and auto-commits `BENCHMARKS.md` + `site/src/data/benchmarks.json` and uploads result JSON artifacts |
-| `security.yml` | Code/workflow pushes, pull requests, `v*` tags, weekly schedule (Monday 06:00 UTC), manual dispatch; site-only and benchmark-data-only changes are ignored | `cargo audit` dependency audit and a static security scan: strict Clippy, no `build.rs`, banned network/HTTP crates, no network APIs in `src/`, `Command::new` only in `src/tools/err.rs`, `src/tools/git.rs`, and `src/tools/hooks.rs`, `tokio` usage restricted to `src/mcp/`, `unsafe` allowlist (including reviewed `rkyv::access_unchecked` in `src/index/store.rs`), secret patterns, Trojan Source characters |
+| `security.yml` | Code/workflow pushes, pull requests, `v*` tags, weekly schedule (Monday 06:00 UTC), manual dispatch; site-only and benchmark-data-only changes are ignored | `cargo audit` dependency audit and a static security scan: version metadata consistency (`scripts/version.py check`, plus `--release --tag` on tags), strict Clippy, no `build.rs`, banned network/HTTP crates, no network APIs in `src/`, `Command::new` only in `src/tools/err.rs`, `src/tools/git.rs`, and `src/tools/hooks.rs`, `tokio` usage restricted to `src/mcp/`, `unsafe` allowlist (including reviewed `rkyv::access_unchecked` in `src/index/store.rs`), secret patterns, Trojan Source characters |
 
 ## Coding rules and security expectations
 
