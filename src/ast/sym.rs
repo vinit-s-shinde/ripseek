@@ -262,10 +262,9 @@ fn is_path_argument(value: &str) -> bool {
     let path = Path::new(value);
     path.exists()
         || path.is_absolute()
-        || value == "."
-        || value == ".."
-        || value.contains('/')
-        || value.contains('\\')
+        || matches!(value, "." | "..")
+        || value.starts_with('.')
+        || value.chars().any(|ch| matches!(ch, '/' | '\\' | '-' | ' '))
         || path.extension().is_some()
 }
 
