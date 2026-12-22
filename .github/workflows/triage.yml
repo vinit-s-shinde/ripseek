@@ -1,0 +1,351 @@
+name: Issue Triage
+
+on:
+  issues:
+    types: [opened, reopened]
+
+permissions:
+  contents: read
+
+jobs:
+  triage:
+    name: Triage with ripseek-triage[bot]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Mint ripseek-triage App token
+        id: app-token
+        uses: actions/create-github-app-token@v1
+        with:
+          app-id: ${{ secrets.APP_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+
+      - name: Classify, label, and set native Issue Type
+        uses: actions/github-script@v7
+        with:
+          github-token: ${{ steps.app-token.outputs.token }}
+          script: |
+            const issue = context.payload.issue;
+            const owner = context.repo.owner;
+            const repo = context.repo.repo;
+            const issue_number = issue.number;
+
+            const title = (issue.title || "").trim();
+            const titleLower = title.toLowerCase();
+            const bodyLower = (issue.body || "").toLowerCase();
+            const combined = `${titleLower}\n${bodyLower}`;
+
+            // Label metadata (name -> { color, description })
+            const LABEL_DEFS = {
+              "type: bug": {
+                color: "d73a4a",
+                description: "Something isn't working as expected",
+              },
+              "type: enhancement": {
+                color: "a2eeef",
+                description: "New feature or improvement request",
+              },
+              "type: docs": {
+                color: "0075ca",
+                description: "Improvements or additions to documentation",
+              },
+              "type: question": {
+                color: "d876e3",
+                description: "Question or usage clarification",
+              },
+              "type: task": {
+                color: "bfd4f2",
+                description: "General task, maintenance, or chore",
+              },
+              "area: mcp": {
+                color: "5319e7",
+                description: "MCP stdio server (serve --mcp)",
+              },
+              "area: index": {
+                color: "0e8a16",
+                description: "Call-graph index, impact, and pack",
+              },
+              "area: search": {
+                color: "1d76db",
+                description: "Content/file search, shaping, and dedup",
+              },
+              "area: map": {
+                color: "fbca04",
+                description: "Tree-sitter AST map and sym lookup",
+              },
+              "area: edit": {
+                color: "e99695",
+                description: "Batch edit, undo checkpoints, and hooks",
+              },
+              "area: setup": {
+                color: "c5def5",
+                description: "Agent setup, installers, and packaging",
+              },
+              "area: site": {
+                color: "006b75",
+                description: "Website and Astro/Starlight docs",
+              },
+              "area: perf": {
+                color: "b60205",
+                description: "Performance, latency, memory, and benchmarks",
+              },
+            };
+
+            function matchesAny(text, patterns) {
+              return patterns.some((re) => re.test(text));
+            }
+
+            // 1. Classify primary type (title signals first, then body keywords).
+            let typeLabel = "type: task";
+            let nativeType = "Task";
+
+            const bugTitle = [
+              /^\[?(?:ai-agent\s+)?bug\]?\b/,
+              /\bbug\s*:/,
+              /\bfix\s*:/,
+              /\bregression\b/,
+              /\bcrash(?:es|ed|ing)?\b/,
+              /\bpanic(?:s|ked|king)?\b/,
+              /\bfail(?:s|ed|ing|ure)?\b/,
+              /\bbroken\b/,
+              /\berror\b/,
+            ];
+            const docsTitle = [
+              /^\[?docs?\]?\b/,
+              /\bdocs?\s*:/,
+              /\bdocumentation\b/,
+              /\breadme\b/,
+              /\btypo\b/,
+            ];
+            const featTitle = [
+              /^\[?(?:feature|enhancement|feat|proposal)\]?\b/,
+              /\bfeat(?:ure)?\s*:/,
+              /\badd\b/,
+              /\bsupport\b/,
+              /\bimplement\b/,
+              /\bimprove\b/,
+              /\boptimize\b/,
+              /\bspeed up\b/,
+              /\breuse\b/,
+              /\bset up\b/,
+              /\baccept\b/,
+              /\bsurface\b/,
+              /\beliminate\b/,
+            ];
+            const questionTitle = [
+              /^\[?question\]?\b/,
+              /\bquestion\s*:/,
+              /\bhow (?:do|to|can)\b/,
+              /\?$/,
+            ];
+
+            if (matchesAny(titleLower, bugTitle)) {
+              typeLabel = "type: bug";
+              nativeType = "Bug";
+            } else if (matchesAny(titleLower, docsTitle)) {
+              typeLabel = "type: docs";
+              nativeType = "Task";
+            } else if (matchesAny(titleLower, featTitle)) {
+              typeLabel = "type: enhancement";
+              nativeType = "Feature";
+            } else if (matchesAny(titleLower, questionTitle)) {
+              typeLabel = "type: question";
+              nativeType = "Task";
+            } else if (
+              matchesAny(combined, [
+                /\bpanic(?:s|ked)?\b/,
+                /\bcrash(?:es|ed)?\b/,
+                /\bexception\b/,
+                /\bbroken\b/,
+                /\bregression\b/,
+                /\bstack trace\b/,
+                /\bexpected behavior\b/,
+                /\bactual behavior\b/,
+                /\bbug report\b/,
+              ])
+            ) {
+              typeLabel = "type: bug";
+              nativeType = "Bug";
+            } else if (
+              matchesAny(combined, [
+                /\bfeature request\b/,
+                /\benhancement\b/,
+                /\bproposal\b/,
+                /\bproposed (?:solution|improvements?|fixes?)\b/,
+              ])
+            ) {
+              typeLabel = "type: enhancement";
+              nativeType = "Feature";
+            } else if (
+              matchesAny(combined, [/\bdocumentation\b/, /\breadme\b/, /\btypo\b/])
+            ) {
+              typeLabel = "type: docs";
+              nativeType = "Task";
+            } else if (matchesAny(combined, [/\bhow do i\b/, /\bhow to\b/])) {
+              typeLabel = "type: question";
+              nativeType = "Task";
+            }
+
+            // 2. Detect additive topic labels.
+            const topicChecks = [
+              [
+                "area: mcp",
+                [
+                  /\bmcp\b/,
+                  /\bserve --mcp\b/,
+                  /\brmcp\b/,
+                  /\bjson-rpc\b/,
+                  /\btools\/call\b/,
+                  /\btool[- ]call\b/,
+                ],
+              ],
+              [
+                "area: index",
+                [
+                  /\bindex\.bin\b/,
+                  /\bripseek index\b/,
+                  /\bcall[- ]graph\b/,
+                  /\bcsr\b/,
+                  /\bimpact\b/,
+                  /\bpack\b/,
+                  /\brkyv\b/,
+                ],
+              ],
+              [
+                "area: search",
+                [
+                  /\bripseek search\b/,
+                  /\b--shape\b/,
+                  /\b--dedup\b/,
+                  /\b--outline\b/,
+                  /\b-n\/-a\/-b\b/,
+                  /\bregex\b/,
+                ],
+              ],
+              [
+                "area: map",
+                [
+                  /\bripseek map\b/,
+                  /\btree-sitter\b/,
+                  /\bmax-per-file\b/,
+                  /\bmax-symbols-per-file\b/,
+                  /\bsym\b/,
+                ],
+              ],
+              [
+                "area: edit",
+                [
+                  /\bripseek edit\b/,
+                  /\bundo\b/,
+                  /\bcheckpoint/,
+                  /\bhooks\.json\b/,
+                ],
+              ],
+              [
+                "area: setup",
+                [
+                  /\bripseek setup\b/,
+                  /\bagents\.md\b/,
+                  /\bclaude\.md\b/,
+                  /\bgemini\.md\b/,
+                  /\binstall\.ps1\b/,
+                  /\binstall\.sh\b/,
+                ],
+              ],
+              [
+                "area: site",
+                [
+                  /\bwebsite\b/,
+                  /\bnetlify\b/,
+                  /\bastro\b/,
+                  /\bstarlight\b/,
+                  /\/download\b/,
+                  /\bnavbar\b/,
+                ],
+              ],
+              [
+                "area: perf",
+                [
+                  /\bslow(?:er|down)?\b/,
+                  /\blatency\b/,
+                  /\bbenchmark/,
+                  /\bbottleneck/,
+                  /\bperformance\b/,
+                  /\bcold[- ]start\b/,
+                  /\bo\(n\^?2\)/,
+                ],
+              ],
+            ];
+
+            const existingLabels = new Set(
+              (issue.labels || []).map((l) =>
+                (typeof l === "string" ? l : l.name).toLowerCase()
+              )
+            );
+            const hasTypeLabel = [...existingLabels].some(
+              (name) => name.startsWith("type:") || name === "bug" || name === "enhancement"
+            );
+
+            const labelsToAdd = [];
+            if (!hasTypeLabel && !existingLabels.has(typeLabel)) {
+              labelsToAdd.push(typeLabel);
+            }
+            for (const [label, patterns] of topicChecks) {
+              if (!existingLabels.has(label) && matchesAny(combined, patterns)) {
+                labelsToAdd.push(label);
+              }
+            }
+
+            // 3. Ensure target labels exist (ignore 422 already_exists).
+            for (const name of labelsToAdd) {
+              const meta = LABEL_DEFS[name];
+              if (!meta) continue;
+              try {
+                await github.rest.issues.createLabel({
+                  owner,
+                  repo,
+                  name,
+                  color: meta.color,
+                  description: meta.description,
+                });
+                core.info(`Created missing label: ${name}`);
+              } catch (err) {
+                if (err.status !== 422) {
+                  core.warning(`Could not ensure label '${name}': ${err.message}`);
+                }
+              }
+            }
+
+            // 4. Attach labels (no comments posted).
+            if (labelsToAdd.length > 0) {
+              await github.rest.issues.addLabels({
+                owner,
+                repo,
+                issue_number,
+                labels: labelsToAdd,
+              });
+              core.info(`Applied labels: ${labelsToAdd.join(", ")}`);
+            } else {
+              core.info("No new labels to apply.");
+            }
+
+            // 5. Set native GitHub Issue Type gracefully (do not fail if unsupported).
+            if (!issue.type) {
+              try {
+                await github.request(
+                  "PATCH /repos/{owner}/{repo}/issues/{issue_number}",
+                  {
+                    owner,
+                    repo,
+                    issue_number,
+                    type: nativeType,
+                  }
+                );
+                core.info(`Set native Issue Type: ${nativeType}`);
+              } catch (err) {
+                core.warning(
+                  `Could not set native Issue Type '${nativeType}': ${err.message}`
+                );
+              }
+            } else {
+              core.info(`Issue already has native type: ${issue.type.name || issue.type}`);
+            }
