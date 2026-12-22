@@ -184,6 +184,11 @@ jobs:
           set -euo pipefail
           VERSION="$(python3 scripts/version.py show)"
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          if [[ -n "${CARGO_REGISTRY_TOKEN:-}" ]]; then
+            echo "method=token" >> "$GITHUB_OUTPUT"
+          else
+            echo "method=trusted" >> "$GITHUB_OUTPUT"
+          fi
           STATUS="$(curl --silent --show-error --output /dev/null --write-out '%{http_code}' \
             -H 'User-Agent: ripseek-release-workflow (https://github.com/vinit-s-shinde/ripseek)' \
             "https://crates.io/api/v1/crates/ripseek/${VERSION}")"
@@ -203,17 +208,17 @@ jobs:
 
       - name: Authenticate with crates.io (trusted publishing)
         id: auth
-        if: steps.crates_check.outputs.exists == 'false' && env.CARGO_REGISTRY_TOKEN == ''
+        if: steps.crates_check.outputs.exists == 'false' && steps.crates_check.outputs.method == 'trusted'
         uses: rust-lang/crates-io-auth-action@v1
 
       - name: Publish to crates.io (token)
-        if: steps.crates_check.outputs.exists == 'false' && env.CARGO_REGISTRY_TOKEN != ''
+        if: steps.crates_check.outputs.exists == 'false' && steps.crates_check.outputs.method == 'token'
         run: cargo publish
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
 
       - name: Publish to crates.io (trusted publishing)
-        if: steps.crates_check.outputs.exists == 'false' && env.CARGO_REGISTRY_TOKEN == ''
+        if: steps.crates_check.outputs.exists == 'false' && steps.crates_check.outputs.method == 'trusted'
         run: cargo publish
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
@@ -282,15 +287,15 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          for attempt in 1 2 3 4 5 6; do
+          for attempt in 1 2 3 4 5 6 7 8 9 10; do
             if ./mcp-publisher publish; then
               exit 0
             fi
-            if [[ "$attempt" -eq 6 ]]; then
+            if [[ "$attempt" -eq 10 ]]; then
               exit 1
             fi
-            echo "MCP Registry publish failed (attempt ${attempt}/6); retrying in 20s for crates.io propagation..."
-            sleep 20
+            echo "MCP Registry publish failed (attempt ${attempt}/10); retrying in 30s for crates.io propagation..."
+            sleep 30
           done
 
   release:
