@@ -2,6 +2,7 @@
 //! validated archived call-graph index.
 
 use crate::index::schema::ArchivedIndex;
+use std::collections::HashMap;
 
 /// Owned metadata for one indexed symbol.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -79,12 +80,40 @@ pub fn resolve_symbol(
         ));
     }
     match matches.len() {
-        0 => Err(match file {
-            Some(file) => {
-                format!("symbol '{trimmed}' not found in index for file '{file}'")
+        0 => {
+            let candidates = index.symbols.as_slice().iter().filter_map(|symbol| {
+                if symbol.kind.as_str() == "impl" {
+                    return None;
+                }
+                let entry = files.get(symbol.file_id.to_native() as usize)?;
+                if filter
+                    .as_deref()
+                    .is_some_and(|filter| !path_matches_filter(entry.path.as_str(), filter))
+                {
+                    return None;
+                }
+                Some(symbol.name.as_str())
+            });
+            let suggestions = suggest_names(candidates, trimmed);
+            let message = match file {
+                Some(file) => {
+                    format!("symbol '{trimmed}' not found in index for file '{file}'")
+                }
+                None => format!("symbol '{trimmed}' not found in index"),
+            };
+            if suggestions.is_empty() {
+                Err(message)
+            } else {
+                Err(format!(
+                    "{message}. Did you mean: {}?",
+                    suggestions
+                        .iter()
+                        .map(|name| format!("`{name}`"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ))
             }
-            None => format!("symbol '{trimmed}' not found in index"),
-        }),
+        }
         1 => Ok(matches[0].0),
         _ => {
             matches.sort_by(|left, right| {
@@ -106,6 +135,83 @@ pub fn resolve_symbol(
             }
         }
     }
+}
+
+/// Return up to three deterministic, close matches for a symbol-name miss.
+pub fn suggest_names<'a>(names: impl IntoIterator<Item = &'a str>, query: &str) -> Vec<String> {
+    let exact_query = query.trim();
+    let query = exact_query.to_ascii_lowercase();
+    if query.is_empty() {
+        return Vec::new();
+    }
+
+    let query_chars: Vec<char> = query.chars().collect();
+    let mut ranked: HashMap<&str, (u8, usize, usize)> = HashMap::new();
+    for name in names {
+        if name == exact_query {
+            continue;
+        }
+        let candidate = name.to_ascii_lowercase();
+        let candidate_chars: Vec<char> = candidate.chars().collect();
+        let length_difference = query_chars.len().abs_diff(candidate_chars.len());
+        let rank = if candidate.starts_with(&query)
+            || (candidate_chars.len() >= 2 && query.starts_with(&candidate))
+        {
+            Some((0, length_difference, candidate_chars.len()))
+        } else if query_chars.len().max(candidate_chars.len()) >= 3 {
+            let limit = (query_chars.len().max(candidate_chars.len()) / 4).clamp(1, 3);
+            bounded_edit_distance(&query_chars, &candidate_chars, limit)
+                .map(|distance| (1, distance, length_difference))
+        } else {
+            None
+        };
+        if let Some(rank) = rank {
+            ranked
+                .entry(name)
+                .and_modify(|previous| *previous = (*previous).min(rank))
+                .or_insert(rank);
+        }
+    }
+
+    let mut ranked: Vec<_> = ranked
+        .into_iter()
+        .map(|(name, rank)| (rank, name.to_ascii_lowercase(), name))
+        .collect();
+    ranked.sort_by(|left, right| {
+        left.0
+            .cmp(&right.0)
+            .then_with(|| left.1.cmp(&right.1))
+            .then_with(|| left.2.cmp(right.2))
+    });
+    ranked
+        .into_iter()
+        .take(3)
+        .map(|(_, _, name)| name.to_string())
+        .collect()
+}
+
+fn bounded_edit_distance(left: &[char], right: &[char], limit: usize) -> Option<usize> {
+    if left.len().abs_diff(right.len()) > limit {
+        return None;
+    }
+
+    let mut previous: Vec<usize> = (0..=right.len()).collect();
+    let mut current = vec![0; right.len() + 1];
+    for (row, left_char) in left.iter().enumerate() {
+        current[0] = row + 1;
+        let mut row_min = current[0];
+        for (column, right_char) in right.iter().enumerate() {
+            current[column + 1] = (previous[column + 1] + 1)
+                .min(current[column] + 1)
+                .min(previous[column] + if left_char == right_char { 0 } else { 1 });
+            row_min = row_min.min(current[column + 1]);
+        }
+        if row_min > limit {
+            return None;
+        }
+        std::mem::swap(&mut previous, &mut current);
+    }
+    (previous[right.len()] <= limit).then_some(previous[right.len()])
 }
 
 fn normalize_path_filter(input: &str) -> String {
@@ -175,6 +281,34 @@ mod tests {
         assert!(!contains_identifier("my_helper", "helper"));
         assert!(contains_identifier("use crate::helper;", "helper"));
         assert!(!contains_identifier("", "helper"));
+    }
+
+    #[test]
+    fn suggestions_rank_prefixes_and_close_typos_and_are_capped() {
+        let suggestions = suggest_names(
+            [
+                "calculate_total",
+                "calculate",
+                "calibrate",
+                "call",
+                "calculate",
+            ],
+            "calclate",
+        );
+        assert_eq!(suggestions, vec!["calculate".to_string()]);
+
+        let prefixes = suggest_names(
+            ["auth_handler", "auth_service", "authenticate", "authorizer"],
+            "auth",
+        );
+        assert_eq!(prefixes.len(), 3);
+        assert!(prefixes.iter().all(|name| name.starts_with("auth")));
+        assert!(!suggestions.contains(&"call".to_string()));
+
+        assert_eq!(
+            suggest_names(["Authenticate"], "authenticate"),
+            vec!["Authenticate".to_string()]
+        );
     }
 
     #[test]

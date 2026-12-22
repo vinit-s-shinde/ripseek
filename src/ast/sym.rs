@@ -1,14 +1,16 @@
 //! `ripseek sym`: extract one symbol definition by name with its signature and
 //! body (or signature only), using the shared tree-sitter symbol helpers.
 
-use crate::ast::syntax::{extract_symbols_with_parser, find_symbols_by_name, LanguageId, Symbol};
+use crate::ast::syntax::{extract_symbols_with_parser, LanguageId, Symbol};
 use crate::cli::SymArgs;
 use crate::index::build::HARD_SKIP_DIRS;
+use crate::index::graph;
 use crate::index::reuse::{self, FreshIndex, WarmIndexProvider};
 use ignore::{DirEntry, WalkBuilder};
+use std::collections::HashSet;
 use std::fs::File;
 use std::io::{self, BufWriter, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use tree_sitter::Parser;
 
 /// Files larger than this are skipped to keep symbol lookup fast.
@@ -21,9 +23,22 @@ struct SymbolMatch {
     body: String,
 }
 
-/// Entry point for `ripseek sym <NAME> [PATH]`.
+/// Entry point for `ripseek sym <NAME>... [PATH]`.
 pub fn run(args: SymArgs) -> Result<(), String> {
-    let rendered = sym_text(&args.path, &args.name, args.json, args.signature_only)?;
+    let SymArgs {
+        mut names,
+        path,
+        json,
+        signature_only,
+    } = args;
+    let root = path.unwrap_or_else(|| {
+        if names.len() > 1 && names.last().is_some_and(|name| is_path_argument(name)) {
+            PathBuf::from(names.pop().expect("last name exists"))
+        } else {
+            PathBuf::from(".")
+        }
+    });
+    let rendered = sym_text_many(&root, &names, json, signature_only)?;
     let stdout = io::stdout();
     let mut out = BufWriter::new(stdout.lock());
     out.write_all(rendered.as_bytes())
@@ -39,7 +54,18 @@ pub fn sym_text(
     json: bool,
     signature_only: bool,
 ) -> Result<String, String> {
-    sym_text_with_provider(root, name, json, signature_only, None)
+    sym_text_many(root, &[name.to_string()], json, signature_only)
+}
+
+/// Render multiple symbol matches with one workspace traversal when no fresh
+/// index is available.
+pub fn sym_text_many(
+    root: &Path,
+    names: &[String],
+    json: bool,
+    signature_only: bool,
+) -> Result<String, String> {
+    sym_text_many_with_provider(root, names, json, signature_only, None)
 }
 
 /// Render symbol matches, optionally reusing a validated `.ripseek/index.bin`.
@@ -50,30 +76,93 @@ pub(crate) fn sym_text_with_provider(
     signature_only: bool,
     provider: Option<&dyn WarmIndexProvider>,
 ) -> Result<String, String> {
-    let name = name.trim();
-    if name.is_empty() {
-        return Err("symbol name must not be empty".to_string());
+    sym_text_many_with_provider(root, &[name.to_string()], json, signature_only, provider)
+}
+
+pub(crate) fn sym_text_many_with_provider(
+    root: &Path,
+    names: &[String],
+    json: bool,
+    signature_only: bool,
+    provider: Option<&dyn WarmIndexProvider>,
+) -> Result<String, String> {
+    if names.is_empty() {
+        return Err("at least one symbol name is required".to_string());
     }
     if !root.exists() {
         return Err(format!("path does not exist: {}", root.display()));
     }
 
-    let matches = match find_indexed_matches(root, name, signature_only, provider) {
-        Some(matches) => matches,
-        None => find_matches(root, name)?,
+    let names: Vec<String> = names.iter().map(|name| name.trim().to_string()).collect();
+    if names.iter().any(String::is_empty) {
+        return Err("symbol name must not be empty".to_string());
+    }
+    let fresh_index = FreshIndex::open(root, provider);
+    let disk_matches = if fresh_index.is_none() {
+        Some(find_matches_many(root, &names)?)
+    } else {
+        None
     };
     let mut out = Vec::new();
-    write_matches(&matches, json, signature_only, &mut out)?;
+    for name in &names {
+        let matches = if let Some(index) = &fresh_index {
+            match find_indexed_matches(index, root, name, signature_only) {
+                Some(matches) => matches,
+                None => find_matches(root, name)?,
+            }
+        } else {
+            disk_matches
+                .as_ref()
+                .expect("disk matches are loaded without a fresh index")
+                .iter()
+                .filter(|matched| matched.symbol.name.as_deref() == Some(name.as_str()))
+                .cloned()
+                .collect()
+        };
+        if matches.is_empty() {
+            if let Some(index) = &fresh_index {
+                let suggestions = graph::suggest_names(
+                    index
+                        .archived()
+                        .symbols
+                        .as_slice()
+                        .iter()
+                        .filter_map(|symbol| {
+                            let path = index
+                                .archived()
+                                .files
+                                .as_slice()
+                                .get(symbol.file_id.to_native() as usize)?
+                                .path
+                                .as_str();
+                            (symbol.kind.as_str() != "impl" && index.file_in_scope(path))
+                                .then_some(symbol.name.as_str())
+                        }),
+                    name,
+                );
+                if !suggestions.is_empty() {
+                    if !json && !out.is_empty() {
+                        writeln!(out).map_err(|err| format!("failed to write output: {err}"))?;
+                    }
+                    write_missing_hint(name, &suggestions, json, &mut out)?;
+                }
+            }
+            continue;
+        }
+        if !json && !out.is_empty() {
+            writeln!(out).map_err(|err| format!("failed to write output: {err}"))?;
+        }
+        write_matches(&matches, json, signature_only, &mut out)?;
+    }
     String::from_utf8(out).map_err(|err| format!("sym produced invalid UTF-8 output: {err}"))
 }
 
 fn find_indexed_matches(
+    index: &FreshIndex,
     root: &Path,
     name: &str,
     signature_only: bool,
-    provider: Option<&dyn WarmIndexProvider>,
 ) -> Option<Vec<SymbolMatch>> {
-    let index = FreshIndex::open(root, provider)?;
     let archived = index.archived();
     let files = archived.files.as_slice();
     let mut matches = Vec::new();
@@ -126,11 +215,16 @@ fn find_indexed_matches(
 }
 
 fn find_matches(root: &Path, name: &str) -> Result<Vec<SymbolMatch>, String> {
+    find_matches_many(root, &[name.to_string()])
+}
+
+fn find_matches_many(root: &Path, names: &[String]) -> Result<Vec<SymbolMatch>, String> {
+    let names: HashSet<&str> = names.iter().map(String::as_str).collect();
     let mut parser = Parser::new();
     let mut matches = Vec::new();
 
     if root.is_file() {
-        collect_from_file(root, name, &mut parser, &mut matches);
+        collect_from_file(root, &names, &mut parser, &mut matches);
     } else {
         let mut builder = WalkBuilder::new(root);
         builder
@@ -150,7 +244,7 @@ fn find_matches(root: &Path, name: &str) -> Result<Vec<SymbolMatch>, String> {
             if !entry.file_type().is_some_and(|ft| ft.is_file()) {
                 continue;
             }
-            collect_from_file(entry.path(), name, &mut parser, &mut matches);
+            collect_from_file(entry.path(), &names, &mut parser, &mut matches);
         }
     }
 
@@ -162,6 +256,17 @@ fn find_matches(root: &Path, name: &str) -> Result<Vec<SymbolMatch>, String> {
             .then_with(|| a.symbol.name.cmp(&b.symbol.name))
     });
     Ok(matches)
+}
+
+fn is_path_argument(value: &str) -> bool {
+    let path = Path::new(value);
+    path.exists()
+        || path.is_absolute()
+        || value == "."
+        || value == ".."
+        || value.contains('/')
+        || value.contains('\\')
+        || path.extension().is_some()
 }
 
 fn is_hard_skipped_dir(entry: &DirEntry) -> bool {
@@ -177,7 +282,12 @@ fn is_hard_skipped_dir(entry: &DirEntry) -> bool {
             .any(|skipped| name.eq_ignore_ascii_case(skipped))
 }
 
-fn collect_from_file(path: &Path, name: &str, parser: &mut Parser, matches: &mut Vec<SymbolMatch>) {
+fn collect_from_file(
+    path: &Path,
+    names: &HashSet<&str>,
+    parser: &mut Parser,
+    matches: &mut Vec<SymbolMatch>,
+) {
     let Some(language) = LanguageId::from_path(path) else {
         return;
     };
@@ -186,7 +296,13 @@ fn collect_from_file(path: &Path, name: &str, parser: &mut Parser, matches: &mut
     };
     let symbols = extract_symbols_with_parser(&source, language, parser);
     let display = display_path(path);
-    for symbol in find_symbols_by_name(&symbols, name) {
+    for symbol in symbols.iter().filter(|symbol| {
+        !symbol.is_import()
+            && symbol
+                .name
+                .as_deref()
+                .is_some_and(|name| names.contains(name))
+    }) {
         let body = symbol
             .text(&source)
             .replace("\r\n", "\n")
@@ -198,6 +314,36 @@ fn collect_from_file(path: &Path, name: &str, parser: &mut Parser, matches: &mut
             body,
         });
     }
+}
+
+fn write_missing_hint<W: Write>(
+    name: &str,
+    suggestions: &[String],
+    json: bool,
+    out: &mut W,
+) -> Result<(), String> {
+    if json {
+        writeln!(
+            out,
+            "{}",
+            serde_json::json!({
+                "type": "symbol_not_found",
+                "name": name,
+                "suggestions": suggestions,
+            })
+        )
+    } else {
+        writeln!(
+            out,
+            "symbol '{name}' not found. Did you mean: {}?",
+            suggestions
+                .iter()
+                .map(|suggestion| format!("`{suggestion}`"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    }
+    .map_err(|err| format!("failed to write output: {err}"))
 }
 
 fn read_text_file(path: &Path) -> Option<String> {
@@ -409,6 +555,47 @@ mod tests {
             .as_str()
             .is_some_and(|body| body.contains("value * 2")));
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn batch_lookup_renders_multiple_names_from_one_disk_walk() {
+        let dir = temp_dir("batch");
+        write_file(
+            &dir,
+            "src/lib.rs",
+            "pub fn alpha() { 1 }\npub fn beta() { 2 }\n",
+        );
+        let output = sym_text_many(
+            &dir,
+            &["alpha".to_string(), "beta".to_string()],
+            false,
+            true,
+        )
+        .expect("batch symbols");
+        assert!(output.contains("function alpha"), "{output}");
+        assert!(output.contains("function beta"), "{output}");
+        assert_eq!(output.matches("== ").count(), 2, "{output}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fresh_index_miss_includes_close_symbol_suggestions() {
+        let dir = temp_dir("suggestions");
+        write_file(
+            &dir,
+            "src/lib.rs",
+            "pub fn calculate_total(value: u32) -> u32 { value }\n",
+        );
+        crate::index::build_index(&dir, false).expect("build index");
+
+        let text = sym_text(&dir, "calculate_totl", false, false).expect("sym hint");
+        assert!(text.contains("Did you mean: `calculate_total`?"), "{text}");
+
+        let json = sym_text(&dir, "calculate_totl", true, false).expect("JSON sym hint");
+        let record: serde_json::Value = serde_json::from_str(json.trim()).expect("valid JSON hint");
+        assert_eq!(record["type"], "symbol_not_found");
+        assert_eq!(record["suggestions"][0], "calculate_total");
         let _ = fs::remove_dir_all(&dir);
     }
 

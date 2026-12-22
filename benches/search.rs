@@ -45,6 +45,8 @@ fn config(matcher: Matcher, mode: SearchMode) -> SearchConfig {
         max_results: usize::MAX,
         max_count: None,
         context: 0,
+        context_before: 0,
+        context_after: 0,
         mode,
     }
 }

@@ -49,7 +49,10 @@ pub struct SearchConfig {
     pub max_filesize: Option<u64>,
     pub max_results: usize,
     pub max_count: Option<usize>,
+    /// Symmetric context retained for existing library callers.
     pub context: usize,
+    pub context_before: usize,
+    pub context_after: usize,
     pub mode: SearchMode,
 }
 
@@ -522,7 +525,7 @@ impl<'a> FileScanner<'a> {
                     });
                     self.last_printed_line = self.line_num;
                     self.file_matches += 1;
-                    self.after_remaining = self.config.context;
+                    self.after_remaining = self.config.context.max(self.config.context_after);
 
                     if self.config.max_count == Some(self.file_matches) {
                         self.limit_reached = true;
@@ -553,12 +556,12 @@ impl<'a> FileScanner<'a> {
             if self.after_remaining > 0 {
                 self.push_context(self.line_num, text.expect("content mode has text"));
                 self.after_remaining -= 1;
-            } else if self.config.context > 0 {
+            } else if self.config.context.max(self.config.context_before) > 0 {
                 self.before.push_back((
                     self.line_num,
                     text.expect("content mode has text").to_string(),
                 ));
-                if self.before.len() > self.config.context {
+                if self.before.len() > self.config.context.max(self.config.context_before) {
                     self.before.pop_front();
                 }
             }
@@ -725,6 +728,8 @@ mod tests {
             max_results: usize::MAX,
             max_count: None,
             context: 0,
+            context_before: 0,
+            context_after: 0,
             mode: SearchMode::Content,
         }
     }
@@ -774,6 +779,39 @@ mod tests {
             SearchHit::Line { match_offset, .. } => assert_eq!(*match_offset, Some(4)),
             other => panic!("expected a line hit, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn before_and_after_context_are_independent() {
+        let mut before_config = config(None, None);
+        before_config.context_before = 1;
+        let before = scan_lines(
+            &before_config,
+            &[b"first", b"before", b"needle", b"after", b"last"],
+        );
+        assert_eq!(
+            before
+                .hits
+                .iter()
+                .map(SearchHit::line_num)
+                .collect::<Vec<_>>(),
+            vec![2, 3]
+        );
+
+        let mut after_config = config(None, None);
+        after_config.context_after = 1;
+        let after = scan_lines(
+            &after_config,
+            &[b"first", b"before", b"needle", b"after", b"last"],
+        );
+        assert_eq!(
+            after
+                .hits
+                .iter()
+                .map(SearchHit::line_num)
+                .collect::<Vec<_>>(),
+            vec![3, 4]
+        );
     }
 
     #[test]

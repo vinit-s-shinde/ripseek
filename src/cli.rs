@@ -58,6 +58,10 @@ pub struct Cli {
     #[arg(short = 'a', long = "agent")]
     pub agent: bool,
 
+    /// Accept for compatibility; line numbers are always emitted
+    #[arg(short = 'n', long = "line-number")]
+    pub line_number: bool,
+
     /// Estimate output tokens (~4 chars/token) and stop cleanly at the budget
     #[arg(long = "max-tokens", value_name = "N")]
     pub max_tokens: Option<usize>,
@@ -98,6 +102,24 @@ pub struct Cli {
     /// Show N lines before and after each match
     #[arg(short = 'C', long = "context", value_name = "N", default_value_t = 0)]
     pub context: usize,
+
+    /// Show N lines after each match
+    #[arg(
+        short = 'A',
+        long = "after-context",
+        value_name = "N",
+        default_value_t = 0
+    )]
+    pub context_after: usize,
+
+    /// Show N lines before each match
+    #[arg(
+        short = 'B',
+        long = "before-context",
+        value_name = "N",
+        default_value_t = 0
+    )]
+    pub context_before: usize,
 
     /// Emit newline-delimited JSON records for tooling
     #[arg(long = "json")]
@@ -465,15 +487,16 @@ pub struct ReportArgs {
     pub json: bool,
 }
 
-/// Arguments for `ripseek sym <NAME> [PATH]`.
+/// Arguments for `ripseek sym <NAME>... [PATH]`.
 #[derive(Args, Debug, Clone)]
 pub struct SymArgs {
-    /// Symbol name to find (exact match)
-    pub name: String,
+    /// Symbol names to find (exact matches)
+    #[arg(required = true, num_args = 1.., value_name = "NAME")]
+    pub names: Vec<String>,
 
-    /// File or directory to search (default: .)
-    #[arg(default_value = ".")]
-    pub path: PathBuf,
+    /// File or directory to search (default: .); also accepted as a trailing positional PATH
+    #[arg(long = "path", value_name = "PATH")]
+    pub path: Option<PathBuf>,
 
     /// Emit newline-delimited JSON records
     #[arg(long = "json")]
@@ -776,6 +799,7 @@ mod tests {
     fn new_flags_parse() {
         let cli = Cli::try_parse_from([
             "ripseek",
+            "-n",
             "-a",
             "-l",
             "--hidden",
@@ -789,10 +813,20 @@ mod tests {
         ])
         .expect("valid arguments");
         assert!(cli.agent);
+        assert!(cli.line_number);
         assert!(cli.files_with_matches);
         assert!(cli.hidden);
         assert!(cli.no_ignore);
         assert_eq!(cli.types, vec!["rust", "py"]);
+    }
+
+    #[test]
+    fn grep_context_flags_parse_independently() {
+        let cli = Cli::try_parse_from(["ripseek", "-A", "2", "-B", "3", "-C", "1", "needle"])
+            .expect("context args");
+        assert_eq!(cli.context_after, 2);
+        assert_eq!(cli.context_before, 3);
+        assert_eq!(cli.context, 1);
     }
 
     #[test]
@@ -1135,8 +1169,8 @@ mod tests {
         .expect("sym args");
         match sym.command {
             Some(Commands::Sym(args)) => {
-                assert_eq!(args.name, "search");
-                assert_eq!(args.path, PathBuf::from("src"));
+                assert_eq!(args.names, vec!["search", "src"]);
+                assert!(args.path.is_none());
                 assert!(args.json);
                 assert!(args.signature_only);
             }
@@ -1145,10 +1179,36 @@ mod tests {
         let default_sym = Cli::try_parse_from(["ripseek", "sym", "main"]).expect("sym default");
         match default_sym.command {
             Some(Commands::Sym(args)) => {
-                assert_eq!(args.name, "main");
-                assert_eq!(args.path, PathBuf::from("."));
+                assert_eq!(args.names, vec!["main"]);
+                assert!(args.path.is_none());
                 assert!(!args.json);
                 assert!(!args.signature_only);
+            }
+            other => panic!("expected sym command, got {other:?}"),
+        }
+        let batch_sym = Cli::try_parse_from([
+            "ripseek",
+            "sym",
+            "search",
+            "map",
+            "src",
+            "--json",
+            "--signature-only",
+        ])
+        .expect("batch sym args");
+        match batch_sym.command {
+            Some(Commands::Sym(args)) => {
+                assert_eq!(args.names, vec!["search", "map", "src"]);
+                assert!(args.path.is_none());
+            }
+            other => panic!("expected batch sym command, got {other:?}"),
+        }
+        let explicit_sym_path = Cli::try_parse_from(["ripseek", "sym", "search", "--path", "src"])
+            .expect("explicit sym path");
+        match explicit_sym_path.command {
+            Some(Commands::Sym(args)) => {
+                assert_eq!(args.names, vec!["search"]);
+                assert_eq!(args.path, Some(PathBuf::from("src")));
             }
             other => panic!("expected sym command, got {other:?}"),
         }

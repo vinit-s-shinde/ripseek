@@ -225,7 +225,7 @@ impl RipseekServer {
     /// Pack the densest relevant context slice under a token budget.
     #[tool(
         name = "pack",
-        description = "Select and pack the most relevant symbols and snippets for a query under a hard token budget using the warm graph index and heat-kernel diffusion.",
+        description = "Select and pack relevant symbols under a hard token budget, using the fresh graph index when available and a direct tree-sitter fallback otherwise.",
         annotations(
             title = "Pack context",
             read_only_hint = true,
@@ -423,6 +423,8 @@ fn search_impl(
         ignore_case: params.ignore_case,
         case_sensitive: params.case_sensitive,
         context: params.context,
+        context_before: params.context,
+        context_after: params.context,
         max_filesize: params.max_filesize,
         globs: params.globs,
         hidden: params.hidden,
@@ -643,20 +645,12 @@ fn pack_impl(
     params: PackParams,
 ) -> Result<String, String> {
     params.validate()?;
-    let query = params.query.trim();
-    let tokens = pack::query_tokens(query);
-    if tokens.is_empty() {
-        return Err("query must contain at least one searchable term".to_string());
-    }
-    let mapped = cache.get()?;
-    let archived = mapped.archived_validated();
-    pack::pack_output(
-        archived,
+    pack::pack_text_with_provider(
         workspace.root(),
-        query,
-        &tokens,
+        &params.query,
         params.max_tokens,
         params.json,
+        Some(cache),
     )
 }
 

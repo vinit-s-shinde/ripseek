@@ -107,6 +107,8 @@ pub struct SearchRequest {
     pub ignore_case: bool,
     pub case_sensitive: bool,
     pub context: usize,
+    pub context_before: usize,
+    pub context_after: usize,
     pub max_filesize: Option<u64>,
     pub globs: Vec<String>,
     pub hidden: bool,
@@ -148,6 +150,8 @@ impl SearchRequest {
             ignore_case: cli.ignore_case,
             case_sensitive: cli.case_sensitive,
             context: cli.context,
+            context_before: cli.context_before,
+            context_after: cli.context_after,
             max_filesize: cli.max_filesize,
             globs: cli.globs.clone(),
             hidden: cli.hidden,
@@ -235,6 +239,16 @@ pub(crate) fn search_text_with_provider(
         },
         context: if mode == SearchMode::Content {
             request.context
+        } else {
+            0
+        },
+        context_before: if mode == SearchMode::Content {
+            request.context_before
+        } else {
+            0
+        },
+        context_after: if mode == SearchMode::Content {
+            request.context_after
         } else {
             0
         },
