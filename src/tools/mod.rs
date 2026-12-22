@@ -9,4 +9,5 @@ pub mod memory;
 pub mod read;
 pub mod report;
 pub mod setup;
+pub mod test;
 pub mod undo;

@@ -8,7 +8,7 @@ pub mod tools;
 // Keep the original flat module paths working for library and bench callers.
 pub use ast::{map, sym, syntax};
 pub use search::{dedup, matcher, output, searcher, shape, walker};
-pub use tools::{edit, err, git, hash, hooks, memory, read, report, setup, undo};
+pub use tools::{edit, err, git, hash, hooks, memory, read, report, setup, test, undo};
 
 pub use cli::{Cli, Commands};
 pub use search::searcher::{
@@ -69,6 +69,7 @@ pub fn execute(mut cli: Cli) -> Result<i32, String> {
             }
             Commands::Index(args) => index::run(args),
             Commands::Impact(args) => index::impact::run(args),
+            Commands::Test(args) => test::run(args),
             Commands::Pack(args) => index::pack::run(args),
             Commands::Serve(args) => mcp::run(args),
         }

@@ -12,6 +12,7 @@ use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::io::{self, BufWriter, Write};
 use std::path::Path;
+use std::process::Command;
 
 /// Options controlling one impact analysis.
 #[derive(Debug, Clone)]
@@ -110,6 +111,31 @@ pub struct ImpactReport {
     pub counts: ImpactCounts,
 }
 
+/// Aggregated impact across all indexed symbols intersecting a git diff.
+#[derive(Debug, Clone)]
+pub struct ChangedImpactReport {
+    pub files: Vec<ChangedFile>,
+    pub symbols: Vec<ImpactTarget>,
+    pub callers: Vec<ImpactNode>,
+    pub contracts: Vec<ImpactContract>,
+    pub linked_tests: Vec<LinkedTest>,
+}
+
+/// One changed file and the old/new line ranges reported by git.
+#[derive(Debug, Clone)]
+pub struct ChangedFile {
+    pub path: String,
+    pub ranges: Vec<ChangedLineRange>,
+}
+
+/// A changed line interval on either side of a diff hunk.
+#[derive(Debug, Clone)]
+pub struct ChangedLineRange {
+    pub side: &'static str,
+    pub start_line: u32,
+    pub end_line: u32,
+}
+
 /// Entry point for `ripseek impact <SYMBOL> [PATH]`.
 pub fn run(args: ImpactArgs) -> Result<i32, String> {
     build::validate_root(&args.path)?;
@@ -122,11 +148,20 @@ pub fn run(args: ImpactArgs) -> Result<i32, String> {
         time: args.time,
         epsilon: args.epsilon,
     };
-    let report = analyze_impact_named(archived, &args.symbol, &options)?;
-    let rendered = if args.json {
-        render_json(&report)
+    let rendered = if args.changed {
+        let report = analyze_changed_with_index(archived, &args.path, args.staged, &options)?;
+        render_changed_report(&report, args.json)
     } else {
-        render_human(&report)
+        let symbol = args
+            .symbol
+            .as_deref()
+            .ok_or_else(|| "impact requires a symbol name unless --changed is used".to_string())?;
+        let report = analyze_impact_named(archived, symbol, &options)?;
+        if args.json {
+            render_json(&report)
+        } else {
+            render_human(&report)
+        }
     };
     let stdout = io::stdout();
     let mut out = BufWriter::new(stdout.lock());
@@ -135,6 +170,226 @@ pub fn run(args: ImpactArgs) -> Result<i32, String> {
     out.flush()
         .map_err(|err| format!("failed to write output: {err}"))?;
     Ok(0)
+}
+
+/// Analyze git changes against the index at `root`.
+pub fn analyze_changed(
+    root: &Path,
+    staged: bool,
+    options: &ImpactOptions,
+) -> Result<ChangedImpactReport, String> {
+    build::validate_root(root)?;
+    let index_file = store::index_path(root);
+    let mapped = store::load_index(&index_file).map_err(|err| {
+        format!(
+            "impact --changed requires a valid index: {}",
+            load_error(err)
+        )
+    })?;
+    analyze_changed_with_index(mapped.archived_validated(), root, staged, options)
+}
+
+fn analyze_changed_with_index(
+    index: &ArchivedIndex,
+    root: &Path,
+    staged: bool,
+    options: &ImpactOptions,
+) -> Result<ChangedImpactReport, String> {
+    if options.depth == 0 {
+        return Err("depth must be at least 1".to_string());
+    }
+
+    let name_args = ["--name-only", "-z", "--no-renames"];
+    let changed_paths = git_diff(root, staged, &name_args, None)?;
+    let paths: Vec<String> = changed_paths
+        .split(|byte| *byte == 0)
+        .filter(|path| !path.is_empty())
+        .map(|path| String::from_utf8_lossy(path).replace('\\', "/"))
+        .collect();
+
+    let mut files = Vec::with_capacity(paths.len());
+    for path in paths {
+        let diff_args = ["--no-ext-diff", "--unified=0", "--no-renames"];
+        let diff = git_diff(root, staged, &diff_args, Some(&path))?;
+        files.push(ChangedFile {
+            path,
+            ranges: parse_changed_ranges(&String::from_utf8_lossy(&diff)),
+        });
+    }
+    files.sort_by(|left, right| left.path.cmp(&right.path));
+
+    let archived_files = index.files.as_slice();
+    let mut changed_symbols = BTreeMap::<u32, ImpactTarget>::new();
+    for file in &files {
+        let Some(file_id) = archived_files
+            .iter()
+            .position(|entry| entry.path.as_str() == file.path.as_str())
+        else {
+            continue;
+        };
+        for symbol in index.symbols.as_slice().iter().filter(|symbol| {
+            symbol.file_id.to_native() as usize == file_id
+                && file.ranges.iter().any(|range| {
+                    symbol.start_line.to_native() <= range.end_line
+                        && symbol.end_line.to_native() >= range.start_line
+                })
+        }) {
+            if let Some(meta) = index_graph::symbol_meta(index, symbol.id.to_native()) {
+                let public = index_graph::is_public_symbol(&meta);
+                changed_symbols
+                    .entry(meta.id)
+                    .or_insert_with(|| ImpactTarget {
+                        id: meta.id,
+                        name: meta.name,
+                        kind: meta.kind,
+                        path: meta.path,
+                        line: meta.start_line,
+                        end_line: meta.end_line,
+                        signature: meta.signature,
+                        public,
+                    });
+            }
+        }
+    }
+
+    let mut callers = BTreeMap::<u32, ImpactNode>::new();
+    let mut contracts = BTreeMap::<(String, String, u32, String), ImpactContract>::new();
+    let mut tests = BTreeMap::<String, BTreeMap<(u32, String, String), LinkedTestSymbol>>::new();
+    for target in changed_symbols.values() {
+        let report = analyze_impact_id(index, target.id, options)?;
+        for node in report
+            .direct_callers
+            .iter()
+            .chain(report.transitive_callers.iter())
+        {
+            callers
+                .entry(node.id)
+                .and_modify(|existing| {
+                    existing.distance = existing.distance.min(node.distance);
+                    existing.score = existing.score.max(node.score);
+                })
+                .or_insert_with(|| node.clone());
+        }
+        for contract in report
+            .contracts
+            .into_iter()
+            .filter(|contract| contract.kind != "import")
+        {
+            contracts
+                .entry((
+                    contract.kind.clone(),
+                    contract.path.clone(),
+                    contract.line,
+                    contract.signature.clone(),
+                ))
+                .or_insert(contract);
+        }
+        for linked_test in report.linked_tests {
+            let symbols = tests.entry(linked_test.path).or_default();
+            for symbol in linked_test.symbols {
+                symbols
+                    .entry((symbol.line, symbol.name.clone(), symbol.kind.clone()))
+                    .and_modify(|existing| {
+                        existing.distance = existing.distance.min(symbol.distance);
+                        existing.direct |= symbol.direct;
+                    })
+                    .or_insert(symbol);
+            }
+        }
+    }
+
+    let mut callers: Vec<_> = callers.into_values().collect();
+    sort_nodes(&mut callers);
+    let linked_tests = tests
+        .into_iter()
+        .map(|(path, symbols)| LinkedTest {
+            path,
+            symbols: symbols.into_values().collect(),
+        })
+        .collect();
+    Ok(ChangedImpactReport {
+        files,
+        symbols: changed_symbols.into_values().collect(),
+        callers,
+        contracts: contracts.into_values().collect(),
+        linked_tests,
+    })
+}
+
+fn git_diff(
+    root: &Path,
+    staged: bool,
+    arguments: &[&str],
+    path: Option<&str>,
+) -> Result<Vec<u8>, String> {
+    let mut command = Command::new("git");
+    command
+        .current_dir(root)
+        .arg("--literal-pathspecs")
+        .arg("diff");
+    if staged {
+        command.arg("--cached");
+    }
+    command.args(arguments).arg("--");
+    if let Some(path) = path {
+        command.arg(path);
+    }
+    let output = command
+        .output()
+        .map_err(|err| format!("impact --changed could not run git: {err}"))?;
+    if !output.status.success() {
+        let detail = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(if detail.is_empty() {
+            "impact --changed failed to read git changes".to_string()
+        } else {
+            format!("impact --changed failed to read git changes: {detail}")
+        });
+    }
+    Ok(output.stdout)
+}
+
+fn parse_changed_ranges(diff: &str) -> Vec<ChangedLineRange> {
+    let mut ranges = Vec::new();
+    for line in diff.lines().filter(|line| line.starts_with("@@ ")) {
+        let Some(header) = line
+            .strip_prefix("@@ ")
+            .and_then(|header| header.split_once(" @@").map(|(range, _)| range))
+        else {
+            continue;
+        };
+        let mut sides = header.split_whitespace();
+        let (Some(old), Some(new)) = (sides.next(), sides.next()) else {
+            continue;
+        };
+        if let Some((start_line, end_line)) = parse_hunk_range(old, b'-') {
+            ranges.push(ChangedLineRange {
+                side: "old",
+                start_line,
+                end_line,
+            });
+        }
+        if let Some((start_line, end_line)) = parse_hunk_range(new, b'+') {
+            ranges.push(ChangedLineRange {
+                side: "new",
+                start_line,
+                end_line,
+            });
+        }
+    }
+    ranges
+}
+
+fn parse_hunk_range(range: &str, prefix: u8) -> Option<(u32, u32)> {
+    let bytes = range.as_bytes();
+    if bytes.first().copied()? != prefix {
+        return None;
+    }
+    let value = range.get(1..)?;
+    let (start, length) = match value.split_once(',') {
+        Some((start, length)) => (start.parse::<u32>().ok()?, length.parse::<u32>().ok()?),
+        None => (value.parse::<u32>().ok()?, 1),
+    };
+    (length > 0).then(|| (start, start.saturating_add(length - 1)))
 }
 
 fn load_error(err: store::StoreError) -> String {
@@ -529,6 +784,103 @@ pub fn render_report(report: &ImpactReport, json: bool) -> String {
     }
 }
 
+/// Render an aggregate changed-files impact report as JSONL or text.
+pub fn render_changed_report(report: &ChangedImpactReport, json_output: bool) -> String {
+    if json_output {
+        let record = json!({
+            "type": "impact_changed",
+            "changed_files": report.files.iter().map(|file| json!({
+                "path": file.path,
+                "ranges": file.ranges.iter().map(|range| json!({
+                    "side": range.side,
+                    "start_line": range.start_line,
+                    "end_line": range.end_line,
+                })).collect::<Vec<_>>(),
+            })).collect::<Vec<_>>(),
+            "symbols": report.symbols.iter().map(|target| json!({
+                "id": target.id,
+                "name": target.name,
+                "kind": target.kind,
+                "path": target.path,
+                "line": target.line,
+                "end_line": target.end_line,
+                "signature": target.signature,
+                "public": target.public,
+            })).collect::<Vec<_>>(),
+            "callers": report.callers.iter().map(node_json).collect::<Vec<_>>(),
+            "public_api_contracts": report.contracts.iter().map(|contract| json!({
+                "kind": contract.kind,
+                "name": contract.name,
+                "path": contract.path,
+                "line": contract.line,
+                "signature": contract.signature,
+            })).collect::<Vec<_>>(),
+            "linked_tests": report.linked_tests.iter().map(|test| json!({
+                "path": test.path,
+                "symbols": test.symbols.iter().map(|symbol| json!({
+                    "name": symbol.name,
+                    "kind": symbol.kind,
+                    "line": symbol.line,
+                    "distance": symbol.distance,
+                    "direct": symbol.direct,
+                })).collect::<Vec<_>>(),
+            })).collect::<Vec<_>>(),
+        });
+        return format!("{record}\n");
+    }
+
+    let mut out = String::new();
+    out.push_str(&format!("changed files ({}):\n", report.files.len()));
+    for file in &report.files {
+        out.push_str(&format!("  {}", file.path));
+        if !file.ranges.is_empty() {
+            let ranges = file
+                .ranges
+                .iter()
+                .map(|range| {
+                    if range.start_line == range.end_line {
+                        format!("{}:{}", range.side, range.start_line)
+                    } else {
+                        format!("{}:{}-{}", range.side, range.start_line, range.end_line)
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            out.push_str(&format!(" ({ranges})"));
+        }
+        out.push('\n');
+    }
+    out.push_str(&format!("touched symbols ({}):\n", report.symbols.len()));
+    for target in &report.symbols {
+        out.push_str(&format!(
+            "  {} ({}) {}:{}-{}\n",
+            target.name, target.kind, target.path, target.line, target.end_line
+        ));
+    }
+    push_node_section(&mut out, "impacted callers", &report.callers);
+    out.push_str(&format!(
+        "public API contracts touched ({}):\n",
+        report.contracts.len()
+    ));
+    for contract in &report.contracts {
+        out.push_str(&format!(
+            "  {} {}:{} {}\n",
+            contract.kind, contract.path, contract.line, contract.signature
+        ));
+    }
+    out.push_str(&format!(
+        "linked test files ({}):\n",
+        report.linked_tests.len()
+    ));
+    for test in &report.linked_tests {
+        out.push_str(&format!("  {}\n", test.path));
+        for symbol in &test.symbols {
+            out.push_str(&format!("    {} L{}\n", symbol.name, symbol.line));
+        }
+    }
+    out
+}
+
 fn render_human(report: &ImpactReport) -> String {
     let mut out = String::new();
     out.push_str(&format!(
@@ -586,5 +938,169 @@ fn push_node_section(out: &mut String, title: &str, nodes: &[ImpactNode]) {
             "  {} ({}) {}:{} distance {} score {:.4}\n",
             node.name, node.kind, node.path, node.line, node.distance, node.score
         ));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    static TEST_COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+    fn temp_root(label: &str) -> std::path::PathBuf {
+        let id = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let timestamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system time")
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "ripseek-impact-changed-{label}-{}-{id}-{timestamp}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&root).expect("create temporary repository");
+        root
+    }
+
+    fn git(root: &Path, args: &[&str]) {
+        let output = Command::new("git")
+            .args(args)
+            .current_dir(root)
+            .output()
+            .expect("run git fixture command");
+        assert!(
+            output.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    fn git_test_repo() -> std::path::PathBuf {
+        let root = temp_root("repo");
+        fs::create_dir_all(root.join("src")).expect("create src");
+        fs::create_dir_all(root.join("tests")).expect("create tests");
+        fs::write(root.join("src/lib.rs"), "pub fn greet() {}\n").expect("write baseline source");
+        fs::write(
+            root.join("tests/greet.rs"),
+            "#[test]\nfn greeting_test() { greet(); }\n",
+        )
+        .expect("write linked test");
+        git(&root, &["init", "--quiet"]);
+        git(&root, &["add", "--", "src/lib.rs", "tests/greet.rs"]);
+        git(
+            &root,
+            &[
+                "-c",
+                "user.name=Ripseek",
+                "-c",
+                "user.email=ripseek@example.invalid",
+                "commit",
+                "--quiet",
+                "-m",
+                "baseline",
+            ],
+        );
+        fs::write(
+            root.join("src/lib.rs"),
+            "pub fn greet() {\n    greet_helper();\n}\nfn greet_helper() {}\n",
+        )
+        .expect("modify source");
+        crate::index::build_index(&root, true).expect("build index");
+        root
+    }
+
+    #[test]
+    fn parses_old_and_new_diff_hunk_ranges() {
+        let ranges = parse_changed_ranges("@@ -4,2 +4,3 @@ fn greet()\n@@ -12 +13,0 @@\n");
+        assert_eq!(ranges.len(), 3);
+        assert_eq!(
+            (ranges[0].side, ranges[0].start_line, ranges[0].end_line),
+            ("old", 4, 5)
+        );
+        assert_eq!(
+            (ranges[1].side, ranges[1].start_line, ranges[1].end_line),
+            ("new", 4, 6)
+        );
+        assert_eq!(
+            (ranges[2].side, ranges[2].start_line, ranges[2].end_line),
+            ("old", 12, 12)
+        );
+    }
+
+    #[test]
+    fn changed_impact_maps_symbols_and_dry_run_selects_linked_test_target() {
+        let root = git_test_repo();
+        let options = ImpactOptions {
+            file: None,
+            depth: 4,
+            time: 2.0,
+            epsilon: 0.0001,
+        };
+        let report = analyze_changed(&root, false, &options).expect("analyze unstaged diff");
+        assert_eq!(report.files.len(), 1);
+        assert!(report.symbols.iter().any(|target| target.name == "greet"));
+        assert!(report
+            .contracts
+            .iter()
+            .any(|contract| contract.kind == "public_api"));
+        assert!(report
+            .linked_tests
+            .iter()
+            .any(|test| test.path == "tests/greet.rs"));
+
+        let rendered = render_changed_report(&report, true);
+        let record: Value = serde_json::from_str(rendered.trim()).expect("valid changed JSON");
+        assert_eq!(record["type"], "impact_changed");
+        assert_eq!(record["changed_files"][0]["path"], "src/lib.rs");
+
+        let mut output = Vec::new();
+        let code = crate::tools::test::run_at(
+            &root,
+            crate::cli::TestArgs {
+                dry_run: true,
+                staged: false,
+                json: true,
+            },
+            &mut output,
+        )
+        .expect("dry-run test selection");
+        assert_eq!(code, 0);
+        let plan: Value = serde_json::from_slice(&output).expect("valid dry-run JSON");
+        assert_eq!(plan["targets"][0]["path"], "tests/greet.rs");
+        assert_eq!(plan["targets"][0]["command"][2], "--test");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn changed_impact_reports_missing_index() {
+        let root = temp_root("no-index");
+        let options = ImpactOptions {
+            file: None,
+            depth: 4,
+            time: 2.0,
+            epsilon: 0.0001,
+        };
+        let error = analyze_changed(&root, false, &options).expect_err("missing index");
+        assert!(error.contains("requires a valid index"), "{error}");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn changed_impact_reports_non_repository() {
+        let root = temp_root("not-repo");
+        fs::write(root.join("lib.rs"), "pub fn greet() {}\n").expect("write source");
+        crate::index::build_index(&root, true).expect("build index");
+        let options = ImpactOptions {
+            file: None,
+            depth: 4,
+            time: 2.0,
+            epsilon: 0.0001,
+        };
+        let error = analyze_changed(&root, false, &options).expect_err("not a git repository");
+        assert!(error.contains("failed to read git changes"), "{error}");
+        let _ = fs::remove_dir_all(root);
     }
 }

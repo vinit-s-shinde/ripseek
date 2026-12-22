@@ -29,7 +29,7 @@ pub fn run(args: ErrArgs) -> Result<i32, String> {
     Ok(code)
 }
 
-fn run_command(command: &[String]) -> Result<(String, i32), String> {
+pub(crate) fn run_command(command: &[String]) -> Result<(String, i32), String> {
     let mut child = Command::new(&command[0])
         .args(&command[1..])
         .stdin(Stdio::null())

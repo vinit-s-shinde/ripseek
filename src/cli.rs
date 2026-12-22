@@ -208,6 +208,8 @@ pub enum Commands {
     /// Analyze blast radius, linked tests, and API/schema contracts for a symbol
     #[command(alias = "graph", alias = "deps")]
     Impact(ImpactArgs),
+    /// Run tests linked to the current changes
+    Test(TestArgs),
     /// Pack the densest relevant context slice under a hard token budget
     #[command(alias = "budget")]
     Pack(PackArgs),
@@ -274,18 +276,19 @@ pub struct IndexArgs {
     pub json: bool,
 }
 
-/// Arguments for `ripseek impact <SYMBOL> [PATH]` (aliases `graph`/`deps`).
+/// Arguments for `ripseek impact <SYMBOL> [PATH]` or `impact --changed`.
 #[derive(Args, Debug, Clone)]
 pub struct ImpactArgs {
     /// Symbol name to analyze (exact match)
-    pub symbol: String,
+    #[arg(required_unless_present = "changed", conflicts_with = "changed")]
+    pub symbol: Option<String>,
 
     /// Indexed repository root containing .ripseek/index.bin (default: .)
     #[arg(default_value = ".")]
     pub path: PathBuf,
 
     /// Disambiguate a symbol defined in this file
-    #[arg(long = "file", value_name = "PATH")]
+    #[arg(long = "file", value_name = "PATH", conflicts_with = "changed")]
     pub file: Option<String>,
 
     /// Maximum caller/callee traversal depth (1-64, default 4)
@@ -319,6 +322,30 @@ pub struct ImpactArgs {
     pub epsilon: f64,
 
     /// Emit a single structured JSON record
+    #[arg(long = "json")]
+    pub json: bool,
+
+    /// Analyze symbols touched by the current unstaged git diff
+    #[arg(long = "changed")]
+    pub changed: bool,
+
+    /// Analyze staged changes instead of unstaged changes (requires --changed)
+    #[arg(long = "staged", requires = "changed")]
+    pub staged: bool,
+}
+
+/// Arguments for `ripseek test`.
+#[derive(Args, Debug, Clone)]
+pub struct TestArgs {
+    /// Print selected test commands without running them
+    #[arg(long = "dry-run")]
+    pub dry_run: bool,
+
+    /// Select tests linked to staged changes instead of unstaged changes
+    #[arg(long = "staged")]
+    pub staged: bool,
+
+    /// Emit one structured JSON record
     #[arg(long = "json")]
     pub json: bool,
 }
@@ -1406,7 +1433,7 @@ mod tests {
             Cli::try_parse_from(["ripseek", "impact", "helper"]).expect("impact default");
         match default_impact.command {
             Some(Commands::Impact(args)) => {
-                assert_eq!(args.symbol, "helper");
+                assert_eq!(args.symbol.as_deref(), Some("helper"));
                 assert_eq!(args.path, PathBuf::from("."));
                 assert!(args.file.is_none());
                 assert_eq!(args.depth, 4);
@@ -1435,7 +1462,7 @@ mod tests {
             .expect("impact alias");
             match parsed.command {
                 Some(Commands::Impact(args)) => {
-                    assert_eq!(args.symbol, "helper");
+                    assert_eq!(args.symbol.as_deref(), Some("helper"));
                     assert_eq!(args.path, PathBuf::from("src"));
                     assert_eq!(args.file.as_deref(), Some("src/lib.rs"));
                     assert_eq!(args.depth, 3);
@@ -1446,11 +1473,35 @@ mod tests {
                 other => panic!("expected impact alias {alias}, got {other:?}"),
             }
         }
+        let changed = Cli::try_parse_from(["ripseek", "impact", "--changed", "--staged", "--json"])
+            .expect("changed impact");
+        match changed.command {
+            Some(Commands::Impact(args)) => {
+                assert!(args.symbol.is_none());
+                assert!(args.changed);
+                assert!(args.staged);
+                assert!(args.json);
+            }
+            other => panic!("expected changed impact, got {other:?}"),
+        }
+        assert!(Cli::try_parse_from(["ripseek", "impact", "--staged"]).is_err());
+        assert!(Cli::try_parse_from(["ripseek", "impact", "helper", "--changed"]).is_err());
         assert!(Cli::try_parse_from(["ripseek", "impact", "helper", "--depth", "0"]).is_err());
         assert!(Cli::try_parse_from(["ripseek", "impact", "helper", "--depth", "65"]).is_err());
         assert!(Cli::try_parse_from(["ripseek", "impact", "helper", "--time", "0"]).is_err());
         assert!(Cli::try_parse_from(["ripseek", "impact", "helper", "--time", "NaN"]).is_err());
         assert!(Cli::try_parse_from(["ripseek", "impact", "helper", "--epsilon", "-1"]).is_err());
+
+        let test = Cli::try_parse_from(["ripseek", "test", "--dry-run", "--staged", "--json"])
+            .expect("test args");
+        match test.command {
+            Some(Commands::Test(args)) => {
+                assert!(args.dry_run);
+                assert!(args.staged);
+                assert!(args.json);
+            }
+            other => panic!("expected test command, got {other:?}"),
+        }
 
         let default_pack = Cli::try_parse_from(["ripseek", "pack", "--query", "auth middleware"])
             .expect("pack default");
