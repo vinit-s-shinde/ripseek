@@ -248,8 +248,9 @@ def capture_fanout_stress(
                 "note": (
                     f"Deterministic stress corpus: {definitions} Rust files each define "
                     "shared_target(); one caller invokes it without importing any of them. "
-                    "The pre-cap binary links every definition; the current binary treats "
-                    f"more than {FANOUT_CAP} cross-file candidates as ambiguous and links none."
+                    "A pre-cap binary links every definition; binaries with "
+                    f"MAX_CROSS_FILE_FANOUT = {FANOUT_CAP} treat more than {FANOUT_CAP} "
+                    "cross-file candidates as ambiguous and link none."
                 ),
             }
     except Exception as error:
@@ -315,9 +316,9 @@ def build_index_summary(
 
     if fanout_before is None:
         fanout_note = (
-            "Pass --fanout-baseline-binary <path> with a binary built before "
-            "commit b4462bf (for example v1.1.0) to measure the pre-cap edge "
-            "count and index.bin size side by side."
+            "Pass --fanout-baseline-binary <path> (for example a binary built from "
+            "tag v1.1.1) to compare index edge count and index.bin size with "
+            f"MAX_CROSS_FILE_FANOUT = {FANOUT_CAP} side by side."
         )
     elif fanout_before.get("error"):
         fanout_note = (
@@ -325,18 +326,19 @@ def build_index_summary(
             f"{fanout_before['error']}"
         )
     elif edge_reduction == 0.0 and fanout_stress is not None:
+        before_version = fanout_before.get("version", "baseline binary")
         fanout_note = (
-            "Before rows are measured with a binary built before commit b4462bf "
-            "(v1.1.0); after rows use the current binary with "
-            f"MAX_CROSS_FILE_FANOUT = {FANOUT_CAP}. Mixed-corpus edge counts are "
-            "identical because it has no cross-file calls to names defined more "
-            "than 32 times; the high-fanout stress check below isolates the cap."
+            f"Baseline rows use {before_version}; current rows use the current "
+            f"binary with MAX_CROSS_FILE_FANOUT = {FANOUT_CAP}. Mixed-corpus edge "
+            "counts match because the baseline already includes the cap or the "
+            "corpus has no cross-file calls to names defined more than "
+            f"{FANOUT_CAP} times; the high-fanout stress check below isolates the cap."
         )
     else:
+        before_version = fanout_before.get("version", "baseline binary")
         fanout_note = (
-            "Before rows are measured with a binary built before commit b4462bf "
-            "(v1.1.0); after rows use the current binary with "
-            f"MAX_CROSS_FILE_FANOUT = {FANOUT_CAP}."
+            f"Baseline rows use {before_version}; current rows use the current "
+            f"binary with MAX_CROSS_FILE_FANOUT = {FANOUT_CAP}."
         )
 
     return {

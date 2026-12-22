@@ -318,7 +318,7 @@ def render_environment(env: dict[str, Any]) -> list[str]:
                         "",
                         f"#### Cross-file edge fanout cap (`MAX_CROSS_FILE_FANOUT = {fanout.get('cap', FANOUT_CAP)}`)",
                         "",
-                        "| Metric | Before cap | After cap | Change |",
+                        "| Metric | Baseline | Current | Change |",
                         "| --- | ---: | ---: | ---: |",
                         f"| Call-graph edges | {fmt_count(before.get('edges'))} | {fmt_count(after.get('edges'))} | {fmt_pct_change(fanout.get('edgeReductionPct'))} |",
                         f"| `index.bin` size | {fmt_bytes(before.get('indexSizeBytes'))} | {fmt_bytes(after.get('indexSizeBytes'))} | {fmt_pct_change(fanout.get('sizeReductionPct'))} |",
@@ -329,7 +329,7 @@ def render_environment(env: dict[str, Any]) -> list[str]:
                 after_version = after.get("version") if after else None
                 if before and before_version and not before.get("error"):
                     lines.append(
-                        f"> Before: `{before_version}`; after: `{after_version or 'current binary'}`. Negative percentages are reductions."
+                        f"> Baseline: `{before_version}`; current: `{after_version or 'current binary'}`. Negative percentages are reductions."
                     )
                 if fanout.get("note"):
                     lines.append(f"> {fanout['note']}")
@@ -360,7 +360,7 @@ def render_environment(env: dict[str, Any]) -> list[str]:
                                 "",
                                 f"Deterministic micro-corpus: {fmt_count(stress.get('definitions'))} Rust files each define `shared_target()`, and one caller invokes it without importing any of them.",
                                 "",
-                                "| Metric | Before cap | After cap | Change |",
+                                "| Metric | Baseline | Current | Change |",
                                 "| --- | ---: | ---: | ---: |",
                                 f"| Call-graph edges | {fmt_count(stress_before.get('edges'))} | {fmt_count(stress_after.get('edges'))} | {fmt_pct_change(stress.get('edgeReductionPct'))} |",
                                 f"| `index.bin` size | {fmt_bytes(stress_before.get('indexSizeBytes'))} | {fmt_bytes(stress_after.get('indexSizeBytes'))} | {fmt_pct_change(stress.get('sizeReductionPct'))} |",
@@ -546,7 +546,7 @@ def render_markdown(summary: dict[str, Any]) -> str:
             "- **OS built-ins are not ignore-aware:** `findstr`, PowerShell `Select-String`, and `grep -r` scan `node_modules/`, `target/`, and `dist/` too. The `ripseek --no-ignore` row shows the same file set for a like-for-like throughput comparison.",
             "- **`-a` is an early-exit mode:** it stops at 100 results by default, so its time is not directly comparable to a full-corpus count.",
             "- **Index state is isolated:** the harness removes the corpus `.ripseek/` directory before the core baseline and before the cold `index --rebuild` rows. Unindexed feature rows run with `index.bin` absent; indexed rows and `impact`/`pack` run against a fresh index. Sidecar sizes (`index.bin`, `index.stamp`, `index.meta`) are measured after the index rows.",
-            "- **Fanout before/after:** pass `--fanout-baseline-binary <path>` pointing at a binary built before commit `b4462bf` (for example `v1.1.0`) to measure the pre-`MAX_CROSS_FILE_FANOUT = 32` edge count and `index.bin` size on the same corpus.",
+            "- **Fanout baseline/current:** pass `--fanout-baseline-binary <path>` pointing at a baseline binary (for example built from tag `v1.1.1`) to compare `MAX_CROSS_FILE_FANOUT = 32` edge counts and `index.bin` size on the same corpus.",
             "- **Delta reads and edit safety:** delta read bytes come from UTF-8 stdout; token savings are approximate (`UTF-8 characters // 4`). Session state is reset before each first-read run. `edit` and `undo` run on a temporary copy of three Rust files and verify restored bytes, so the corpus is never modified.",
             "- **Warm MCP:** the MCP transport is newline-delimited JSON-RPC over stdio, not `Content-Length` framing. `initialize` uses protocol `2025-06-18` followed by `notifications/initialized`. First-call rows spawn a fresh server per run and include spawn + initialize + call + shutdown; warm rows reuse one initialized server after a discarded warmup call and time `tools/call` only. Warm `read --session` calls return unchanged `@<hash>` stubs and are compared with the CLI unchanged-stub row.",
             "- **Runners vary:** hardware and runner load change between machines; GitHub-hosted runners also share hosts. Treat small differences as noise and compare orders of magnitude, not single-digit percentages.",

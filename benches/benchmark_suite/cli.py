@@ -156,8 +156,8 @@ def build_parser() -> argparse.ArgumentParser:
         "--fanout-baseline-binary",
         default=os.environ.get("RIPSEEK_BENCH_FANOUT_BASELINE"),
         help=(
-            "Optional ripseek binary built before b4462bf (for example v1.1.0) "
-            "used to measure index edges and index.bin size before "
+            "Optional baseline ripseek binary (for example built from tag v1.1.1) "
+            "used to compare index edges and index.bin size with "
             "MAX_CROSS_FILE_FANOUT = 32"
         ),
     )
