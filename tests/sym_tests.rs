@@ -204,7 +204,7 @@ fn sym_parallel_walk_returns_sorted_deterministic_matches() {
     for index in 0..24 {
         dir.write(
             &format!("src/mod{index:02}/file.rs"),
-            &format!("pub fn target() {{ let value = {index}; }}\n"),
+            format!("pub fn target() {{ let value = {index}; }}\n"),
         );
     }
 
