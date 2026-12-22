@@ -1,0 +1,569 @@
+---
+import { Icon } from 'astro-icon/components';
+import MainLayout from '~/layouts/MainLayout.astro';
+import Link from '../_components/Link.astro';
+import CommandBox from './_components/CommandBox.astro';
+
+const base = import.meta.env.BASE_URL.endsWith('/')
+	? import.meta.env.BASE_URL
+	: `${import.meta.env.BASE_URL}/`;
+
+const version = '1.1.1';
+const repoUrl = 'https://github.com/vinit-s-shinde/ripseek';
+const releasesUrl = `${repoUrl}/releases/tag/v${version}`;
+const downloadBase = `${repoUrl}/releases/download/v${version}`;
+
+const platforms = [
+	{
+		id: 'windows',
+		name: 'Windows',
+		monogram: 'WIN',
+		asset: 'ripseek.exe',
+		url: `${downloadBase}/ripseek.exe`,
+		description:
+			'Download the single native Windows executable, then add its folder to your user PATH.',
+	},
+	{
+		id: 'macos',
+		name: 'macOS',
+		monogram: 'MAC',
+		asset: 'ripseek-macos',
+		url: `${downloadBase}/ripseek-macos`,
+		description:
+			'Download the native macOS binary, make it executable, and move it to /usr/local/bin.',
+	},
+	{
+		id: 'linux',
+		name: 'Linux',
+		monogram: 'LNX',
+		asset: 'ripseek-linux',
+		url: `${downloadBase}/ripseek-linux`,
+		description:
+			'Download the native Linux binary, make it executable, and move it to /usr/local/bin.',
+	},
+] as const;
+
+const installers = [
+	{
+		label: 'Windows PowerShell',
+		hint: 'One-line installer',
+		command: 'irm https://raw.githubusercontent.com/vinit-s-shinde/ripseek/main/install.ps1 | iex',
+		note: 'Downloads ripseek.exe, adds it to your user PATH, and configures detected AI agents automatically.',
+	},
+	{
+		label: 'macOS / Linux',
+		hint: 'One-line installer',
+		command: 'curl -fsSL https://raw.githubusercontent.com/vinit-s-shinde/ripseek/main/install.sh | sh',
+		note: 'Installs ripseek to ~/.local/bin, updates PATH, and configures detected AI agents automatically.',
+	},
+	{
+		label: 'Cargo (prebuilt)',
+		hint: 'No compile',
+		command: 'cargo binstall ripseek',
+		note: 'Requires cargo-binstall. Fetches the matching prebuilt release binary from GitHub.',
+	},
+	{
+		label: 'Cargo (crates.io)',
+		hint: 'Build from source',
+		command: 'cargo install ripseek',
+		note: 'Requires a stable Rust toolchain plus a C compiler and linker for the tree-sitter grammars.',
+	},
+];
+
+const windowsPathCommand = `$bin = Join-Path $env:LOCALAPPDATA 'ripseek\\bin'
+New-Item -ItemType Directory -Force $bin | Out-Null
+Move-Item .\\ripseek.exe (Join-Path $bin 'ripseek.exe') -Force
+$userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
+if ($userPath -notlike "*$bin*") {
+    [Environment]::SetEnvironmentVariable('Path', "$userPath;$bin", 'User')
+}`;
+
+const macosPathCommand = 'chmod +x ripseek-macos && sudo mv ripseek-macos /usr/local/bin/ripseek';
+const linuxPathCommand = 'chmod +x ripseek-linux && sudo mv ripseek-linux /usr/local/bin/ripseek';
+
+const inlineCode =
+	'rounded-md border border-astro-pink-light/15 bg-astro-pink-light/10 px-1.5 py-0.5 font-mono text-[0.9em] text-astro-gray-100';
+---
+
+<MainLayout
+	bgClass="bg-astro-dark-900"
+	title="Download ripseek"
+	description="Download ripseek v1.1.1 for Windows, macOS, or Linux, or install with a one-line script or Cargo. Includes step-by-step PATH, AI agent, MCP server, and project index setup."
+	image={{ src: '/og/social.png', alt: 'Download ripseek' }}
+>
+	<section class="relative overflow-hidden border-b border-astro-dark-100/10">
+		<div class="bg-grid pointer-events-none absolute inset-0 opacity-70"></div>
+		<div
+			class="pointer-events-none absolute left-1/2 top-0 h-72 w-[42rem] -translate-x-1/2 -translate-y-1/2 rounded-full bg-astro-purple/20 blur-3xl"
+		>
+		</div>
+
+		<div
+			class="relative mx-auto flex w-full max-w-screen-lg flex-col items-center gap-5 px-4 py-14 text-center sm:px-8 sm:py-20"
+		>
+			<span
+				class="inline-flex items-center gap-2 rounded-full border border-astro-pink-light/30 bg-astro-pink-light/10 px-3 py-1 font-mono text-xs text-astro-pink-light"
+			>
+				<span class="s-1.5 rounded-full bg-astro-green"></span>
+				Latest release · v{version}
+			</span>
+
+			<h1 class="heading-2 max-w-3xl text-balance text-white lg:heading-1">
+				Download ripseek
+			</h1>
+			<p class="body-large max-w-2xl text-balance text-astro-gray-200">
+				One native binary for fast code search, AST maps, call-graph context, and a warm MCP
+				server — on Windows, macOS, or Linux.
+			</p>
+
+			<div class="mt-2 flex flex-wrap items-center justify-center gap-3">
+				<a
+					href={releasesUrl}
+					data-download-hero
+					data-download-windows={platforms[0].url}
+					data-download-macos={platforms[1].url}
+					data-download-linux={platforms[2].url}
+					class="inline-flex items-center justify-center gap-2 rounded-full border border-transparent bg-white px-5 py-2.5 text-base font-medium text-astro-dark-900 transition-all duration-300 hover:scale-[1.02] hover:bg-astro-gray-100 focus:outline focus:outline-2 focus:outline-offset-2 focus:outline-astro-pink-light"
+				>
+					<Icon name="download" class="s-5" aria-hidden="true" />
+					<span data-download-hero-label>Download v{version}</span>
+				</a>
+				<a
+					href={releasesUrl}
+					target="_blank"
+					rel="noopener noreferrer"
+					data-download-hero-source
+					class="inline-flex items-center justify-center gap-2 rounded-full border border-astro-gray-500/70 bg-astro-dark-800/70 px-5 py-2.5 text-base font-light text-astro-gray-200 transition-all duration-300 hover:border-astro-pink-light/50 hover:text-white focus:outline focus:outline-2 focus:outline-offset-2 focus:outline-astro-pink-light"
+				>
+					GitHub Releases
+					<Icon name="ri/arrow-right-line" class="s-4" aria-hidden="true" />
+				</a>
+			</div>
+
+			<p data-detected-os hidden class="font-mono text-xs text-astro-gray-300">
+				Detected your OS — the matching v{version} download is highlighted below.
+			</p>
+			<p class="font-mono text-xs text-astro-gray-400">
+				Free &amp; open source · Apache-2.0 · no runtime dependencies
+			</p>
+		</div>
+	</section>
+
+	<section
+		class="mx-auto w-full max-w-screen-xl px-4 py-12 sm:px-8 sm:py-16"
+		aria-labelledby="choose-platform-heading"
+	>
+		<div class="mb-8 space-y-2 text-center">
+			<h2 id="choose-platform-heading" class="heading-3 text-white">Choose your platform</h2>
+			<p class="mx-auto max-w-2xl text-sm font-light leading-relaxed text-astro-gray-200 sm:text-base">
+				Pick the prebuilt v{version} binary for your OS, or
+				<a href={releasesUrl} target="_blank" rel="noopener noreferrer" class="link-underline">browse the GitHub Release</a>.
+			</p>
+		</div>
+
+		<div class="grid grid-cols-1 gap-5 md:grid-cols-3">
+			{
+				platforms.map((platform) => (
+					<article
+						data-os-card={platform.id}
+						class="relative flex flex-col rounded-xl border border-astro-gray-500/70 bg-astro-dark-800/80 p-6 transition-all duration-200 ease-out hover:-translate-y-0.5 hover:border-astro-pink-light/40 focus-within:border-astro-pink-light/50"
+					>
+						<div class="mb-5 flex items-start justify-between gap-3">
+							<div class="flex items-center gap-3">
+								<span class="code flex s-11 items-center justify-center rounded-lg border border-astro-gray-500/70 bg-astro-dark-900/70 text-xs font-medium tracking-wider text-astro-pink-light">
+									{platform.monogram}
+								</span>
+								<div>
+									<h3 class="heading-4 text-white">{platform.name}</h3>
+									<p class="code text-xs text-astro-gray-300">{platform.asset}</p>
+								</div>
+							</div>
+							<span
+								data-detected-badge
+								hidden
+								class="rounded-full border border-astro-pink-light/40 bg-astro-pink-light/10 px-2.5 py-1 font-mono text-[0.65rem] uppercase tracking-wide text-astro-pink-light"
+							>
+								Detected
+							</span>
+						</div>
+
+						<p class="mb-5 flex-1 text-sm font-light leading-relaxed text-astro-gray-200">
+							{platform.description}
+						</p>
+
+						<a
+							href={platform.url}
+							data-os-download={platform.id}
+							class="inline-flex items-center justify-center gap-2 rounded-full border border-astro-gray-500/70 bg-astro-dark-900/60 px-4 py-2 text-sm font-medium text-astro-gray-100 transition-all duration-200 hover:border-astro-pink-light/50 hover:bg-astro-dark-900 hover:text-white focus:outline focus:outline-2 focus:outline-offset-2 focus:outline-astro-pink-light"
+						>
+							<Icon name="download" class="s-4" aria-hidden="true" />
+							Download for {platform.name}
+						</a>
+					</article>
+				))
+			}
+		</div>
+
+		<p class="mt-5 text-center text-sm text-astro-gray-300">
+			Looking for source, checksums, or older versions?
+			<a
+				href={releasesUrl}
+				target="_blank"
+				rel="noopener noreferrer"
+				class="link ml-1 inline-flex items-center gap-1 font-normal"
+			>
+				View v{version} on GitHub
+				<Icon name="ri/arrow-right-line" class="s-3.5" aria-hidden="true" />
+			</a>
+		</p>
+	</section>
+
+	<section
+		class="mx-auto w-full max-w-screen-xl px-4 pb-12 sm:px-8 sm:pb-16"
+		aria-labelledby="installers-heading"
+	>
+		<div class="rounded-2xl border border-astro-gray-500/70 bg-astro-dark-800/60 p-5 sm:p-8">
+			<div class="mb-6 space-y-2">
+				<h2 id="installers-heading" class="heading-3 text-white">
+					One-line &amp; package manager installs
+				</h2>
+				<p class="max-w-3xl text-sm font-light leading-relaxed text-astro-gray-200 sm:text-base">
+					Prefer the terminal? These commands install the binary for you and update your PATH
+					automatically.
+				</p>
+			</div>
+
+			<div class="grid grid-cols-1 gap-4 lg:grid-cols-2">
+				{
+					installers.map((installer) => (
+						<div class="flex min-w-0 flex-col gap-3 rounded-xl border border-astro-gray-600/80 bg-astro-dark-900/35 p-4">
+							<div class="flex flex-wrap items-center justify-between gap-2">
+								<h3 class="code text-sm font-medium text-astro-gray-100">{installer.label}</h3>
+								<span class="font-mono text-[0.7rem] uppercase tracking-wide text-astro-gray-300">
+									{installer.hint}
+								</span>
+							</div>
+							<CommandBox command={installer.command} />
+							<p class="text-xs font-light leading-relaxed text-astro-gray-300">
+								{installer.note}
+							</p>
+						</div>
+					))
+				}
+			</div>
+		</div>
+	</section>
+
+	<section
+		class="mx-auto w-full max-w-screen-xl px-4 pb-16 sm:px-8 sm:pb-24"
+		aria-labelledby="setup-heading"
+	>
+		<div class="mb-8 space-y-2">
+			<h2 id="setup-heading" class="heading-3 text-white">
+				How to set it up after downloading
+			</h2>
+			<p class="max-w-3xl text-sm font-light leading-relaxed text-astro-gray-200 sm:text-base">
+				Five short steps to get ripseek on your PATH, wired into your AI agents, and ready for
+				your first repository.
+			</p>
+		</div>
+
+		<ol class="space-y-5">
+			<li class="rounded-2xl border border-astro-gray-500/70 bg-astro-dark-800/60 p-5 sm:p-6">
+				<div class="flex gap-4">
+					<span
+						class="code flex s-9 shrink-0 items-center justify-center rounded-full border border-astro-pink-light/30 bg-astro-pink-light/10 text-sm text-astro-pink-light"
+						aria-hidden="true"
+					>
+						1
+					</span>
+					<div class="min-w-0 flex-1 space-y-4">
+						<div>
+							<h3 class="heading-4 text-white">Move the binary onto your PATH</h3>
+							<p class="mt-1 text-sm font-light leading-relaxed text-astro-gray-200">
+								Choose your OS and run the command from the folder where you downloaded the
+								binary.
+							</p>
+						</div>
+
+						<div class="space-y-4">
+							<CommandBox command={windowsPathCommand} label="Windows (PowerShell user PATH)" />
+							<CommandBox
+								command={macosPathCommand}
+								label="macOS (run from your Downloads folder)"
+							/>
+							<CommandBox
+								command={linuxPathCommand}
+								label="Linux (run from your Downloads folder)"
+							/>
+						</div>
+
+						<p class="text-xs font-light leading-relaxed text-astro-gray-300">
+							On macOS, if Gatekeeper blocks the unsigned binary, allow it under
+							<strong class="font-medium text-astro-gray-100">System Settings → Privacy &amp; Security</strong>.
+						</p>
+					</div>
+				</div>
+			</li>
+
+			<li class="rounded-2xl border border-astro-gray-500/70 bg-astro-dark-800/60 p-5 sm:p-6">
+				<div class="flex gap-4">
+					<span
+						class="code flex s-9 shrink-0 items-center justify-center rounded-full border border-astro-pink-light/30 bg-astro-pink-light/10 text-sm text-astro-pink-light"
+						aria-hidden="true"
+					>
+						2
+					</span>
+					<div class="min-w-0 flex-1 space-y-4">
+						<div>
+							<h3 class="heading-4 text-white">Verify the install</h3>
+							<p class="mt-1 text-sm font-light leading-relaxed text-astro-gray-200">
+								Confirm the binary is on your PATH. The version output should print
+								<code class={inlineCode}>ripseek {version}</code>.
+							</p>
+						</div>
+						<CommandBox command="ripseek --version" />
+						<p class="code text-xs text-astro-gray-300">Expected output: ripseek {version}</p>
+					</div>
+				</div>
+			</li>
+
+			<li class="rounded-2xl border border-astro-gray-500/70 bg-astro-dark-800/60 p-5 sm:p-6">
+				<div class="flex gap-4">
+					<span
+						class="code flex s-9 shrink-0 items-center justify-center rounded-full border border-astro-pink-light/30 bg-astro-pink-light/10 text-sm text-astro-pink-light"
+						aria-hidden="true"
+					>
+						3
+					</span>
+					<div class="min-w-0 flex-1 space-y-4">
+						<div>
+							<h3 class="heading-4 text-white">Configure your AI agents</h3>
+							<p class="mt-1 text-sm font-light leading-relaxed text-astro-gray-200">
+								Add ripseek instructions for <strong class="font-medium text-astro-gray-100">Claude Code</strong>,
+								<strong class="font-medium text-astro-gray-100">OpenCode</strong>,
+								<strong class="font-medium text-astro-gray-100">Gemini CLI / Antigravity</strong>, and
+								<strong class="font-medium text-astro-gray-100">Codex</strong> — globally, or scoped to one
+								project through <code class={inlineCode}>./AGENTS.md</code>.
+							</p>
+						</div>
+						<div class="grid grid-cols-1 gap-3 lg:grid-cols-2">
+							<div class="space-y-2 rounded-xl border border-astro-gray-600/80 bg-astro-dark-900/35 p-3">
+								<p class="text-sm font-light text-astro-gray-200">
+									<strong class="font-medium text-astro-gray-100">Global setup:</strong> configures
+									AI tools already installed on your machine.
+								</p>
+								<CommandBox command="ripseek setup --global" />
+							</div>
+							<div class="space-y-2 rounded-xl border border-astro-gray-600/80 bg-astro-dark-900/35 p-3">
+								<p class="text-sm font-light text-astro-gray-200">
+									<strong class="font-medium text-astro-gray-100">Project setup:</strong> writes
+									instructions to <code class={inlineCode}>./AGENTS.md</code> for this repository.
+								</p>
+								<CommandBox command="ripseek setup --project" />
+							</div>
+						</div>
+					</div>
+				</div>
+			</li>
+
+			<li class="rounded-2xl border border-astro-gray-500/70 bg-astro-dark-800/60 p-5 sm:p-6">
+				<div class="flex gap-4">
+					<span
+						class="code flex s-9 shrink-0 items-center justify-center rounded-full border border-astro-pink-light/30 bg-astro-pink-light/10 text-sm text-astro-pink-light"
+						aria-hidden="true"
+					>
+						4
+					</span>
+					<div class="min-w-0 flex-1 space-y-4">
+						<div class="flex flex-wrap items-center gap-2">
+							<h3 class="heading-4 text-white">Enable the warm MCP server</h3>
+							<span class="rounded-full border border-astro-green/30 bg-astro-green/10 px-2.5 py-0.5 font-mono text-[0.65rem] uppercase tracking-wide text-astro-green">
+								Recommended
+							</span>
+						</div>
+						<p class="text-sm font-light leading-relaxed text-astro-gray-200">
+							Register the warm stdio MCP server so agents can use ripseek tools directly
+							without shelling out. Run it globally, or add
+							<code class={inlineCode}>--project --mcp</code> to scope it to the current repository.
+						</p>
+						<div class="grid grid-cols-1 gap-3 lg:grid-cols-2">
+							<CommandBox command="ripseek setup --mcp" label="Global MCP server" />
+							<CommandBox command="ripseek setup --project --mcp" label="Project MCP server" />
+						</div>
+						<p class="text-sm font-light leading-relaxed text-astro-gray-200">
+							ripseek is also listed on the
+							<strong class="font-medium text-astro-gray-100">Official MCP Registry</strong> as
+							<code class={inlineCode}>io.github.vinit-s-shinde/ripseek</code>.
+						</p>
+					</div>
+				</div>
+			</li>
+
+			<li class="rounded-2xl border border-astro-gray-500/70 bg-astro-dark-800/60 p-5 sm:p-6">
+				<div class="flex gap-4">
+					<span
+						class="code flex s-9 shrink-0 items-center justify-center rounded-full border border-astro-pink-light/30 bg-astro-pink-light/10 text-sm text-astro-pink-light"
+						aria-hidden="true"
+					>
+						5
+					</span>
+					<div class="min-w-0 flex-1 space-y-4">
+						<div>
+							<h3 class="heading-4 text-white">Build a project index (optional)</h3>
+							<p class="mt-1 text-sm font-light leading-relaxed text-astro-gray-200">
+								Inside any repository, build the incremental call-graph index to unlock
+								<code class={inlineCode}>impact</code>, <code class={inlineCode}>pack</code>, and fast
+								indexed <code class={inlineCode}>map</code>/<code class={inlineCode}>sym</code>. The index
+								lives under <code class={inlineCode}>.ripseek/</code> and refreshes incrementally by
+								SHA-256.
+							</p>
+						</div>
+						<CommandBox command="ripseek index ." />
+					</div>
+				</div>
+			</li>
+		</ol>
+	</section>
+
+	<section class="mx-auto w-full max-w-screen-xl px-4 pb-12 sm:px-8 sm:pb-16">
+		<div
+			class="rounded-2xl border border-astro-pink-light/25 bg-astro-dark-800/80 p-6 sm:p-8"
+		>
+			<div class="flex flex-col gap-5 md:flex-row md:items-start">
+				<span
+					class="flex s-11 shrink-0 items-center justify-center rounded-xl border border-astro-pink-light/30 bg-astro-pink-light/10 text-astro-pink-light"
+				>
+					<Icon name="ri/shield-fill" class="s-5" aria-hidden="true" />
+				</span>
+				<div class="min-w-0 flex-1 space-y-4">
+					<div>
+						<h2 class="heading-3 text-white">Quick verification &amp; troubleshooting</h2>
+						<p class="mt-2 text-sm font-light leading-relaxed text-astro-gray-200">
+							If your terminal says <code class={inlineCode}>ripseek</code> is not recognized after
+							installing, close and reopen the terminal (or start a new shell) so the updated
+							PATH takes effect. You can preview setup changes safely before writing anything.
+						</p>
+					</div>
+					<CommandBox
+						command="ripseek setup --mcp --dry-run"
+						label="Preview MCP setup without changing files"
+					/>
+					<ul class="grid gap-2 text-sm font-light text-astro-gray-200 sm:grid-cols-2">
+						<li class="flex gap-2">
+							<Icon name="ri/check-line" class="s-4 mt-0.5 shrink-0 text-astro-green" aria-hidden="true" />
+							<span><code class={inlineCode}>ripseek --version</code> prints <code class={inlineCode}>ripseek {version}</code>.</span>
+						</li>
+						<li class="flex gap-2">
+							<Icon name="ri/check-line" class="s-4 mt-0.5 shrink-0 text-astro-green" aria-hidden="true" />
+							<span><code class={inlineCode}>ripseek setup --mcp --dry-run</code> lists planned changes without writing files.</span>
+						</li>
+					</ul>
+				</div>
+			</div>
+		</div>
+	</section>
+
+	<section class="mx-auto w-full max-w-screen-xl px-4 pb-20 sm:px-8 sm:pb-28">
+		<div
+			class="flex flex-col items-center justify-between gap-5 rounded-2xl border border-astro-gray-500/70 bg-astro-dark-800/60 p-6 text-center sm:p-8 lg:flex-row lg:text-left"
+		>
+			<div class="max-w-2xl space-y-2">
+				<h2 class="heading-3 text-white">Next: learn the commands</h2>
+				<p class="text-sm font-light leading-relaxed text-astro-gray-200 sm:text-base">
+					Explore the quick start, platform-specific setup notes, and the full CLI and MCP
+					reference in the documentation.
+				</p>
+			</div>
+			<div class="flex flex-wrap items-center justify-center gap-3">
+				<Link href={`${base}docs/`} class="primary">Read Docs</Link>
+				<Link href={`${base}docs/installation/`} class="secondary">Installation Guide</Link>
+			</div>
+		</div>
+	</section>
+</MainLayout>
+
+<script>
+	type PlatformId = 'windows' | 'macos' | 'linux';
+
+	const platformLabels: Record<PlatformId, string> = {
+		windows: 'Windows',
+		macos: 'macOS',
+		linux: 'Linux',
+	};
+
+	function detectPlatform(): PlatformId | null {
+		const nav = navigator as Navigator & { userAgentData?: { platform?: string } };
+		const raw = `${nav.userAgentData?.platform ?? ''} ${nav.platform ?? ''} ${nav.userAgent ?? ''}`.toLowerCase();
+
+		if (raw.includes('win')) return 'windows';
+		if (raw.includes('mac') || raw.includes('darwin')) return 'macos';
+		if (raw.includes('linux') || raw.includes('x11') || raw.includes('cros')) return 'linux';
+		return null;
+	}
+
+	const platform = detectPlatform();
+	if (platform) {
+		const hero = document.querySelector<HTMLAnchorElement>('[data-download-hero]');
+		const heroUrls: Record<PlatformId, string | undefined> = {
+			windows: hero?.dataset.downloadWindows,
+			macos: hero?.dataset.downloadMacos,
+			linux: hero?.dataset.downloadLinux,
+		};
+		const heroUrl = heroUrls[platform];
+		if (hero && heroUrl) {
+			hero.href = heroUrl;
+			const heroLabel = hero.querySelector<HTMLElement>('[data-download-hero-label]');
+			if (heroLabel) heroLabel.textContent = `Download for ${platformLabels[platform]}`;
+		}
+
+		const card = document.querySelector<HTMLElement>(`[data-os-card="${platform}"]`);
+		if (card) {
+			card.dataset.detected = 'true';
+			const badge = card.querySelector<HTMLElement>('[data-detected-badge]');
+			if (badge) badge.hidden = false;
+		}
+
+		const cardButton = document.querySelector<HTMLAnchorElement>(
+			`[data-os-download="${platform}"]`,
+		);
+		if (cardButton) cardButton.dataset.detected = 'true';
+
+		const detectedNote = document.querySelector<HTMLElement>('[data-detected-os]');
+		if (detectedNote) {
+			detectedNote.textContent = `Detected ${platformLabels[platform]} — the v1.1.1 binary for your OS is highlighted below.`;
+			detectedNote.hidden = false;
+		}
+	}
+</script>
+
+<style>
+	[data-os-card][data-detected='true'] {
+		border-color: rgb(232 196 249 / 0.65);
+		background:
+			linear-gradient(180deg, rgb(188 82 238 / 0.12), rgb(12 15 25 / 0.85));
+		box-shadow:
+			0 0 0 1px rgb(232 196 249 / 0.25),
+			0 20px 55px -32px rgb(188 82 238 / 0.85);
+		transform: translateY(-2px);
+	}
+
+	[data-os-download] {
+		transition:
+			background-color 200ms ease,
+			border-color 200ms ease,
+			box-shadow 200ms ease,
+			color 200ms ease;
+	}
+
+	[data-os-download][data-detected='true'] {
+		border-color: transparent;
+		background: linear-gradient(83.21deg, #3245ff 0%, #8b5cf6 55%, #b845ed 100%);
+		color: #ffffff;
+		box-shadow: 0 12px 30px -16px rgb(139 92 246 / 0.9);
+	}
+
+	[data-os-download][data-detected='true']:hover {
+		filter: brightness(1.08);
+	}
+</style>
