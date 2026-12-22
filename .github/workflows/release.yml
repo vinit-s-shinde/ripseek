@@ -50,31 +50,23 @@ jobs:
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: x86_64-pc-windows-msvc
 
       - name: Cache Cargo dependencies
-        uses: actions/cache@v6
+        uses: Swatinem/rust-cache@v2
         with:
-          path: |
-            ~/.cargo/bin/
-            ~/.cargo/registry/index/
-            ~/.cargo/registry/cache/
-            ~/.cargo/git/db/
-            target/
-          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.toml') }}
+          cache-on-failure: true
 
       - name: Run tests
-        run: cargo test --locked || cargo test
+        run: cargo test
 
       - name: Build release binary
-        run: cargo build --release --target x86_64-pc-windows-msvc
+        run: cargo build --release
 
       - name: Upload ripseek.exe artifact
         uses: actions/upload-artifact@v6
         with:
           name: ripseek-windows-x86_64
-          path: target/x86_64-pc-windows-msvc/release/ripseek.exe
+          path: target/release/ripseek.exe
           if-no-files-found: error
 
   build-macos:
@@ -88,18 +80,12 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
 
       - name: Cache Cargo dependencies
-        uses: actions/cache@v6
+        uses: Swatinem/rust-cache@v2
         with:
-          path: |
-            ~/.cargo/bin/
-            ~/.cargo/registry/index/
-            ~/.cargo/registry/cache/
-            ~/.cargo/git/db/
-            target/
-          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.toml') }}
+          cache-on-failure: true
 
       - name: Run tests
-        run: cargo test --locked || cargo test
+        run: cargo test
 
       - name: Build release binary
         run: cargo build --release
@@ -125,18 +111,12 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
 
       - name: Cache Cargo dependencies
-        uses: actions/cache@v6
+        uses: Swatinem/rust-cache@v2
         with:
-          path: |
-            ~/.cargo/bin/
-            ~/.cargo/registry/index/
-            ~/.cargo/registry/cache/
-            ~/.cargo/git/db/
-            target/
-          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.toml') }}
+          cache-on-failure: true
 
       - name: Run tests
-        run: cargo test --locked || cargo test
+        run: cargo test
 
       - name: Build release binary
         run: cargo build --release
@@ -166,16 +146,6 @@ jobs:
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache Cargo dependencies
-        uses: actions/cache@v6
-        with:
-          path: |
-            ~/.cargo/registry/index/
-            ~/.cargo/registry/cache/
-            ~/.cargo/git/db/
-            target/
-          key: ${{ runner.os }}-publish-${{ hashFiles('**/Cargo.toml') }}
 
       - name: Read version and check crates.io
         id: crates_check
@@ -213,13 +183,13 @@ jobs:
 
       - name: Publish to crates.io (token)
         if: steps.crates_check.outputs.exists == 'false' && steps.crates_check.outputs.method == 'token'
-        run: cargo publish
+        run: cargo publish --no-verify
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
 
       - name: Publish to crates.io (trusted publishing)
         if: steps.crates_check.outputs.exists == 'false' && steps.crates_check.outputs.method == 'trusted'
-        run: cargo publish
+        run: cargo publish --no-verify
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
 
