@@ -1,22 +1,32 @@
 ---
 title: Releases & Changelog
-description: ripseek v1.2.0, v1.1.1, v1.1.0, v1.0.1, v1.0.0, and v0.1.0 release notes, how tagged releases are built and published, and how to upgrade safely.
+description: ripseek v1.2.1, v1.2.0, v1.1.1, v1.1.0, v1.0.1, v1.0.0, and v0.1.0 release notes, how tagged releases are built and published, and how to upgrade safely.
 ---
 
 `ripseek` uses semantic-style version numbers. Release metadata is maintained in `site/src/data/releases.ts`, which drives the [releases overview](/releases/) and per-release pages. This page summarizes those releases and explains how a version is shipped.
 
-## Latest release: v1.2.0 (`master` branch)
+## Latest release: v1.2.1 (`master` branch)
 
-The current `master` branch is released as **v1.2.0** across GitHub Releases, `crates.io`, and the Official MCP Registry (`io.github.vinit-s-shinde/ripseek`):
+The current `master` branch is released as **v1.2.1** across GitHub Releases, `crates.io`, and the Official MCP Registry (`io.github.vinit-s-shinde/ripseek`):
 
 | Version | Date | Theme | Release page |
 | --- | --- | --- | --- |
+| **v1.2.1** | 2026-12-22 | Faster unindexed `sym` & automated releases | [/releases/v1-2-1/](/releases/v1-2-1/) |
 | **v1.2.0** | 2026-12-22 | Fast indexed map, changed-impact tests, batch `sym` & zero-index `pack` | [/releases/v1-2-0/](/releases/v1-2-0/) |
 | **v1.1.1** | 2026-12-21 | Index reuse, MCP prewarm, balanced maps & `setup --mcp` | [/releases/v1-1-1/](/releases/v1-1-1/) |
 | **v1.1.0** | 2026-12-20 | Warm MCP server, call-graph index & safe edits | [/releases/v1-1-0/](/releases/v1-1-0/) |
 | **v1.0.1** | 2026-12-17 | AI agent auto-setup & zero-build installers | [/releases/v1-0-1/](/releases/v1-0-1/) |
 | v1.0.0 | 2026-12-16 | 5-in-1 AI coding toolkit | [/releases/v1-0-0/](/releases/v1-0-0/) |
 | v0.1.0 | 2026-12-14 | Multi-core search & benchmarks | [/releases/v0-1-0/](/releases/v0-1-0/) |
+
+## v1.2.1 — Faster Unindexed `sym` & Automated Releases
+
+Released 2026-12-22. A performance and release-automation update:
+
+- **Faster unindexed `sym`:** Directory lookup for unindexed `sym` calls now runs in parallel, improving fallback and multi-path symbol scans.
+- **Single version source of truth:** `Cargo.toml` `[package].version` now drives the website at build time (`__APP_VERSION__` via `site/src/data/version.ts`), and `scripts/version.py` (`show`, `sync`, `check`, `bump`) keeps `server.json` and release metadata in sync.
+- **Automated releases:** Tagged `v*` pushes now validate version metadata, build all three platforms, publish to crates.io (Trusted Publishing or `CARGO_REGISTRY_TOKEN`, with duplicate-safe skips), update the Official MCP Registry, and create the GitHub Release only after publishing succeeds.
+- **Lean crates.io package:** Added a `[package] include` whitelist so the published crate excludes local index state, manifests, and site assets.
 
 ## v1.2.0 — Fast Indexed Map, Changed-Impact Tests, Batch `sym` & Zero-Index `pack`
 

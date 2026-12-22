@@ -10,6 +10,22 @@ export interface ReleaseItem {
 
 export const releasesData: ReleaseItem[] = [
 	{
+		slug: 'v1-2-1',
+		version: 'v1.2.1',
+		date: '2026-12-22',
+		title: 'ripseek v1.2.1 — Faster Unindexed sym & Automated Releases',
+		description:
+			'Parallelizes unindexed sym directory lookup and automates version propagation from Cargo.toml to the website, crates.io Trusted Publishing, MCP Registry updates, and GitHub Releases.',
+		highlights: [
+			'Parallel unindexed sym lookup across directories for faster fallback and multi-path searches',
+			'Cargo.toml is the single source of truth; the website reads the current version at build time',
+			'scripts/version.py provides show/sync/check/bump with tag and release-note validation',
+			'Automated crates.io and MCP Registry publishing on v* tags with idempotent checks',
+			'Cleaner crates.io package via a Cargo.toml include whitelist',
+		],
+		content: `## What's New in v1.2.1\n\n- **Faster Unindexed sym**: Unindexed directory lookup in sym now runs in parallel, speeding up fallback scans and multi-path symbol lookups.\n- **Automated Version Propagation**: Cargo.toml [package].version is now the single source of truth; the website reads it at build time and scripts/version.py syncs server.json and validates tags and release notes.\n- **Automated Publishing**: Pushing a v* tag now validates metadata, builds all three platforms, publishes to crates.io via Trusted Publishing (or CARGO_REGISTRY_TOKEN) with duplicate-safe checks, updates the Official MCP Registry, and creates the GitHub Release.\n- **Cleaner Crate Packaging**: Added a [package] include whitelist so crates.io only receives source, tests, benches, and docs instead of workspace state or site assets.\n`,
+	},
+	{
 		slug: 'v1-2-0',
 		version: 'v1.2.0',
 		date: '2026-12-22',

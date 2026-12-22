@@ -3,7 +3,7 @@ title: Project Status & Roadmap
 description: Current ripseek status — verified features including the warm MCP server, test and security posture, measured Windows benchmarks, pending macOS/Linux CI rows, known limitations, and roadmap.
 ---
 
-**Latest published release:** v1.2.0 (2026-12-22) — Fast indexed map cache, changed-impact analysis and `ripseek test`, batch `sym` with suggestions, grep-style `-n`/`-A`/`-B` flags, zero-index `pack` fallback, and safer report guidance.
+**Latest published release:** v1.2.1 (2026-12-22) — Parallel unindexed `sym` lookup, single-source version propagation from `Cargo.toml`, and automated crates.io/MCP Registry/GitHub Release publishing on tags.
 
 **Status page updated:** 2026-12-22.
 

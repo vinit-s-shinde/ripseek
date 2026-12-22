@@ -3,6 +3,21 @@
 All notable changes to ripseek are documented here. Releases are generated from
 Conventional Commits.
 
+## v1.2.1
+
+### Features
+
+- Add automated release publishing to crates.io and the Official MCP Registry on `v*` tags.
+
+### Fixes and performance
+
+- Parallelize unindexed `sym` directory lookup for faster fallback and multi-path symbol scans.
+
+### Documentation and maintenance
+
+- Make `Cargo.toml` the version source of truth for the website and add `scripts/version.py` (`show`, `sync`, `check`, `bump`).
+- Add a `[package] include` whitelist to keep crates.io packages lean.
+
 ## v1.2.0
 
 ### Features
