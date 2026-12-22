@@ -5,16 +5,18 @@
 //! out-of-scope index silently returns `None` so callers fall back to their
 //! regular disk/tree-sitter path. Nothing here writes to `.ripseek/`.
 
-use crate::ast::syntax::{LanguageId, LineSpan, Signature, Symbol};
+use crate::ast::syntax::{LineSpan, Signature, Symbol};
 use crate::index::build::{self, CandidateMeta, MAX_INDEX_FILE_BYTES};
-use crate::index::schema::{ArchivedIndex, SUPPORTED_SYMBOL_KINDS};
-use crate::index::store::{self, MappedIndex};
+use crate::index::schema::{
+    ArchivedImportEntry, ArchivedIndex, ArchivedSymbolEntry, SUPPORTED_SYMBOL_KINDS,
+};
+use crate::index::store::{self, IndexMeta, MappedIndex};
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::ops::Range;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Maximum indexed source file size (re-exported for map fallback checks).
 pub(crate) const MAX_INDEX_BYTES: u64 = MAX_INDEX_FILE_BYTES;
@@ -35,20 +37,6 @@ pub(crate) trait WarmIndexProvider: Sync {
     fn load_index(&self, root: &Path) -> ProviderIndex;
 }
 
-/// Cached size and modification time for one valid source candidate.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct CandidateInfo {
-    pub size: u64,
-    pub mtime_ns: u64,
-}
-
-impl CandidateInfo {
-    /// Reconstruct the filesystem modification time used for map ordering.
-    pub(crate) fn mtime(self) -> Option<SystemTime> {
-        UNIX_EPOCH.checked_add(Duration::from_nanos(self.mtime_ns))
-    }
-}
-
 /// A validated index proven fresh relative to one requested scope.
 pub(crate) struct FreshIndex {
     mapped: Arc<MappedIndex>,
@@ -56,7 +44,6 @@ pub(crate) struct FreshIndex {
     scope_prefix: String,
     scope_file: Option<String>,
     file_ids: HashMap<String, u32>,
-    candidates: HashMap<String, CandidateInfo>,
 }
 
 impl FreshIndex {
@@ -219,26 +206,12 @@ impl FreshIndex {
             }
             None => None,
         };
-        let candidate_info: HashMap<String, CandidateInfo> = candidates
-            .iter()
-            .map(|candidate| {
-                (
-                    candidate.path.clone(),
-                    CandidateInfo {
-                        size: candidate.size,
-                        mtime_ns: candidate.mtime_ns,
-                    },
-                )
-            })
-            .collect();
-
         Some(Self {
             mapped,
             index_root,
             scope_prefix,
             scope_file,
             file_ids,
-            candidates: candidate_info,
         })
     }
 
@@ -256,10 +229,6 @@ impl FreshIndex {
 
     pub(crate) fn scope_file(&self) -> Option<&str> {
         self.scope_file.as_deref()
-    }
-
-    pub(crate) fn candidate(&self, index_rel: &str) -> Option<CandidateInfo> {
-        self.candidates.get(index_rel).copied()
     }
 
     pub(crate) fn file_id(&self, index_rel: &str) -> Option<u32> {
@@ -333,13 +302,176 @@ impl FreshIndex {
     }
 }
 
+/// A loaded index bound to a directory scope, without validating the current
+/// tree.
+///
+/// Callers that already walk the tree and can confirm freshness per file
+/// (such as `map`) use this to skip the whole-repository validation walk that
+/// [`FreshIndex::open`] performs. A file whose metadata does not match the
+/// sidecar is simply treated as unindexed and re-read from disk.
+pub(crate) struct LoadedIndex {
+    mapped: Arc<MappedIndex>,
+    scope_prefix: String,
+    meta: IndexMeta,
+    file_ids: HashMap<String, u32>,
+    symbol_ranges: Vec<Range<usize>>,
+    import_ranges: Vec<Range<usize>>,
+}
+
+impl LoadedIndex {
+    /// Discover and load the index covering the directory `scope`, preferring a
+    /// warm provider. Returns `None` when no usable index or metadata sidecar
+    /// exists for the scope.
+    pub(crate) fn open(scope: &Path, provider: Option<&dyn WarmIndexProvider>) -> Option<Self> {
+        let canonical_scope = fs::canonicalize(scope).ok()?;
+        let metadata = fs::metadata(&canonical_scope).ok()?;
+        if !metadata.is_dir() {
+            return None;
+        }
+
+        let mut roots: Vec<PathBuf> = Vec::new();
+        push_candidate_root(&mut roots, canonical_scope.clone());
+        if let Some(cwd) = std::env::current_dir()
+            .ok()
+            .and_then(|cwd| fs::canonicalize(cwd).ok())
+        {
+            if canonical_scope.starts_with(&cwd) {
+                push_candidate_root(&mut roots, cwd);
+            }
+        }
+        if let Some(ancestor) = canonical_scope.ancestors().skip(1).find(|ancestor| {
+            store::index_path(ancestor).is_file() && !roots.iter().any(|root| root == *ancestor)
+        }) {
+            push_candidate_root(&mut roots, ancestor.to_path_buf());
+        }
+
+        for root in roots {
+            let index_path = store::index_path(&root);
+            // `LoadedIndex` relies on the metadata sidecar for per-file
+            // freshness checks, so skip indexes that cannot provide one before
+            // paying to map and validate a potentially large index file.
+            if !index_path.is_file() || !store::index_meta_path(&index_path).is_file() {
+                continue;
+            }
+            let mapped = match provider.map(|provider| provider.load_index(&root)) {
+                Some(ProviderIndex::Loaded(mapped)) => mapped,
+                Some(ProviderIndex::Unavailable) => continue,
+                Some(ProviderIndex::NotOwned) | None => match store::load_index(&index_path) {
+                    Ok(mapped) => Arc::new(mapped),
+                    Err(_) => continue,
+                },
+            };
+            if let Some(loaded) = Self::from_mapped(mapped, root, &canonical_scope) {
+                return Some(loaded);
+            }
+        }
+        None
+    }
+
+    fn from_mapped(
+        mapped: Arc<MappedIndex>,
+        index_root: PathBuf,
+        scope_dir: &Path,
+    ) -> Option<Self> {
+        if !scope_dir.starts_with(&index_root) {
+            return None;
+        }
+        let scope_prefix = relative_forward_slash(&index_root, scope_dir)?;
+        let index_path = store::index_path(&index_root);
+        let meta = store::load_index_meta(&index_path, &mapped)?;
+        let archived = mapped.archived_validated();
+        let files = archived.files.as_slice();
+        let file_count = files.len();
+        let mut file_ids = HashMap::with_capacity(file_count);
+        for (file_id, file) in files.iter().enumerate() {
+            file_ids.insert(file.path.as_str().to_string(), u32::try_from(file_id).ok()?);
+        }
+        let symbols = archived.symbols.as_slice();
+        let symbol_ranges = contiguous_file_ranges(symbols, file_count, |symbol| {
+            symbol.file_id.to_native() as usize
+        })?;
+        let imports = archived.imports.as_slice();
+        let import_ranges = contiguous_file_ranges(imports, file_count, |import| {
+            import.file_id.to_native() as usize
+        })?;
+        Some(Self {
+            mapped,
+            scope_prefix,
+            meta,
+            file_ids,
+            symbol_ranges,
+            import_ranges,
+        })
+    }
+
+    pub(crate) fn archived(&self) -> &ArchivedIndex {
+        self.mapped.archived_validated()
+    }
+
+    pub(crate) fn scope_prefix(&self) -> &str {
+        &self.scope_prefix
+    }
+
+    /// Resolve a file to its archived file ID when its recorded size, mtime,
+    /// and hash all match the index.
+    pub(crate) fn fresh_file(&self, index_rel: &str, size: u64, mtime_ns: u64) -> Option<usize> {
+        let file_id = *self.file_ids.get(index_rel)? as usize;
+        let entry = self.meta.file(index_rel)?;
+        if entry.size != size || entry.mtime_ns == 0 || entry.mtime_ns != mtime_ns {
+            return None;
+        }
+        let archived = self.mapped.archived_validated();
+        let file = archived.files.as_slice().get(file_id)?;
+        if file.hash.as_str() != entry.hash {
+            return None;
+        }
+        Some(file_id)
+    }
+
+    pub(crate) fn symbols_for(&self, file_id: usize) -> Option<&[ArchivedSymbolEntry]> {
+        let range = self.symbol_ranges.get(file_id)?.clone();
+        self.archived().symbols.as_slice().get(range)
+    }
+
+    pub(crate) fn imports_for(&self, file_id: usize) -> Option<&[ArchivedImportEntry]> {
+        let range = self.import_ranges.get(file_id)?.clone();
+        self.archived().imports.as_slice().get(range)
+    }
+}
+
+fn contiguous_file_ranges<T>(
+    entries: &[T],
+    file_count: usize,
+    file_id: impl Fn(&T) -> usize,
+) -> Option<Vec<Range<usize>>> {
+    let mut counts = vec![0usize; file_count];
+    for entry in entries {
+        *counts.get_mut(file_id(entry))? += 1;
+    }
+    let mut offsets = Vec::with_capacity(file_count + 1);
+    offsets.push(0usize);
+    for count in &counts {
+        offsets.push(offsets.last().copied()?.checked_add(*count)?);
+    }
+    let ranges: Vec<Range<usize>> = (0..file_count)
+        .map(|id| offsets[id]..offsets[id + 1])
+        .collect();
+    for (position, entry) in entries.iter().enumerate() {
+        let range = ranges.get(file_id(entry))?;
+        if position < range.start || position >= range.end {
+            return None;
+        }
+    }
+    Some(ranges)
+}
+
 fn push_candidate_root(roots: &mut Vec<PathBuf>, root: PathBuf) {
     if !roots.iter().any(|existing| existing == &root) {
         roots.push(root);
     }
 }
 
-fn relative_forward_slash(root: &Path, path: &Path) -> Option<String> {
+pub(crate) fn relative_forward_slash(root: &Path, path: &Path) -> Option<String> {
     let relative = path.strip_prefix(root).ok()?;
     let mut parts = Vec::new();
     for component in relative.components() {
@@ -360,19 +492,6 @@ fn clean_path(path: &Path) -> PathBuf {
     match path.strip_prefix(".") {
         Ok(stripped) if !stripped.as_os_str().is_empty() => stripped.to_path_buf(),
         _ => path.to_path_buf(),
-    }
-}
-
-/// Map an archived language name back to its language ID.
-pub(crate) fn language_from_name(name: &str) -> Option<LanguageId> {
-    match name {
-        "rust" => Some(LanguageId::Rust),
-        "java" => Some(LanguageId::Java),
-        "python" => Some(LanguageId::Python),
-        "typescript" => Some(LanguageId::TypeScript),
-        "tsx" => Some(LanguageId::Tsx),
-        "javascript" => Some(LanguageId::JavaScript),
-        _ => None,
     }
 }
 

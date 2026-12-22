@@ -2,8 +2,12 @@
 
 use crate::ast::syntax::{extract_symbols_with_parser, python_import_name, LanguageId};
 use crate::cli::MapArgs;
-use crate::index::reuse::{self, FreshIndex, WarmIndexProvider};
+use crate::index::reuse::{self, LoadedIndex, WarmIndexProvider};
+use crate::index::schema::{ArchivedImportEntry, ArchivedSymbolEntry};
+use crate::index::store;
 use ignore::{DirEntry, ParallelVisitor, ParallelVisitorBuilder, WalkBuilder, WalkState};
+use serde::Serialize;
+use std::borrow::Cow;
 use std::fs;
 use std::io::{self, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
@@ -48,7 +52,6 @@ impl From<crate::ast::syntax::Symbol> for Symbol {
 
 #[derive(Debug, Clone)]
 struct MappedFile {
-    path: PathBuf,
     display: String,
     language: Option<LanguageId>,
     text_language: &'static str,
@@ -113,151 +116,175 @@ pub(crate) fn map_text_with_provider(
     }
     let max_per_file = if root.is_file() { 0 } else { max_per_file };
 
-    let mut files = match collect_indexed_files(root, max_filesize, provider) {
-        Some(files) => files,
-        None => collect_files(root, max_filesize)?,
+    // The index is treated as a per-file symbol cache: the tree is walked
+    // once, each file is confirmed against the metadata sidecar, and only
+    // changed or unindexed files fall back to tree-sitter.
+    let loaded = if root.is_file() || max_filesize > reuse::MAX_INDEX_BYTES {
+        None
+    } else {
+        LoadedIndex::open(root, provider)
     };
-    prioritize(&mut files);
+    let mut entries = match loaded.as_ref() {
+        Some(index) => collect_indexed_entries(root, max_filesize, index),
+        None => collect_files(root, max_filesize)?
+            .into_iter()
+            .map(MapEntry::Disk)
+            .collect(),
+    };
+    prioritize(&mut entries);
 
     let mut out = Vec::new();
     if json {
-        render_json(&files, max_lines, max_per_file, &mut out)?;
+        render_json(&entries, max_lines, max_per_file, &mut out)?;
     } else {
-        render_text(&files, max_lines, max_per_file, &mut out)?;
+        render_text(&entries, max_lines, max_per_file, &mut out)?;
     }
     String::from_utf8(out).map_err(|err| format!("map produced invalid UTF-8 output: {err}"))
 }
 
-/// Build map entries from a fresh index plus an unsupported-text-file walk.
-/// Returns `None` to request the regular disk/tree-sitter path.
-fn collect_indexed_files(
+/// A map entry backed either by the validated index or by a fresh disk parse.
+enum MapEntry<'a> {
+    Indexed(IndexedFile<'a>),
+    Disk(MappedFile),
+}
+
+struct IndexedFile<'a> {
+    display: String,
+    language: LanguageId,
+    text_language: &'static str,
+    line_count: usize,
+    mtime: Option<SystemTime>,
+    symbols: &'a [ArchivedSymbolEntry],
+    imports: &'a [ArchivedImportEntry],
+    python: bool,
+}
+
+impl<'a> MapEntry<'a> {
+    fn symbol_count(&self) -> usize {
+        match self {
+            Self::Indexed(file) => file.symbols.len() + file.imports.len(),
+            Self::Disk(file) => file.symbols.len(),
+        }
+    }
+
+    fn mtime(&self) -> Option<SystemTime> {
+        match self {
+            Self::Indexed(file) => file.mtime,
+            Self::Disk(file) => file.mtime,
+        }
+    }
+
+    fn display(&self) -> &str {
+        match self {
+            Self::Indexed(file) => &file.display,
+            Self::Disk(file) => &file.display,
+        }
+    }
+
+    fn language(&self) -> Option<LanguageId> {
+        match self {
+            Self::Indexed(file) => Some(file.language),
+            Self::Disk(file) => file.language,
+        }
+    }
+
+    fn text_language(&self) -> &'static str {
+        match self {
+            Self::Indexed(file) => file.text_language,
+            Self::Disk(file) => file.text_language,
+        }
+    }
+
+    fn line_count(&self) -> usize {
+        match self {
+            Self::Indexed(file) => file.line_count,
+            Self::Disk(file) => file.line_count,
+        }
+    }
+
+    /// Collect up to `limit` symbols in source order, borrowing signatures
+    /// directly from the archived index or the in-memory disk parse.
+    fn symbol_views(&self, limit: usize) -> Vec<SymbolView<'_>> {
+        match self {
+            Self::Disk(file) => file
+                .symbols
+                .iter()
+                .take(limit)
+                .map(|symbol| SymbolView {
+                    kind: symbol.kind,
+                    line: symbol.line,
+                    name: symbol.name.as_deref().map(Cow::Borrowed),
+                    signature: &symbol.signature,
+                })
+                .collect(),
+            Self::Indexed(file) => {
+                let mut views = Vec::with_capacity(limit);
+                let mut symbol_iter = file.symbols.iter().peekable();
+                let mut import_iter = file.imports.iter().peekable();
+                while views.len() < limit {
+                    let take_import = match (symbol_iter.peek(), import_iter.peek()) {
+                        (Some(symbol), Some(import)) => {
+                            // Preserve traversal order for symbols and
+                            // interleave imports by source line (imports win
+                            // ties on the same line).
+                            import.line.to_native() <= symbol.start_line.to_native()
+                        }
+                        (None, Some(_)) => true,
+                        _ => false,
+                    };
+                    if take_import {
+                        let Some(import) = import_iter.next() else {
+                            break;
+                        };
+                        let signature = import.signature.as_str();
+                        let name = if file.python {
+                            python_import_name(signature).map(Cow::Owned)
+                        } else {
+                            None
+                        };
+                        views.push(SymbolView {
+                            kind: "import",
+                            line: import.line.to_native() as usize,
+                            name,
+                            signature,
+                        });
+                    } else if let Some(symbol) = symbol_iter.next() {
+                        let kind = symbol.kind.as_str();
+                        let name = if kind == "impl" || symbol.name.as_str().is_empty() {
+                            None
+                        } else {
+                            Some(Cow::Borrowed(symbol.name.as_str()))
+                        };
+                        views.push(SymbolView {
+                            kind,
+                            line: symbol.start_line.to_native() as usize,
+                            name,
+                            signature: symbol.signature.as_str(),
+                        });
+                    } else {
+                        break;
+                    }
+                }
+                views
+            }
+        }
+    }
+}
+
+struct SymbolView<'a> {
+    kind: &'a str,
+    line: usize,
+    name: Option<Cow<'a, str>>,
+    signature: &'a str,
+}
+
+/// Walk the tree once in parallel and build map entries, using the index for
+/// every file whose size and modification time still match the sidecar.
+fn collect_indexed_entries<'a>(
     root: &Path,
     max_filesize: u64,
-    provider: Option<&dyn WarmIndexProvider>,
-) -> Option<Vec<MappedFile>> {
-    if root.is_file() || max_filesize > reuse::MAX_INDEX_BYTES {
-        return None;
-    }
-    let index = FreshIndex::open(root, provider)?;
-    let archived = index.archived();
-    let archived_files = archived.files.as_slice();
-    let mut files: Vec<Option<MappedFile>> = Vec::with_capacity(archived_files.len());
-
-    for file in archived_files {
-        let rel = file.path.as_str();
-        if !index.file_in_scope(rel) {
-            files.push(None);
-            continue;
-        }
-        let candidate = index.candidate(rel)?;
-        if candidate.size > max_filesize {
-            files.push(None);
-            continue;
-        }
-        let archived_language = reuse::language_from_name(file.language.as_str())?;
-        let path_language = LanguageId::from_path(Path::new(rel))?;
-        if archived_language != path_language {
-            return None;
-        }
-        let disk_path = index.disk_path(root, rel);
-        files.push(Some(MappedFile {
-            display: disk_path.display().to_string(),
-            path: disk_path,
-            language: Some(archived_language),
-            text_language: archived_language.name(),
-            line_count: file.line_count.to_native() as usize,
-            symbols: Vec::new(),
-            mtime: candidate.mtime(),
-        }));
-    }
-
-    let mut symbols_by_file: Vec<Vec<Symbol>> =
-        (0..archived_files.len()).map(|_| Vec::new()).collect();
-    for symbol in archived.symbols.as_slice() {
-        let file_id = symbol.file_id.to_native() as usize;
-        if files.get(file_id).and_then(Option::as_ref).is_none() {
-            continue;
-        }
-        let kind = reuse::static_symbol_kind(symbol.kind.as_str())?;
-        let name = if kind == "impl" || symbol.name.as_str().is_empty() {
-            None
-        } else {
-            Some(symbol.name.as_str().to_string())
-        };
-        symbols_by_file[file_id].push(Symbol {
-            kind,
-            line: symbol.start_line.to_native() as usize,
-            name,
-            signature: symbol.signature.as_str().to_string(),
-        });
-    }
-
-    let mut imports_by_file: Vec<Vec<Symbol>> =
-        (0..archived_files.len()).map(|_| Vec::new()).collect();
-    for import in archived.imports.as_slice() {
-        let file_id = import.file_id.to_native() as usize;
-        let Some(file) = files.get(file_id).and_then(Option::as_ref) else {
-            continue;
-        };
-        let is_python = file.language == Some(LanguageId::Python);
-        imports_by_file[file_id].push(Symbol {
-            kind: "import",
-            line: import.line.to_native() as usize,
-            name: if is_python {
-                python_import_name(import.signature.as_str())
-            } else {
-                None
-            },
-            signature: import.signature.as_str().to_string(),
-        });
-    }
-
-    let mut mapped = Vec::with_capacity(archived_files.len());
-    for (file_id, file) in files.into_iter().enumerate() {
-        let Some(mut file) = file else {
-            continue;
-        };
-        merge_imports(
-            &mut file.symbols,
-            &mut symbols_by_file[file_id],
-            &mut imports_by_file[file_id],
-        );
-        mapped.push(file);
-    }
-
-    mapped.extend(collect_unsupported_files(root, max_filesize));
-    Some(mapped)
-}
-
-fn merge_imports(target: &mut Vec<Symbol>, symbols: &mut Vec<Symbol>, imports: &mut Vec<Symbol>) {
-    if imports.is_empty() {
-        *target = std::mem::take(symbols);
-        return;
-    }
-    let symbols = std::mem::take(symbols);
-    let imports = std::mem::take(imports);
-    target.reserve(symbols.len() + imports.len());
-    let mut symbol_iter = symbols.into_iter().peekable();
-    let mut import_iter = imports.into_iter().peekable();
-    loop {
-        match (symbol_iter.peek(), import_iter.peek()) {
-            (Some(symbol), Some(import)) => {
-                // Preserve traversal order for symbols and interleave imports
-                // by source line (imports win ties on the same line).
-                if import.line <= symbol.line {
-                    target.push(import_iter.next().expect("peeked import"));
-                } else {
-                    target.push(symbol_iter.next().expect("peeked symbol"));
-                }
-            }
-            (Some(_), None) => target.push(symbol_iter.next().expect("peeked symbol")),
-            (None, Some(_)) => target.push(import_iter.next().expect("peeked import")),
-            (None, None) => break,
-        }
-    }
-}
-
-fn collect_unsupported_files(root: &Path, max_filesize: u64) -> Vec<MappedFile> {
+    index: &'a LoadedIndex,
+) -> Vec<MapEntry<'a>> {
     let mut builder = WalkBuilder::new(root);
     builder
         .hidden(true)
@@ -269,24 +296,141 @@ fn collect_unsupported_files(root: &Path, max_filesize: u64) -> Vec<MappedFile> 
         .require_git(false)
         .filter_entry(|entry| !is_hard_skipped_dir(entry));
 
-    let mut files = Vec::new();
-    let mut parser = Parser::new();
-    for entry in builder.build() {
+    let (sender, receiver) = mpsc::channel();
+    let mut collector = IndexedMapCollector {
+        sender,
+        root: root.to_path_buf(),
+        max_filesize,
+        index,
+    };
+    builder.build_parallel().visit(&mut collector);
+    drop(collector);
+
+    let mut entries = Vec::new();
+    for batch in receiver {
+        entries.extend(batch);
+    }
+    entries
+}
+
+struct IndexedMapCollector<'a> {
+    sender: mpsc::Sender<Vec<MapEntry<'a>>>,
+    root: PathBuf,
+    max_filesize: u64,
+    index: &'a LoadedIndex,
+}
+
+impl<'s, 'a: 's> ParallelVisitorBuilder<'s> for IndexedMapCollector<'a> {
+    fn build(&mut self) -> Box<dyn ParallelVisitor + 's> {
+        Box::new(IndexedMapVisitor {
+            sender: self.sender.clone(),
+            root: self.root.clone(),
+            max_filesize: self.max_filesize,
+            index: self.index,
+            parser: Parser::new(),
+            entries: Vec::new(),
+        })
+    }
+}
+
+struct IndexedMapVisitor<'a> {
+    sender: mpsc::Sender<Vec<MapEntry<'a>>>,
+    root: PathBuf,
+    max_filesize: u64,
+    index: &'a LoadedIndex,
+    parser: Parser,
+    entries: Vec<MapEntry<'a>>,
+}
+
+impl<'a> ParallelVisitor for IndexedMapVisitor<'a> {
+    fn visit(&mut self, entry: Result<DirEntry, ignore::Error>) -> WalkState {
         let Ok(entry) = entry else {
-            continue;
+            return WalkState::Continue;
         };
-        if !entry.file_type().is_some_and(|ft| ft.is_file()) {
-            continue;
+        if !entry
+            .file_type()
+            .is_some_and(|file_type| file_type.is_file())
+        {
+            return WalkState::Continue;
         }
         let path = entry.path();
-        if LanguageId::from_path(path).is_some() {
-            continue;
+        let Some(text_language) = classify_path(path) else {
+            return WalkState::Continue;
+        };
+        let Some(language) = LanguageId::from_path(path) else {
+            // Unsupported text file: read and count lines like the disk path.
+            if let Some(mapped) = map_file(path, &mut self.parser, self.max_filesize) {
+                self.entries.push(MapEntry::Disk(mapped));
+            }
+            return WalkState::Continue;
+        };
+        // The walker already cached metadata for this entry on Windows and
+        // only stats entries that survive filtering on other platforms, so
+        // reuse it instead of issuing a second filesystem lookup.
+        let Ok(metadata) = entry.metadata() else {
+            return WalkState::Continue;
+        };
+        if !metadata.is_file() || metadata.len() > self.max_filesize {
+            return WalkState::Continue;
         }
-        if let Some(mapped) = map_file(path, &mut parser, max_filesize) {
-            files.push(mapped);
+        let mtime = metadata.modified().ok();
+        let mtime_ns = mtime.and_then(store::system_time_nanos).unwrap_or(0);
+        if let Some(file_id) = self.fresh_file_id(path, metadata.len(), mtime_ns) {
+            if let Some(entry) = self.indexed_entry(path, language, text_language, file_id, mtime) {
+                self.entries.push(MapEntry::Indexed(entry));
+                return WalkState::Continue;
+            }
+        }
+        // Stale or not present in the index: parse from disk.
+        if let Some(mapped) = map_file(path, &mut self.parser, self.max_filesize) {
+            self.entries.push(MapEntry::Disk(mapped));
+        }
+        WalkState::Continue
+    }
+}
+
+impl<'a> IndexedMapVisitor<'a> {
+    fn fresh_file_id(&self, path: &Path, size: u64, mtime_ns: u64) -> Option<usize> {
+        let scope_rel = reuse::relative_forward_slash(&self.root, path)?;
+        let index_rel: Cow<'_, str> = if self.index.scope_prefix().is_empty() {
+            Cow::Borrowed(scope_rel.as_str())
+        } else {
+            Cow::Owned(format!("{}/{}", self.index.scope_prefix(), scope_rel))
+        };
+        self.index.fresh_file(&index_rel, size, mtime_ns)
+    }
+
+    fn indexed_entry(
+        &self,
+        path: &Path,
+        language: LanguageId,
+        text_language: &'static str,
+        file_id: usize,
+        mtime: Option<SystemTime>,
+    ) -> Option<IndexedFile<'a>> {
+        let archived = self.index.archived();
+        let file = archived.files.as_slice().get(file_id)?;
+        let symbols = self.index.symbols_for(file_id)?;
+        let imports = self.index.imports_for(file_id)?;
+        Some(IndexedFile {
+            display: display_path(path),
+            language,
+            text_language,
+            line_count: file.line_count.to_native() as usize,
+            mtime,
+            symbols,
+            imports,
+            python: language == LanguageId::Python,
+        })
+    }
+}
+
+impl Drop for IndexedMapVisitor<'_> {
+    fn drop(&mut self) {
+        if !self.entries.is_empty() {
+            let _ = self.sender.send(std::mem::take(&mut self.entries));
         }
     }
-    files
 }
 
 fn collect_files(root: &Path, max_filesize: u64) -> Result<Vec<MappedFile>, String> {
@@ -364,7 +508,7 @@ impl Drop for MapVisitor {
 
 fn map_file(path: &Path, parser: &mut Parser, max_filesize: u64) -> Option<MappedFile> {
     let text_language = classify_path(path)?;
-    let text = read_text_file(path, max_filesize)?;
+    let (text, mtime) = read_text_file(path, max_filesize)?;
     let line_count = text.lines().count();
     let language = LanguageId::from_path(path);
     let symbols = language
@@ -376,13 +520,12 @@ fn map_file(path: &Path, parser: &mut Parser, max_filesize: u64) -> Option<Mappe
         })
         .unwrap_or_default();
     Some(MappedFile {
-        path: clean_path(path),
         display: display_path(path),
         language,
         text_language,
         line_count,
         symbols,
-        mtime: fs::metadata(path).and_then(|meta| meta.modified()).ok(),
+        mtime,
     })
 }
 
@@ -416,12 +559,16 @@ fn classify_path(path: &Path) -> Option<&'static str> {
 /// Read a file only if it is within the size cap and textual (no NUL bytes or
 /// invalid UTF-8). The size limit is enforced before allocation and while
 /// reading, so files that grow during the read are still rejected.
-fn read_text_file(path: &Path, max_filesize: u64) -> Option<String> {
+///
+/// Returns the source and the modification time observed on the open handle,
+/// so callers do not need a second path-based `metadata` lookup.
+fn read_text_file(path: &Path, max_filesize: u64) -> Option<(String, Option<SystemTime>)> {
     let file = fs::File::open(path).ok()?;
     let metadata = file.metadata().ok()?;
     if metadata.len() > max_filesize {
         return None;
     }
+    let mtime = metadata.modified().ok();
     let mut bytes = Vec::with_capacity(metadata.len() as usize);
     file.take(max_filesize.saturating_add(1))
         .read_to_end(&mut bytes)
@@ -432,7 +579,8 @@ fn read_text_file(path: &Path, max_filesize: u64) -> Option<String> {
     if memchr::memchr(0, &bytes).is_some() {
         return None;
     }
-    String::from_utf8(bytes).ok()
+    let text = String::from_utf8(bytes).ok()?;
+    Some((text, mtime))
 }
 
 /// Clean a path for display by removing a leading `./` when present.
@@ -449,40 +597,41 @@ fn display_path(path: &Path) -> String {
 
 /// Sort by number of symbols (descending), then most recently modified, then
 /// path for deterministic ties. Unsupported files naturally sort after source.
-fn prioritize(files: &mut [MappedFile]) {
-    files.sort_by(|a, b| {
-        b.symbols
-            .len()
-            .cmp(&a.symbols.len())
-            .then_with(|| b.mtime.cmp(&a.mtime))
-            .then_with(|| a.display.cmp(&b.display))
+fn prioritize(entries: &mut [MapEntry<'_>]) {
+    entries.sort_by(|a, b| {
+        b.symbol_count()
+            .cmp(&a.symbol_count())
+            .then_with(|| b.mtime().cmp(&a.mtime()))
+            .then_with(|| a.display().cmp(b.display()))
     });
 }
 
 fn render_text<W: Write>(
-    files: &[MappedFile],
+    entries: &[MapEntry<'_>],
     max_lines: usize,
     max_per_file: usize,
     out: &mut W,
 ) -> Result<(), String> {
     let mut used = 0usize;
-    for file in files {
+    for entry in entries {
         if used >= max_lines {
             break;
         }
-        if file.language.is_none() {
-            writeln!(out, "{} ({} lines)", file.display, file.line_count)
+        if entry.language().is_none() {
+            writeln!(out, "{} ({} lines)", entry.display(), entry.line_count())
                 .map_err(|err| format!("failed to write output: {err}"))?;
             used += 1;
             continue;
         }
 
-        writeln!(out, "{} ({} symbols)", file.display, file.symbols.len())
+        let total = entry.symbol_count();
+        writeln!(out, "{} ({} symbols)", entry.display(), total)
             .map_err(|err| format!("failed to write output: {err}"))?;
         used += 1;
-        let limit = per_file_limit(file.symbols.len(), max_per_file);
+        let limit = per_file_limit(total, max_per_file);
+        let views = entry.symbol_views(limit);
         let mut shown = 0usize;
-        for symbol in &file.symbols[..limit] {
+        for symbol in &views {
             if used >= max_lines {
                 break;
             }
@@ -491,7 +640,7 @@ fn render_text<W: Write>(
             used += 1;
             shown += 1;
         }
-        let omitted = file.symbols.len() - shown;
+        let omitted = total - shown;
         if max_per_file > 0 && omitted > 0 && used < max_lines {
             writeln!(out, "  ... (+{omitted} more)")
                 .map_err(|err| format!("failed to write output: {err}"))?;
@@ -501,46 +650,69 @@ fn render_text<W: Write>(
     Ok(())
 }
 
+#[derive(Serialize)]
+struct JsonSymbol<'a> {
+    kind: &'a str,
+    line: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    name: Option<&'a str>,
+    signature: &'a str,
+}
+
+#[derive(Serialize)]
+struct JsonRecord<'a> {
+    language: &'a str,
+    line_count: usize,
+    path: &'a str,
+    supported: bool,
+    symbols: Vec<JsonSymbol<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    symbols_omitted: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    symbols_total: Option<usize>,
+    #[serde(rename = "type")]
+    record_type: &'static str,
+}
+
 fn render_json<W: Write>(
-    files: &[MappedFile],
+    entries: &[MapEntry<'_>],
     max_lines: usize,
     max_per_file: usize,
     out: &mut W,
 ) -> Result<(), String> {
-    for file in files.iter().take(max_lines) {
-        let limit = per_file_limit(file.symbols.len(), max_per_file);
-        let omitted = file.symbols.len() - limit;
-        let symbols: Vec<serde_json::Value> = file.symbols[..limit]
+    for entry in entries.iter().take(max_lines) {
+        let total = entry.symbol_count();
+        let limit = per_file_limit(total, max_per_file);
+        let omitted = total - limit;
+        let views = entry.symbol_views(limit);
+        let symbols: Vec<JsonSymbol<'_>> = views
             .iter()
-            .map(|symbol| {
-                let mut object = serde_json::Map::new();
-                object.insert("kind".into(), symbol.kind.into());
-                object.insert("line".into(), symbol.line.into());
-                if let Some(name) = &symbol.name {
-                    object.insert("name".into(), name.clone().into());
-                }
-                object.insert("signature".into(), symbol.signature.clone().into());
-                serde_json::Value::Object(object)
+            .map(|symbol| JsonSymbol {
+                kind: symbol.kind,
+                line: symbol.line,
+                name: symbol.name.as_deref(),
+                signature: symbol.signature,
             })
             .collect();
-
-        let language = file
-            .language
+        let language = entry
+            .language()
             .map(LanguageId::name)
-            .unwrap_or(file.text_language);
-        let mut record = serde_json::json!({
-            "type": "file",
-            "path": file.path.display().to_string(),
-            "language": language,
-            "line_count": file.line_count,
-            "supported": file.language.is_some(),
-            "symbols": symbols,
-        });
-        if max_per_file > 0 && omitted > 0 {
-            record["symbols_total"] = file.symbols.len().into();
-            record["symbols_omitted"] = omitted.into();
-        }
-        writeln!(out, "{record}").map_err(|err| format!("failed to write output: {err}"))?;
+            .unwrap_or_else(|| entry.text_language());
+        let limited = max_per_file > 0 && omitted > 0;
+        let record = JsonRecord {
+            language,
+            line_count: entry.line_count(),
+            path: entry.display(),
+            supported: entry.language().is_some(),
+            symbols,
+            symbols_omitted: limited.then_some(omitted),
+            symbols_total: limited.then_some(total),
+            record_type: "file",
+        };
+        serde_json::to_writer(&mut *out, &record)
+            .map_err(|err| format!("failed to write output: {err}"))?;
+        out.write_all(b"\n")
+            .map_err(|err| format!("failed to write output: {err}"))?;
     }
     Ok(())
 }
@@ -800,21 +972,22 @@ export function helper(x) { return x; }
 
     #[test]
     fn prioritizes_files_with_most_symbols() {
-        let make = |name: &str, symbols: usize, mtime: u64| MappedFile {
-            path: PathBuf::from(name),
-            display: name.to_string(),
-            language: Some(LanguageId::Rust),
-            text_language: "rust",
-            line_count: 10,
-            symbols: (0..symbols)
-                .map(|i| Symbol {
-                    kind: "function",
-                    line: i + 1,
-                    name: None,
-                    signature: format!("fn f{i}()"),
-                })
-                .collect(),
-            mtime: Some(SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(mtime)),
+        let make = |name: &str, symbols: usize, mtime: u64| {
+            MapEntry::Disk(MappedFile {
+                display: name.to_string(),
+                language: Some(LanguageId::Rust),
+                text_language: "rust",
+                line_count: 10,
+                symbols: (0..symbols)
+                    .map(|i| Symbol {
+                        kind: "function",
+                        line: i + 1,
+                        name: None,
+                        signature: format!("fn f{i}()"),
+                    })
+                    .collect(),
+                mtime: Some(SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(mtime)),
+            })
         };
         let mut files = vec![
             make("few.rs", 1, 200),
@@ -822,7 +995,7 @@ export function helper(x) { return x; }
             make("same.rs", 5, 200),
         ];
         prioritize(&mut files);
-        let names: Vec<_> = files.iter().map(|f| f.display.as_str()).collect();
+        let names: Vec<_> = files.iter().map(|f| f.display().to_string()).collect();
         assert_eq!(names, vec!["same.rs", "many.rs", "few.rs"]);
     }
 

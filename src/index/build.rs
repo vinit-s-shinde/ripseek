@@ -12,13 +12,14 @@ use crate::index::schema::{
 };
 use crate::index::store::{self, IndexMeta, IndexedFileMeta, MappedIndex};
 use crate::tools::hash;
-use ignore::{DirEntry, WalkBuilder};
+use ignore::{DirEntry, ParallelVisitor, ParallelVisitorBuilder, WalkBuilder, WalkState};
 use rayon::prelude::*;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::{IsTerminal, Read};
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc;
 use std::time::Instant;
 use tree_sitter::Parser;
 
@@ -656,43 +657,93 @@ pub(crate) fn collect_metadata_candidates(root: &Path) -> Result<Vec<CandidateMe
         .require_git(false)
         .filter_entry(|entry| !is_hard_skipped_dir(entry));
 
+    let (sender, receiver) = mpsc::channel();
+    let mut collector = MetadataCollector {
+        sender,
+        root: root.to_path_buf(),
+        canonical_root,
+    };
+    builder.build_parallel().visit(&mut collector);
+    drop(collector);
+
     let mut candidates = Vec::new();
-    for entry in builder.build() {
+    for batch in receiver {
+        candidates.extend(batch);
+    }
+    candidates.sort_by(|left, right| left.path.cmp(&right.path));
+    Ok(candidates)
+}
+
+struct MetadataCollector {
+    sender: mpsc::Sender<Vec<CandidateMeta>>,
+    root: PathBuf,
+    canonical_root: Option<PathBuf>,
+}
+
+impl<'s> ParallelVisitorBuilder<'s> for MetadataCollector {
+    fn build(&mut self) -> Box<dyn ParallelVisitor + 's> {
+        Box::new(MetadataVisitor {
+            sender: self.sender.clone(),
+            root: self.root.clone(),
+            canonical_root: self.canonical_root.clone(),
+            candidates: Vec::new(),
+        })
+    }
+}
+
+struct MetadataVisitor {
+    sender: mpsc::Sender<Vec<CandidateMeta>>,
+    root: PathBuf,
+    canonical_root: Option<PathBuf>,
+    candidates: Vec<CandidateMeta>,
+}
+
+impl ParallelVisitor for MetadataVisitor {
+    fn visit(&mut self, entry: Result<DirEntry, ignore::Error>) -> WalkState {
         let Ok(entry) = entry else {
-            continue;
+            return WalkState::Continue;
         };
         if !entry
             .file_type()
             .is_some_and(|file_type| file_type.is_file())
         {
-            continue;
+            return WalkState::Continue;
         }
         let Some(language) = LanguageId::from_path(entry.path()) else {
-            continue;
+            return WalkState::Continue;
         };
-        let Some(path) = relative_index_path(root, canonical_root.as_deref(), entry.path()) else {
-            continue;
+        let Some(path) =
+            relative_index_path(&self.root, self.canonical_root.as_deref(), entry.path())
+        else {
+            return WalkState::Continue;
         };
-        let Ok(metadata) = fs::metadata(entry.path()) else {
-            continue;
+        let Ok(metadata) = entry.metadata() else {
+            return WalkState::Continue;
         };
         if !metadata.is_file() || metadata.len() > MAX_INDEX_FILE_BYTES {
-            continue;
+            return WalkState::Continue;
         }
         let mtime_ns = metadata
             .modified()
             .ok()
             .and_then(store::system_time_nanos)
             .unwrap_or(0);
-        candidates.push(CandidateMeta {
+        self.candidates.push(CandidateMeta {
             path,
             language,
             size: metadata.len(),
             mtime_ns,
         });
+        WalkState::Continue
     }
-    candidates.sort_by(|left, right| left.path.cmp(&right.path));
-    Ok(candidates)
+}
+
+impl Drop for MetadataVisitor {
+    fn drop(&mut self) {
+        if !self.candidates.is_empty() {
+            let _ = self.sender.send(std::mem::take(&mut self.candidates));
+        }
+    }
 }
 
 fn is_hard_skipped_dir(entry: &DirEntry) -> bool {

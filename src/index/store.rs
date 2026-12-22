@@ -303,9 +303,14 @@ pub fn load_index(path: &Path) -> Result<MappedIndex, StoreError> {
     Ok(mapped)
 }
 
+/// Path of the metadata sidecar sibling to an index file.
+pub(crate) fn index_meta_path(index_path: &Path) -> PathBuf {
+    state_sibling(index_path, META_FILE)
+}
+
 /// Load the per-file metadata sidecar when it is bound to `mapped`.
 pub(crate) fn load_index_meta(index_path: &Path, mapped: &MappedIndex) -> Option<IndexMeta> {
-    let bytes = fs::read(state_sibling(index_path, META_FILE)).ok()?;
+    let bytes = fs::read(index_meta_path(index_path)).ok()?;
     let meta: IndexMeta = serde_json::from_slice(&bytes).ok()?;
     meta.bound_to(mapped).then_some(meta)
 }
