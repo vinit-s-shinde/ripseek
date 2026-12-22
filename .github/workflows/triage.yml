@@ -115,6 +115,11 @@ jobs:
               /\bdocumentation\b/,
               /\breadme\b/,
               /\btypo\b/,
+              /\bcontributing\b/,
+              /\bcode_of_conduct\b/,
+              /\bcode of conduct\b/,
+              /\bchangelog\b/,
+              /\blicense\b/,
             ];
             const featTitle = [
               /^\[?(?:feature|enhancement|feat|proposal)\]?\b/,
@@ -290,7 +295,7 @@ jobs:
               labelsToAdd.push(typeLabel);
             }
             for (const [label, patterns] of topicChecks) {
-              if (!existingLabels.has(label) && matchesAny(combined, patterns)) {
+              if (!existingLabels.has(label) && matchesAny(titleLower, patterns)) {
                 labelsToAdd.push(label);
               }
             }
