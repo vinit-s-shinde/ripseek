@@ -292,6 +292,15 @@ fn count_lines(bytes: &[u8]) -> usize {
     }
 }
 
+/// Hash file bytes only when a read session needs change detection.
+fn content_hash_if_session(session_active: bool, bytes: &[u8]) -> Option<String> {
+    if session_active {
+        Some(hash::hash_bytes(bytes))
+    } else {
+        None
+    }
+}
+
 /// Format human-readable line-window and total-line metadata.
 fn line_metadata(total: usize, start: usize, end: usize) -> String {
     if start <= end {
@@ -413,17 +422,20 @@ pub fn read_text(root: &Path, args: &ReadArgs) -> Result<ReadOutcome, String> {
             Some((start, end))
         };
         let file_key = memory::relative_key(root, &resolved_path);
-        let content_hash = hash::hash_bytes(data.bytes());
-        let unchanged = match (session_state.as_mut(), session_id.is_some()) {
-            (Some(state), true) => {
-                memory::classify_and_record(state, &file_key, &content_hash, requested_range)
+        let content_hash = content_hash_if_session(session_id.is_some(), data.bytes());
+        let unchanged = match (session_state.as_mut(), content_hash.as_deref()) {
+            (Some(state), Some(content_hash)) => {
+                memory::classify_and_record(state, &file_key, content_hash, requested_range)
             }
             _ => false,
         };
         touched_paths.push(file_key);
 
         if unchanged {
-            let stub = hash::unchanged_stub(&content_hash);
+            let content_hash = content_hash
+                .as_deref()
+                .expect("unchanged read requires a session content hash");
+            let stub = hash::unchanged_stub(content_hash);
             if !args.json {
                 if human_blocks > 0 {
                     writeln!(out).map_err(write_error)?;
@@ -438,7 +450,7 @@ pub fn read_text(root: &Path, args: &ReadArgs) -> Result<ReadOutcome, String> {
                     "type": "unchanged",
                     "path": display_path,
                     "hash": content_hash,
-                    "short_hash": hash::short_hash(&content_hash),
+                    "short_hash": hash::short_hash(content_hash),
                     "text": stub,
                 });
                 writeln!(out, "{record}").map_err(write_error)?;
@@ -645,6 +657,17 @@ mod tests {
         assert_eq!(count_lines(b"one\ntwo"), 2);
         assert_eq!(count_lines(b"one\r\ntwo\r\n"), 2);
         assert_eq!(count_lines(b"\n\n"), 2);
+    }
+
+    #[test]
+    fn hashes_only_when_session_is_active() {
+        let bytes = b"alpha\nbeta\n";
+        assert_eq!(content_hash_if_session(false, bytes), None);
+        let expected = hash::hash_bytes(bytes);
+        assert_eq!(
+            content_hash_if_session(true, bytes).as_deref(),
+            Some(expected.as_str())
+        );
     }
 
     #[test]
