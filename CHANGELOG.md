@@ -1,0 +1,85 @@
+# Changelog
+
+All notable changes to ripseek are documented here. Releases are generated from
+Conventional Commits.
+
+## v1.1.1
+
+### Features
+
+- Add opt-in MCP host config registration with `ripseek setup --mcp`.
+- Reuse a fresh index in `sym`, `map`, `search --shape`, and `edit`.
+- Add a per-file symbol cap to map outlines.
+
+### Fixes and performance
+
+- Prewarm the MCP CPU bridge and bypass Rayon for tiny tool calls.
+- Cap cross-file index edge fanout to speed up builds and validation.
+
+### Documentation and maintenance
+
+- Document index reuse, sidecars, map caps, MCP prewarming, and setup.
+- Apply rustfmt to map-cap and fanout tests.
+- Add the MCP registry `server.json`.
+
+## v1.1.0
+
+### Features
+
+- Add Tree-sitter declaration body spans for index extraction.
+- Add an rkyv schema, CSR call-graph validation, per-file AST extraction, and a
+  validated memory-mapped index.
+- Add incremental index building, index stats/check, impact analysis, and
+  token-budgeted context packing.
+- Add the warm stdio MCP server and `ripseek serve`.
+- Add multi-path search and flexible read line windows.
+- Add delta-aware memory reads, automatic edit checkpoints and undo, quality
+  hooks, and git diff/blame tools.
+- Add symbol lookup, enclosing-symbol shaping, deduplication, and redacted
+  report drafts.
+
+### Documentation and maintenance
+
+- Document the new commands, MCP server, project-size guidance, and workspace
+  state.
+- Update installers, setup behavior, website guides, and v1.1.0 release pages.
+- Organize Rust modules for AST, search, and tools.
+
+## v1.0.1
+
+### Features and maintenance
+
+- Rename fastfind to ripseek and add installers, cargo-binstall metadata, and a
+  winget template.
+- Add the initial website, installation guidance, and setup documentation.
+
+### Performance and documentation
+
+- Add a cross-platform benchmark suite and update benchmark results.
+- Update the README and website for the v1.0.0 tools and v1.0.1 installers.
+
+## v1.0.0
+
+### Features
+
+- Add the Tree-sitter AST map and the `read`, `edit`, and `err` subcommands.
+- Expand outline modifiers and add atomic token-budget separators.
+
+### CI and documentation
+
+- Add cross-platform benchmark workflows and 100,000-file benchmark results.
+- Add the security and supply-chain audit workflow.
+- Split integration tests and document the new commands and benchmark results.
+
+## v0.1.0
+
+### Features
+
+- Initialize the Rust crate and implement the multi-core file-search CLI.
+- Add memory mapping, zero-allocation byte scanning, and search flags.
+
+### CI and documentation
+
+- Add Windows and macOS release workflows and Criterion benchmarks.
+- Add the README, license, and Cargo package metadata.
+- Resolve matcher and output unit test issues.
