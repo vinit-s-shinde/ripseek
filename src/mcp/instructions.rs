@@ -2,7 +2,7 @@
 
 /// Guidance embedded in `ServerConfig::instructions`.
 ///
-/// The safe bug-reporting rule is reproduced verbatim.
+/// The bug and feature request workflow is included verbatim in MCP guidance.
 pub const INSTRUCTIONS: &str = concat!(
     "You are connected to a warm local `ripseek` engine rooted at one workspace.\n",
     "All tool paths are resolved relative to the workspace root and must stay inside it; ",
@@ -21,13 +21,17 @@ pub const INSTRUCTIONS: &str = concat!(
     "The index is never built implicitly; `impact` requires it, so run the `index` tool when impact reports a missing index. ",
     "Once loaded, the validated mapping stays warm in memory for the whole session.\n",
     "- Tool-level failures (invalid arguments, missing files, no symbol match, missing index, aborted edits) are returned ",
-    "as normal tool errors so you can correct course and retry. Protocol errors indicate a server-level failure.\n",
+    "as normal tool errors so you can correct course and retry; do not report routine user/input errors as bugs. ",
+    "If a tool returns a contract violation, impossible result, or other unexpected engine failure, or MCP reports a parameter ",
+    "deserialization/contract error, include the report hint in your response and offer to prepare a redacted draft. ",
+    "Protocol errors indicate a server-level failure.\n",
     "- Prefer workspace-relative paths; do not rely on paths outside the workspace.\n\n",
-    "If you hit a real `ripseek` bug (panic, broken `--json` contract, wrong AST match/edit, or severe slowdown), you may prepare a redacted draft with `ripseek report`, but always ask the human developer for permission before opening or submitting an issue. Never post automatically.\n"
+    "When a `ripseek` process panics, emits broken `--json`, returns a wrong AST match/edit, or has a severe slowdown, run `ripseek report` to prepare a redacted bug-report draft and show it to the human. After explicit approval, submit it with the available GitHub issue tool or `gh issue create`; never submit without permission.\n",
+    "If the user suggests a feature but does not ask you to implement it, ask whether they want a GitHub feature-request issue drafted. If yes, draft it and show it for approval; submit it with the available GitHub issue tool or `gh issue create` only after explicit permission. Never create issues automatically or use the bug-report command for feature requests. If they ask you to implement the feature, work on the implementation instead of interrupting with an issue prompt.\n",
 );
 
-/// Exact sentence required by the safe bug-reporting workflow.
-pub const SAFE_BUG_REPORTING_RULE: &str = "If you hit a real `ripseek` bug (panic, broken `--json` contract, wrong AST match/edit, or severe slowdown), you may prepare a redacted draft with `ripseek report`, but always ask the human developer for permission before opening or submitting an issue. Never post automatically.";
+/// Exact bug-reporting rule required in installed-agent instructions.
+pub const SAFE_BUG_REPORTING_RULE: &str = "When a `ripseek` process panics, emits broken `--json`, returns a wrong AST match/edit, or has a severe slowdown, run `ripseek report` to prepare a redacted bug-report draft and show it to the human. After explicit approval, submit it with the available GitHub issue tool or `gh issue create`; never submit without permission.";
 
 #[cfg(test)]
 mod tests {
@@ -35,9 +39,10 @@ mod tests {
 
     #[test]
     fn instructions_include_exact_safe_bug_reporting_rule() {
-        assert!(INSTRUCTIONS.contains(
-            "If you hit a real `ripseek` bug (panic, broken `--json` contract, wrong AST match/edit, or severe slowdown), you may prepare a redacted draft with `ripseek report`, but always ask the human developer for permission before opening or submitting an issue. Never post automatically."
-        ));
+        assert!(INSTRUCTIONS.contains(SAFE_BUG_REPORTING_RULE));
+        assert!(INSTRUCTIONS.contains("If the user suggests a feature"));
+        assert!(INSTRUCTIONS.contains("only after explicit permission"));
+        assert!(INSTRUCTIONS.contains("do not report routine user/input errors as bugs"));
         assert!(INSTRUCTIONS.contains("never built implicitly"));
         assert!(INSTRUCTIONS.contains("`impact`"));
         assert!(INSTRUCTIONS.contains("`pack`"));

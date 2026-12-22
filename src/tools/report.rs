@@ -11,6 +11,9 @@ use std::sync::OnceLock;
 /// Base URL for prefilled GitHub issues.
 pub const ISSUE_URL_BASE: &str = "https://github.com/vinit-s-shinde/ripseek/issues/new";
 
+/// One-line guidance shown when an error may indicate a ripseek defect.
+pub const REPORT_ERROR_HINT: &str = "hint: if this looks like a ripseek bug, run `ripseek report --command \"<cmd>\" --error \"<error>\"` for a redacted draft, then ask the user before opening an issue.";
+
 const MAX_COMMAND_CHARS: usize = 500;
 const MAX_ERROR_CHARS: usize = 4000;
 const MAX_NOTES_CHARS: usize = 2000;
@@ -358,6 +361,13 @@ fn percent_encode(input: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn error_hint_points_to_redacted_draft_and_requires_permission() {
+        assert!(REPORT_ERROR_HINT.contains("ripseek report"));
+        assert!(REPORT_ERROR_HINT.contains("redacted draft"));
+        assert!(REPORT_ERROR_HINT.contains("ask the user before opening an issue"));
+    }
 
     fn fake_private_key() -> String {
         [

@@ -56,7 +56,7 @@ const INSTRUCTION_LINES: &[&str] = &[
     "- Condense errors: `ripseek err -- cargo check --all-targets`",
     "- Compact git context: `ripseek diff [PATH] [--staged] [--stat]` and `ripseek blame <PATH>[:START-END] [--json]`",
     "- Warm MCP stdio server (13 tools; paths confined to `--root`): `ripseek serve --mcp --root .`",
-    "- Bug report draft (prints to stdout only, never posts): `ripseek report --command \"<cmd>\" --error \"<error>\" [--notes \"<context>\"] [--json]`",
+    "- Bug report draft (prints to stdout only, never posts): `ripseek report --command \"<cmd>\" --error \"<error>\" [--notes \"<context>\"] [--json]`; use for ripseek defects, not ordinary usage or input errors.",
     "",
     "### Choosing features by project size",
     "",
@@ -88,7 +88,8 @@ const INSTRUCTION_LINES: &[&str] = &[
     "- Over MCP, paths are workspace-relative and confined to `--root`; `impact` requires the index, while `pack` uses a fresh warm mapping or falls back to disk AST parsing without building one. `sym` remains a single-name tool. Use `edit` for atomic checkpointed changes and `undo` to restore.",
     "- Exit code `0` includes zero matches; inspect stdout or JSON records instead of treating empty output as an error.",
     "- Exit code `2` means invalid arguments, a missing read target, a missing/non-repo git context (for `diff`/`blame`), or (for `edit`) a conflict that aborted the whole batch.",
-    "- If you hit a real `ripseek` bug (panic, broken `--json` contract, wrong AST match/edit, or severe slowdown), you may prepare a redacted draft with `ripseek report`, but always ask the human developer for permission before opening or submitting an issue. Never post automatically.",
+    "- For ripseek panics, broken `--json`, wrong AST match/edit, severe slowdowns, or MCP parameter deserialization/contract errors, prepare a redacted `ripseek report` draft and show it to the human. Submit through the available GitHub issue tool or `gh issue create` only after explicit approval; do not report routine usage/input errors as bugs.",
+    "- If the user suggests a feature but does not ask you to implement it, ask whether they want a GitHub feature-request issue drafted. Show the draft for approval, then submit it with the available GitHub issue tool or `gh issue create` only after explicit permission. Never create issues automatically or use the bug-report command for feature requests. If they ask for implementation, implement it instead of interrupting with an issue prompt.",
 ];
 
 static TEMP_COUNTER: AtomicUsize = AtomicUsize::new(0);
@@ -920,6 +921,18 @@ pub fn update_contents(existing: Option<&str>) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn agent_instructions_prompt_for_approved_bug_and_feature_issues() {
+        let instructions = INSTRUCTION_LINES.join("\n");
+        assert!(instructions.contains("`ripseek report`"));
+        assert!(instructions.contains("only after explicit approval"));
+        assert!(
+            instructions.contains("ask whether they want a GitHub feature-request issue drafted")
+        );
+        assert!(instructions.contains("Never create issues automatically"));
+        assert!(instructions.contains("implement it instead of interrupting"));
+    }
 
     #[test]
     fn creates_new_file_with_marker_block() {

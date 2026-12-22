@@ -2,6 +2,7 @@
 //! executor to a rayon thread pool, so async executor threads never block on
 //! index lookups, diffusion, packing, or filesystem scans.
 
+use crate::tools::report::REPORT_ERROR_HINT;
 use rayon::ThreadPool;
 use rmcp::model::ErrorData as McpError;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -76,8 +77,12 @@ impl CpuBridge {
             // result is simply discarded.
             let _ = tx.send(work());
         });
-        rx.await
-            .map_err(|_| McpError::internal_error("CPU worker dropped the result", None))
+        rx.await.map_err(|_| {
+            McpError::internal_error(
+                format!("CPU worker dropped the result. {REPORT_ERROR_HINT}"),
+                None,
+            )
+        })
     }
 }
 

@@ -10,7 +10,7 @@ use std::sync::mpsc::{self, Receiver};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-const SAFE_BUG_REPORTING_RULE: &str = "If you hit a real `ripseek` bug (panic, broken `--json` contract, wrong AST match/edit, or severe slowdown), you may prepare a redacted draft with `ripseek report`, but always ask the human developer for permission before opening or submitting an issue. Never post automatically.";
+const SAFE_BUG_REPORTING_RULE: &str = "When a `ripseek` process panics, emits broken `--json`, returns a wrong AST match/edit, or has a severe slowdown, run `ripseek report` to prepare a redacted bug-report draft and show it to the human. After explicit approval, submit it with the available GitHub issue tool or `gh issue create`; never submit without permission.";
 
 const READ_TIMEOUT: Duration = Duration::from_secs(20);
 
@@ -208,6 +208,9 @@ fn initialize_exposes_instructions_and_exact_tool_schemas() {
         instructions.contains(SAFE_BUG_REPORTING_RULE),
         "instructions missing exact safe bug reporting rule: {instructions}"
     );
+    assert!(instructions.contains("If the user suggests a feature"));
+    assert!(instructions.contains("Never create issues automatically"));
+    assert!(instructions.contains("only after explicit permission"));
 
     let listed = client.request("tools/list", json!({}));
     assert!(listed.get("error").is_none(), "{listed}");

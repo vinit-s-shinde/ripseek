@@ -22,6 +22,7 @@ use crate::cli::{
 use crate::index::impact::{self, ImpactOptions};
 use crate::index::store::MappedIndex;
 use crate::index::{self, pack};
+use crate::tools::report::REPORT_ERROR_HINT;
 use crate::tools::{edit, git, memory, read, report, undo};
 use crate::SearchRequest;
 use rmcp::handler::server::router::tool::ToolRouter;
@@ -65,7 +66,9 @@ impl RipseekServer {
     {
         match self.bridge.run(work).await? {
             Ok(output) => Ok(CallToolResult::success(vec![ContentBlock::text(output)])),
-            Err(message) => Ok(CallToolResult::error(vec![ContentBlock::text(message)])),
+            Err(message) => Ok(CallToolResult::error(vec![ContentBlock::text(
+                with_report_hint(message),
+            )])),
         }
     }
 
@@ -73,9 +76,15 @@ impl RipseekServer {
     fn inline_result(result: Result<String, String>) -> CallToolResult {
         match result {
             Ok(output) => CallToolResult::success(vec![ContentBlock::text(output)]),
-            Err(message) => CallToolResult::error(vec![ContentBlock::text(message)]),
+            Err(message) => {
+                CallToolResult::error(vec![ContentBlock::text(with_report_hint(message))])
+            }
         }
     }
+}
+
+fn with_report_hint(message: String) -> String {
+    format!("{message}\n{REPORT_ERROR_HINT}")
 }
 
 #[tool_router]
@@ -821,6 +830,13 @@ fn undo_impl(workspace: &Workspace, params: UndoParams) -> Result<String, String
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn error_hint_is_attached_to_mcp_tool_errors() {
+        let error = with_report_hint("unexpected contract result".to_string());
+        assert!(error.starts_with("unexpected contract result\n"));
+        assert!(error.contains(REPORT_ERROR_HINT));
+    }
 
     fn workspace() -> (PathBuf, Workspace) {
         let id = std::process::id();
