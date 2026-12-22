@@ -36,6 +36,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -54,13 +56,28 @@ jobs:
       - name: Build release binary
         run: cargo build --release
 
+      - name: Build pre-fanout-cap baseline binary (v1.1.0)
+        shell: bash
+        run: |
+          rm -rf target/v110-src
+          git worktree add --detach target/v110-src v1.1.0
+          cp Cargo.lock target/v110-src/Cargo.lock
+          cargo build --release \
+            --manifest-path target/v110-src/Cargo.toml \
+            --target-dir target/v110-target
+
       - name: Run cross-platform benchmark
         shell: bash
         env:
           BENCHMARK_RUN_URL: https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
+          baseline="target/v110-target/release/ripseek"
+          if [ "${RUNNER_OS}" = "Windows" ]; then
+            baseline="${baseline}.exe"
+          fi
           ${{ matrix.python }} benches/benchmark.py run \
             --binary "${{ matrix.binary }}" \
+            --fanout-baseline-binary "$baseline" \
             --corpus-dir "${RUNNER_TEMP:-$PWD}/bench-corpus-mixed" \
             --output-dir bench-results \
             --runs 3 \
