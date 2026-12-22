@@ -493,9 +493,9 @@ fn index_tools_keep_warm_cache_and_reload_after_rebuilds() {
     assert!(text.contains("index not found"), "{text}");
     assert!(text.contains("ripseek index"), "{text}");
 
-    let missing_pack = client.call_tool("pack", json!({"query": "helper"}));
-    let text = assert_tool_error(&missing_pack, "pack before index");
-    assert!(text.contains("index not found"), "{text}");
+    let fallback_pack = client.call_tool("pack", json!({"query": "helper"}));
+    let text = assert_tool_ok(&fallback_pack, "pack before index falls back without index");
+    assert!(text.contains("helper"), "{text}");
 
     let built = client.call_tool("index", json!({}));
     let text = assert_tool_ok(&built, "index build");

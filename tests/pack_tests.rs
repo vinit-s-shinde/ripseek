@@ -416,11 +416,13 @@ fn pack_rejects_invalid_queries_options_and_missing_or_corrupt_indexes() {
     write_pack_project(&dir, "");
 
     let missing = run_pack(&dir, "", "auth middleware", 4000, true);
-    assert_eq!(missing.status.code(), Some(2));
-    assert!(stdout(&missing).is_empty());
-    let err = stderr(&missing);
-    assert!(err.contains("index not found"), "{err}");
-    assert!(err.contains("ripseek index"), "{err}");
+    assert!(missing.status.success(), "{}", stderr(&missing));
+    let fallback: Value = serde_json::from_str(stdout(&missing).trim()).expect("fallback json");
+    assert_eq!(fallback["type"], "pack");
+    assert!(
+        !fallback["snippets"].as_array().unwrap().is_empty(),
+        "fallback should return matching snippets: {fallback}"
+    );
 
     build_index(&dir, "");
     let before = std::fs::read(dir.path().join(".ripseek").join("index.bin")).unwrap();
@@ -463,12 +465,7 @@ fn pack_rejects_invalid_queries_options_and_missing_or_corrupt_indexes() {
 
     dir.write(".ripseek/index.bin", b"not an index");
     let corrupt = run_pack(&dir, "", "auth middleware", 4000, true);
-    assert_eq!(corrupt.status.code(), Some(2));
-    assert!(stdout(&corrupt).is_empty());
-    let err = stderr(&corrupt);
-    assert!(
-        err.contains("index is truncated") || err.contains("invalid index"),
-        "{err}"
-    );
-    assert!(err.contains("ripseek index --rebuild"), "{err}");
+    assert!(corrupt.status.success(), "{}", stderr(&corrupt));
+    let fallback: Value = serde_json::from_str(stdout(&corrupt).trim()).expect("fallback json");
+    assert_eq!(fallback["type"], "pack");
 }

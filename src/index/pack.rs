@@ -6,19 +6,23 @@
 //! Ising/QUBO-style objective is solved deterministically with greedy filling
 //! plus 2-opt swaps under a hard token budget.
 
+use crate::ast::syntax::{extract_symbols_with_parser, LanguageId};
 use crate::cli::PackArgs;
 use crate::index::build;
 use crate::index::graph as index_graph;
 use crate::index::hk::{self, DiffusionConfig, DiffusionDirection};
+use crate::index::reuse::{FreshIndex, WarmIndexProvider};
 use crate::index::schema::ArchivedIndex;
 use crate::index::store;
 use crate::search::dedup;
 use crate::search::shape;
+use ignore::{DirEntry, WalkBuilder};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
+use tree_sitter::Parser;
 
 /// Default output token budget for `ripseek pack`.
 pub const DEFAULT_MAX_TOKENS: usize = 4000;
@@ -426,6 +430,28 @@ fn lexical_raw(
     sum / query_tokens.len() as f64
 }
 
+fn lexical_raw_with_body(
+    query_tokens: &[String],
+    name_tokens: &BTreeSet<String>,
+    signature_tokens: &BTreeSet<String>,
+    path_tokens: &BTreeSet<String>,
+    body_tokens: &BTreeSet<String>,
+) -> f64 {
+    if query_tokens.is_empty() {
+        return 0.0;
+    }
+    query_tokens
+        .iter()
+        .map(|query| {
+            best_match(query, name_tokens)
+                .max(best_match(query, signature_tokens) * 0.55)
+                .max(best_match(query, path_tokens) * 0.4)
+                .max(best_match(query, body_tokens) * 0.3)
+        })
+        .sum::<f64>()
+        / query_tokens.len() as f64
+}
+
 fn density_score(content: &str, tokens: &BTreeSet<String>, noisy: bool) -> (f64, bool) {
     if dedup::is_low_entropy(content) {
         return (0.05, true);
@@ -632,29 +658,8 @@ fn render_json(
 
 /// Entry point for `ripseek pack --query <TEXT> --max-tokens <N> [PATH]`.
 pub fn run(args: PackArgs) -> Result<i32, String> {
-    let query = args.query.trim();
-    if query.is_empty() {
-        return Err("query must not be empty".to_string());
-    }
-    let tokens = query_tokens(query);
-    if tokens.is_empty() {
-        return Err("query must contain at least one searchable term".to_string());
-    }
-    if args.max_tokens == 0 {
-        return Err("max tokens must be at least 1".to_string());
-    }
-    build::validate_root(&args.path)?;
-    let index_file = store::index_path(&args.path);
-    let mapped = store::load_index(&index_file).map_err(load_error)?;
-    let archived = mapped.archived_validated();
-    let output = pack_output(
-        archived,
-        &args.path,
-        query,
-        &tokens,
-        args.max_tokens,
-        args.json,
-    )?;
+    let output =
+        pack_text_with_provider(&args.path, &args.query, args.max_tokens, args.json, None)?;
     let stdout = io::stdout();
     let mut out = BufWriter::new(stdout.lock());
     out.write_all(output.as_bytes())
@@ -662,6 +667,47 @@ pub fn run(args: PackArgs) -> Result<i32, String> {
     out.flush()
         .map_err(|err| format!("failed to write output: {err}"))?;
     Ok(0)
+}
+
+pub(crate) fn pack_text_with_provider(
+    root: &Path,
+    query: &str,
+    max_tokens: usize,
+    json_output: bool,
+    provider: Option<&dyn WarmIndexProvider>,
+) -> Result<String, String> {
+    let query = query.trim();
+    if query.is_empty() {
+        return Err("query must not be empty".to_string());
+    }
+    let tokens = query_tokens(query);
+    if tokens.is_empty() {
+        return Err("query must contain at least one searchable term".to_string());
+    }
+    if max_tokens == 0 {
+        return Err("max tokens must be at least 1".to_string());
+    }
+    build::validate_root(root)?;
+    let fresh_index = if store::index_path(root).is_file() {
+        let canonical_root = fs::canonicalize(root)
+            .map_err(|err| format!("failed to resolve {}: {err}", root.display()))?;
+        FreshIndex::open(root, provider).filter(|index| {
+            index.index_root() == canonical_root.as_path() && index.scope_prefix().is_empty()
+        })
+    } else {
+        None
+    };
+    if let Some(index) = fresh_index {
+        return pack_output(
+            index.archived(),
+            root,
+            query,
+            &tokens,
+            max_tokens,
+            json_output,
+        );
+    }
+    fallback_pack_output(root, query, &tokens, max_tokens, json_output)
 }
 
 pub(crate) fn load_error(err: store::StoreError) -> String {
@@ -997,13 +1043,31 @@ pub(crate) fn pack_output(
         diffusion_truncated: diffusion_totals.truncated,
     };
 
+    stats.candidates = candidates.len();
+    Ok(select_and_render(
+        query,
+        max_tokens,
+        json_output,
+        candidates,
+        problem,
+        stats,
+    ))
+}
+
+fn select_and_render(
+    query: &str,
+    max_tokens: usize,
+    json_output: bool,
+    candidates: Vec<Candidate>,
+    problem: QuboProblem,
+    mut stats: PackStats,
+) -> String {
     let empty_output = if json_output {
         render_json(query, max_tokens, &[], &stats)
     } else {
         render_human(query, max_tokens, &[], &stats)
     };
-    let overhead = estimate_tokens(&empty_output);
-    let solver_budget = max_tokens.saturating_sub(overhead);
+    let solver_budget = max_tokens.saturating_sub(estimate_tokens(&empty_output));
     let solution = solve_qubo(&problem, solver_budget);
     stats.swaps = solution.swaps;
 
@@ -1046,12 +1110,251 @@ pub(crate) fn pack_output(
     if estimate_tokens(&output) > max_tokens {
         output.clear();
     }
-    Ok(output)
+    output
+}
+
+fn fallback_pack_output(
+    root: &Path,
+    query: &str,
+    query_tokens: &[String],
+    max_tokens: usize,
+    json_output: bool,
+) -> Result<String, String> {
+    let mut parser = Parser::new();
+    let mut builder = WalkBuilder::new(root);
+    builder
+        .hidden(true)
+        .git_ignore(true)
+        .git_global(true)
+        .git_exclude(true)
+        .ignore(true)
+        .parents(true)
+        .require_git(false)
+        .filter_entry(|entry| !is_hard_skipped_dir(entry));
+
+    let mut candidates = Vec::new();
+    let mut dropped_boilerplate = 0usize;
+    for result in builder.build() {
+        let Ok(entry) = result else {
+            continue;
+        };
+        if !entry.file_type().is_some_and(|kind| kind.is_file()) {
+            continue;
+        }
+        let path = entry.path();
+        let Some(language) = LanguageId::from_path(path) else {
+            continue;
+        };
+        let Some(source) = read_fallback_source(path) else {
+            continue;
+        };
+        let relative_path = path
+            .strip_prefix(root)
+            .unwrap_or(path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        let path_tokens = dedup::tokenize(&relative_path);
+        for symbol in extract_symbols_with_parser(&source, language, &mut parser) {
+            if symbol.is_import() {
+                continue;
+            }
+            let Some(name) = symbol.name.as_deref() else {
+                continue;
+            };
+            if shape::is_generated_path(Path::new(&relative_path)) {
+                dropped_boilerplate += 1;
+                continue;
+            }
+            let signature = symbol.signature.text.clone();
+            let content = symbol
+                .text(&source)
+                .replace("\r\n", "\n")
+                .trim_end()
+                .to_string();
+            let content = if content.trim().is_empty() {
+                signature.clone()
+            } else {
+                content
+            };
+            let body_tokens = dedup::tokenize(&content);
+            let raw = lexical_raw_with_body(
+                query_tokens,
+                &dedup::tokenize(name),
+                &dedup::tokenize(&signature),
+                &path_tokens,
+                &body_tokens,
+            );
+            if raw <= 0.0 {
+                continue;
+            }
+            candidates.push(Candidate {
+                id: u32::try_from(candidates.len()).unwrap_or(u32::MAX),
+                name: name.to_string(),
+                kind: symbol.kind.to_string(),
+                path: relative_path.clone(),
+                line: u32::try_from(symbol.span.start).unwrap_or(u32::MAX),
+                end_line: u32::try_from(symbol.span.end).unwrap_or(u32::MAX),
+                signature,
+                content,
+                mode: SnippetMode::Full,
+                tokens: BTreeSet::new(),
+                lexical: raw,
+                diffusion: 0.0,
+                relevance: 0.0,
+                noisy: shape::is_noisy_path(Path::new(&relative_path)),
+                token_cost: 0,
+                content_tokens: 0,
+            });
+        }
+    }
+
+    let max_lexical = candidates
+        .iter()
+        .map(|candidate| candidate.lexical)
+        .fold(0.0, f64::max);
+    candidates.sort_by(|left, right| {
+        right
+            .lexical
+            .total_cmp(&left.lexical)
+            .then_with(|| left.path.cmp(&right.path))
+            .then_with(|| left.line.cmp(&right.line))
+            .then_with(|| left.name.cmp(&right.name))
+    });
+
+    let mut filtered = Vec::with_capacity(candidates.len());
+    for (rank, mut candidate) in candidates.into_iter().enumerate() {
+        candidate.lexical /= max_lexical;
+        candidate.mode = if rank < MAX_DIFFUSION_SEEDS {
+            SnippetMode::Full
+        } else {
+            SnippetMode::Signature
+        };
+        if candidate.mode == SnippetMode::Signature {
+            candidate.content = candidate.signature.clone();
+        }
+        candidate.tokens = dedup::tokenize(&candidate.content);
+        let (density, boilerplate) =
+            density_score(&candidate.content, &candidate.tokens, candidate.noisy);
+        if boilerplate {
+            dropped_boilerplate += 1;
+            continue;
+        }
+        candidate.relevance = (candidate.lexical * 0.9 + density * 0.1).clamp(0.0, 1.0);
+        candidate.content_tokens = estimate_tokens(&candidate.content);
+        candidate.token_cost = candidate_block_cost(&candidate, json_output);
+        filtered.push(candidate);
+    }
+    filtered.sort_by(|left, right| {
+        right
+            .relevance
+            .total_cmp(&left.relevance)
+            .then_with(|| right.lexical.total_cmp(&left.lexical))
+            .then_with(|| left.path.cmp(&right.path))
+            .then_with(|| left.line.cmp(&right.line))
+            .then_with(|| left.name.cmp(&right.name))
+    });
+    filtered.truncate(MAX_CANDIDATES);
+    let (pair, duplicate_pairs) = build_fallback_pair_matrix(&filtered);
+    let lexical_seeds = filtered
+        .iter()
+        .take(MAX_DIFFUSION_SEEDS)
+        .map(|candidate| candidate.name.clone())
+        .collect();
+    let stats = PackStats {
+        candidates: filtered.len(),
+        dropped_boilerplate,
+        duplicate_pairs,
+        swaps: 0,
+        lexical_seeds,
+        diffusion_iterations: 0,
+        diffusion_visited: 0,
+        diffusion_truncated: false,
+    };
+    let unary = filtered
+        .iter()
+        .map(|candidate| {
+            let noisy_penalty = if candidate.noisy { 0.22 } else { 0.0 };
+            candidate.relevance * RELEVANCE_WEIGHT - noisy_penalty
+        })
+        .collect();
+    let costs = filtered
+        .iter()
+        .map(|candidate| candidate.token_cost)
+        .collect();
+    let problem = QuboProblem { unary, pair, costs };
+    Ok(select_and_render(
+        query,
+        max_tokens,
+        json_output,
+        filtered,
+        problem,
+        stats,
+    ))
+}
+
+fn read_fallback_source(path: &Path) -> Option<String> {
+    let metadata = fs::metadata(path).ok()?;
+    if !metadata.is_file() || metadata.len() > MAX_SOURCE_FILE_BYTES {
+        return None;
+    }
+    let bytes = fs::read(path).ok()?;
+    if bytes.len() as u64 > MAX_SOURCE_FILE_BYTES || memchr::memchr(0, &bytes).is_some() {
+        return None;
+    }
+    String::from_utf8(bytes).ok()
+}
+
+fn is_hard_skipped_dir(entry: &DirEntry) -> bool {
+    if entry.depth() == 0 {
+        return false;
+    }
+    let Some(name) = entry.file_name().to_str() else {
+        return false;
+    };
+    entry.file_type().is_some_and(|kind| kind.is_dir())
+        && build::HARD_SKIP_DIRS
+            .iter()
+            .any(|skipped| name.eq_ignore_ascii_case(skipped))
+}
+
+fn build_fallback_pair_matrix(candidates: &[Candidate]) -> (Vec<Vec<f64>>, usize) {
+    let mut pair = vec![vec![0.0; candidates.len()]; candidates.len()];
+    let mut duplicate_pairs = 0;
+    for left in 0..candidates.len() {
+        for right in (left + 1)..candidates.len() {
+            let weight = if are_clones(&candidates[left], &candidates[right]) {
+                duplicate_pairs += 1;
+                DUPLICATE_PENALTY
+            } else if type_pair_bonus(&candidates[left], &candidates[right]) {
+                PAIR_TYPE_BONUS
+            } else {
+                0.0
+            };
+            pair[left][right] = weight;
+            pair[right][left] = weight;
+        }
+    }
+    (pair, duplicate_pairs)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_root(label: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "ripseek-pack-{label}-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("system time")
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("src")).expect("create temp root");
+        root
+    }
 
     #[test]
     fn estimates_tokens_with_trailing_newline_convention() {
@@ -1138,5 +1441,35 @@ mod tests {
         let left_tokens = dedup::tokenize("let user = make_user(1);");
         let right_tokens = dedup::tokenize("let user = make_user(2);");
         assert!((jaccard(&left_tokens, &right_tokens) - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn pack_falls_back_to_disk_ast_without_creating_an_index() {
+        let root = temp_root("fallback");
+        fs::write(
+            root.join("src/auth.rs"),
+            "pub fn authenticate_user(token: &str) -> bool {\n    !token.trim().is_empty()\n}\n",
+        )
+        .expect("write source");
+
+        let output = pack_text_with_provider(&root, "authenticate user", 512, false, None)
+            .expect("disk fallback");
+        assert!(output.contains("authenticate_user"), "{output}");
+        assert!(estimate_tokens(&output) <= 512);
+        assert!(
+            !store::index_path(&root).exists(),
+            "fallback must not create an index"
+        );
+
+        let json = pack_text_with_provider(&root, "authenticate user", 512, true, None)
+            .expect("JSON disk fallback");
+        let record: Value = serde_json::from_str(json.trim()).expect("valid pack JSON");
+        assert_eq!(record["type"], "pack");
+        assert!(record["snippets"][0]["name"]
+            .as_str()
+            .is_some_and(|name| name == "authenticate_user"));
+        assert_eq!(record["stats"]["diffusion"]["visited"], 0);
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

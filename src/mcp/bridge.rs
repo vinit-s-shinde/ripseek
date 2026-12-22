@@ -4,7 +4,7 @@
 
 use rayon::ThreadPool;
 use rmcp::model::ErrorData as McpError;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 /// Moves CPU-bound work from a Tokio runtime onto a dedicated rayon pool.
@@ -44,17 +44,13 @@ impl CpuBridge {
             return;
         }
         let pool = Arc::clone(&self.pool);
-        let started = Arc::clone(&self.prewarm_started);
         let done = Arc::clone(&self.prewarm_done);
-        let spawned = std::thread::Builder::new()
-            .name("ripseek-mcp-prewarm".to_string())
-            .spawn(move || {
-                pool.broadcast(|_| {});
+        let remaining = Arc::new(AtomicUsize::new(pool.current_num_threads()));
+        pool.spawn_broadcast(move |_| {
+            if remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
                 done.store(true, Ordering::Release);
-            });
-        if spawned.is_err() {
-            started.store(false, Ordering::Release);
-        }
+            }
+        });
     }
 
     /// True once the background pre-warm pass has completed.
