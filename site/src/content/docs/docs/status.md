@@ -3,11 +3,11 @@ title: Project Status & Roadmap
 description: Current ripseek status — verified features including the warm MCP server, test and security posture, measured Windows benchmarks, pending macOS/Linux CI rows, known limitations, and roadmap.
 ---
 
-**Latest published release:** v1.1.1 (2026-12-21) — Index reuse, MCP cold-start prewarm, bounded edge fanout, `map --max-per-file`, `setup --mcp`, and Official MCP Registry (`io.github.vinit-s-shinde/ripseek`).
+**Latest published release:** v1.2.0 (2026-12-22) — Fast indexed map cache, changed-impact analysis and `ripseek test`, batch `sym` with suggestions, grep-style `-n`/`-A`/`-B` flags, zero-index `pack` fallback, and safer report guidance.
 
-**Status page updated:** 2026-12-21.
+**Status page updated:** 2026-12-22.
 
-`ripseek` is usable today on Windows, macOS, and Linux from a release binary or Cargo build. The core search engine, the full subcommand set (including `index`, `impact`, `pack`, `map`, `read`, `edit`, `undo`, `memory`, `err`, `sym`, `report`, `diff`, `blame`, `setup`, and `serve --mcp`), the test suite, the security checks, and the documentation site are in place. The main open verification item is cross-platform benchmark measurement: Windows has a full mixed-corpus run, while macOS and Linux rows stay explicitly pending until the benchmark workflow runs.
+`ripseek` is usable today on Windows, macOS, and Linux from a release binary or Cargo build. The core search engine, the full subcommand set (including `index`, `impact`, `test`, `pack`, `map`, `read`, `edit`, `undo`, `memory`, `err`, `sym`, `report`, `diff`, `blame`, `setup`, and `serve --mcp`), the test suite, the security checks, and the documentation site are in place. The main open verification item is cross-platform benchmark measurement: Windows has a full mixed-corpus run, while macOS and Linux rows stay explicitly pending until the benchmark workflow runs.
 
 ## Status at a glance
 

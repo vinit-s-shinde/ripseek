@@ -1,21 +1,33 @@
 ---
 title: Releases & Changelog
-description: ripseek v1.1.1, v1.1.0, v1.0.1, v1.0.0, and v0.1.0 release notes, how tagged releases are built and published, and how to upgrade safely.
+description: ripseek v1.2.0, v1.1.1, v1.1.0, v1.0.1, v1.0.0, and v0.1.0 release notes, how tagged releases are built and published, and how to upgrade safely.
 ---
 
 `ripseek` uses semantic-style version numbers. Release metadata is maintained in `site/src/data/releases.ts`, which drives the [releases overview](/releases/) and per-release pages. This page summarizes those releases and explains how a version is shipped.
 
-## Latest release: v1.1.1 (`master` branch)
+## Latest release: v1.2.0 (`master` branch)
 
-The current `master` branch is released as **v1.1.1** across GitHub Releases, `crates.io`, and the Official MCP Registry (`io.github.vinit-s-shinde/ripseek`):
+The current `master` branch is released as **v1.2.0** across GitHub Releases, `crates.io`, and the Official MCP Registry (`io.github.vinit-s-shinde/ripseek`):
 
 | Version | Date | Theme | Release page |
 | --- | --- | --- | --- |
+| **v1.2.0** | 2026-12-22 | Fast indexed map, changed-impact tests, batch `sym` & zero-index `pack` | [/releases/v1-2-0/](/releases/v1-2-0/) |
 | **v1.1.1** | 2026-12-21 | Index reuse, MCP prewarm, balanced maps & `setup --mcp` | [/releases/v1-1-1/](/releases/v1-1-1/) |
 | **v1.1.0** | 2026-12-20 | Warm MCP server, call-graph index & safe edits | [/releases/v1-1-0/](/releases/v1-1-0/) |
 | **v1.0.1** | 2026-12-17 | AI agent auto-setup & zero-build installers | [/releases/v1-0-1/](/releases/v1-0-1/) |
 | v1.0.0 | 2026-12-16 | 5-in-1 AI coding toolkit | [/releases/v1-0-0/](/releases/v1-0-0/) |
 | v0.1.0 | 2026-12-14 | Multi-core search & benchmarks | [/releases/v0-1-0/](/releases/v0-1-0/) |
+
+## v1.2.0 — Fast Indexed Map, Changed-Impact Tests, Batch `sym` & Zero-Index `pack`
+
+Released 2026-12-22. Focuses on indexed `map` speed, change-aware test selection, symbol lookup ergonomics, and search/context compatibility:
+
+- **Fast indexed map:** Indexed `map` now uses a single parallel walk with a per-file symbol cache backed by `index.meta`, avoiding full tree-sitter reparsing for fresh indexed files while preserving byte-identical output.
+- **Changed-impact analysis & `ripseek test` (#25):** `impact --changed` (with optional `--staged`) analyzes symbols touched by the current git diff, and `ripseek test` selects or runs linked Rust test targets with `--dry-run` and `--json` support.
+- **Batch `sym` lookup & suggestions (#24):** `sym` accepts multiple names in one traversal, supports `--path`, emits JSONL symbol records, and returns up to three close name suggestions on indexed misses; path-like trailing arguments are treated as `PATH`.
+- **Grep-style search flags (#24):** `-n`/`--line-number` is accepted as a no-op, while `-A`/`--after-context` and `-B`/`--before-context` select context independently of `-C`/`--context`.
+- **Zero-index `pack` fallback (#26):** `pack` now works without `.ripseek/index.bin` by scoring Tree-sitter symbols and file-path keywords from disk, while using the graph-aware ranking path when a fresh index exists.
+- **Report guidance & benchmarks:** `report` surfaces safe issue guidance for agents, and the benchmark suite now covers index reuse, indexed tools, impact, pack, delta reads, edits, and MCP across per-OS website benchmark tabs.
 
 ## v1.1.1 — Index Reuse, MCP Prewarm, Balanced Maps & `setup --mcp`
 

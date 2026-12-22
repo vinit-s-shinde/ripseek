@@ -3,6 +3,21 @@
 All notable changes to ripseek are documented here. Releases are generated from
 Conventional Commits.
 
+## v1.2.0
+
+### Features
+
+- Add changed-impact analysis (`impact --changed`) and `ripseek test` to run tests linked to current changes.
+- Add batch `sym` lookup with `--path`, JSONL output, and close-name suggestions on indexed misses.
+- Add grep-compatible `-n`/`--line-number`, `-A`/`--after-context`, and `-B`/`--before-context` search flags.
+- Add a zero-index `pack` fallback using disk Tree-sitter symbols and keyword scoring.
+- Expand the cross-platform benchmark suite and redesign the website benchmarks page.
+
+### Fixes and performance
+
+- Use the index as a per-file symbol cache for fast indexed `map`.
+- Surface safe issue-report guidance to agents and treat path-like trailing `sym` arguments as paths.
+
 ## v1.1.1
 
 ### Features

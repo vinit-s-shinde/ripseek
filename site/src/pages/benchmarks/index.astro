@@ -1266,7 +1266,7 @@ const measuredViews = (measuredEnvironments as FeatureEnvironment[]).map((env) =
 					<li>
 						<strong class="font-medium text-white">Fanout baseline/current:</strong> pass
 						<code class="font-mono text-xs">--fanout-baseline-binary</code> pointing at a baseline
-						binary (for example built from tag <code class="font-mono text-xs">v1.1.1</code>) to
+						binary (for example built from tag <code class="font-mono text-xs">v1.2.0</code>) to
 						compare <code class="font-mono text-xs">MAX_CROSS_FILE_FANOUT = 32</code> edge counts
 						and
 						<code class="font-mono text-xs">index.bin</code> size on the same corpus.
@@ -1439,8 +1439,8 @@ const measuredViews = (measuredEnvironments as FeatureEnvironment[]).map((env) =
 python benches/benchmark.py run --binary target/release/ripseek
 python benches/benchmark.py run --binary target/release/ripseek --quick
 
-# Optional: latest-release baseline for index comparison (e.g. v1.1.1)
-python benches/benchmark.py run --binary target/release/ripseek --fanout-baseline-binary path/to/v1.1.1/ripseek
+# Optional: latest-release baseline for index comparison (e.g. v1.2.0)
+python benches/benchmark.py run --binary target/release/ripseek --fanout-baseline-binary path/to/v1.2.0/ripseek
 
 # Merge per-OS JSON and regenerate BENCHMARKS.md + site/src/data/benchmarks.json
 python benches/benchmark.py merge --input-dir bench-results`}</code></pre>

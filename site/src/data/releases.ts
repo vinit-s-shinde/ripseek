@@ -10,6 +10,23 @@ export interface ReleaseItem {
 
 export const releasesData: ReleaseItem[] = [
 	{
+		slug: 'v1-2-0',
+		version: 'v1.2.0',
+		date: '2026-12-22',
+		title: 'ripseek v1.2.0 — Fast Indexed Map, Changed-Impact Tests, Batch sym & Zero-Index Pack',
+		description:
+			'Uses index.meta as a per-file symbol cache for fast indexed map, adds changed-impact analysis and ripseek test, batch sym lookup with suggestions, grep-style -n/-A/-B flags, zero-index pack fallback, and safer report guidance.',
+		highlights: [
+			'Fast indexed map: single parallel walk with index.meta per-file symbol cache (byte-identical output)',
+			'Changed-impact analysis (impact --changed) and ripseek test for change-linked Rust test selection',
+			'Batch sym lookup with --path, JSONL records, and close-name suggestions on indexed misses',
+			'Grep-compatible -n/--line-number, -A/--after-context, and -B/--before-context search flags',
+			'Zero-index pack fallback using disk Tree-sitter symbols and keyword scoring',
+			'Expanded cross-platform benchmark suite and per-OS website benchmark tabs',
+		],
+		content: `## What's New in v1.2.0\n\n- **Fast Indexed map**: Indexed map now uses a single parallel walk and per-file symbol cache backed by index.meta, avoiding full tree-sitter reparsing for fresh indexed files while preserving byte-identical output.\n- **Changed Impact & ripseek test**: impact --changed (and --staged) analyzes symbols touched by the current git diff, and ripseek test selects or runs linked Rust test targets with --dry-run and --json support.\n- **Batch sym & Suggestions**: sym accepts multiple names in one traversal, supports --path, emits JSONL symbol records, and returns up to three close name suggestions for indexed misses; path-like trailing arguments are treated as PATH.\n- **Grep-style Flags**: -n/--line-number is accepted as a no-op, while -A/--after-context and -B/--before-context select context independently of -C/--context.\n- **Zero-Index pack Fallback**: pack now works without .ripseek/index.bin by scoring Tree-sitter symbols and file-path keywords from disk, while using the graph-aware path when a fresh index exists.\n- **Report & Benchmark Updates**: report surfaces safe issue guidance for agents, and the benchmark suite now covers index reuse, indexed tools, impact, pack, delta reads, edits, and MCP across per-OS website tabs.\n`,
+	},
+	{
 		slug: 'v1-1-1',
 		version: 'v1.1.1',
 		date: '2026-12-21',
