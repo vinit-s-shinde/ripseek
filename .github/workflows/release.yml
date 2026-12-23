@@ -71,33 +71,41 @@ jobs:
 
   build-macos:
     needs: validate-version
-    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            target: aarch64-apple-darwin
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+    runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v6
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
+          key: ${{ matrix.target }}
 
       - name: Run tests
-        run: cargo test
+        run: cargo test --target ${{ matrix.target }}
 
       - name: Build release binary
-        run: cargo build --release
-
-      - name: Rename macOS binary
-        run: cp target/release/ripseek target/release/ripseek-macos
+        run: cargo build --release --target ${{ matrix.target }}
 
       - name: Upload macOS artifact
         uses: actions/upload-artifact@v6
         with:
-          name: ripseek-macos
-          path: target/release/ripseek-macos
+          name: ripseek-${{ matrix.target }}
+          path: target/${{ matrix.target }}/release/ripseek
           if-no-files-found: error
 
   build-linux:
@@ -274,6 +282,8 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+    env:
+      TAP_TOKEN: ${{ secrets.TAP_GITHUB_TOKEN || secrets.GH_PAT }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v6
@@ -289,9 +299,23 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          ls -l artifacts/ripseek-windows-x86_64/ripseek.exe \
-            artifacts/ripseek-macos/ripseek-macos \
+          ls -l \
+            artifacts/ripseek-windows-x86_64/ripseek.exe \
+            artifacts/ripseek-aarch64-apple-darwin/ripseek \
+            artifacts/ripseek-x86_64-apple-darwin/ripseek \
             artifacts/ripseek-linux/ripseek-linux
+
+      - name: Package release archives
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/release_packaging.py pack \
+            --windows-exe artifacts/ripseek-windows-x86_64/ripseek.exe \
+            --macos-arm64 artifacts/ripseek-aarch64-apple-darwin/ripseek \
+            --macos-x64 artifacts/ripseek-x86_64-apple-darwin/ripseek \
+            --linux-x64 artifacts/ripseek-linux/ripseek-linux \
+            --out-dir dist \
+            --metadata dist/release-assets.json
 
       - name: Generate release notes from Conventional Commits
         uses: orhun/git-cliff-action@v4
@@ -305,8 +329,76 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: |
-            artifacts/ripseek-windows-x86_64/ripseek.exe
-            artifacts/ripseek-macos/ripseek-macos
-            artifacts/ripseek-linux/ripseek-linux
+            dist/ripseek.exe
+            dist/ripseek-macos
+            dist/ripseek-linux
+            dist/ripseek-windows-x86_64.zip
+            dist/ripseek-aarch64-apple-darwin.tar.gz
+            dist/ripseek-x86_64-apple-darwin.tar.gz
+            dist/ripseek-x86_64-unknown-linux-gnu.tar.gz
           body_path: RELEASE_NOTES.md
           fail_on_unmatched_files: true
+
+      - name: Render Scoop and Homebrew manifests
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="${GITHUB_REF_NAME#v}"
+          python3 scripts/release_packaging.py render \
+            --version "${VERSION}" \
+            --metadata dist/release-assets.json \
+            --scoop "${RUNNER_TEMP}/ripseek.json" \
+            --homebrew "${RUNNER_TEMP}/ripseek.rb"
+
+      - name: Commit packaging manifests to master
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="${GITHUB_REF_NAME#v}"
+          git fetch origin master
+          git checkout -B master FETCH_HEAD
+          mkdir -p packaging/scoop packaging/homebrew
+          cp "${RUNNER_TEMP}/ripseek.json" packaging/scoop/ripseek.json
+          cp "${RUNNER_TEMP}/ripseek.rb" packaging/homebrew/ripseek.rb
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add packaging/scoop/ripseek.json packaging/homebrew/ripseek.rb
+          if git diff --cached --quiet; then
+            echo "Packaging manifests are already up to date."
+          else
+            git commit -m "chore(release): update Scoop and Homebrew manifests for v${VERSION} [skip ci]"
+            git push origin HEAD:master
+          fi
+
+      - name: Check out Homebrew tap
+        if: env.TAP_TOKEN != ''
+        uses: actions/checkout@v6
+        with:
+          repository: vinit-s-shinde/homebrew-tap
+          token: ${{ env.TAP_TOKEN }}
+          path: homebrew-tap
+
+      - name: Update Homebrew tap formula
+        if: env.TAP_TOKEN != ''
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="${GITHUB_REF_NAME#v}"
+          mkdir -p homebrew-tap/Formula
+          cp "${RUNNER_TEMP}/ripseek.rb" homebrew-tap/Formula/ripseek.rb
+          cd homebrew-tap
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Formula/ripseek.rb
+          if git diff --cached --quiet; then
+            echo "Homebrew tap formula is already up to date."
+          else
+            git commit -m "chore: update ripseek to v${VERSION}"
+            git push origin HEAD
+          fi
+
+      - name: Warn when Homebrew tap token is missing
+        if: env.TAP_TOKEN == ''
+        shell: bash
+        run: |
+          echo "::warning::Homebrew tap was not updated because TAP_GITHUB_TOKEN (or GH_PAT) is not configured."

@@ -1,6 +1,6 @@
 ---
 title: Overview & Quick Start
-description: Install ripseek from GitHub Releases, install scripts, or Cargo, add it to your PATH, and use the search and coding toolkit — including the warm MCP server — on Windows, macOS, and Linux.
+description: Install ripseek with Scoop, Homebrew, GitHub Releases, install scripts, or Cargo, add it to your PATH, and use the search and coding toolkit — including the warm MCP server — on Windows, macOS, and Linux.
 ---
 
 **ripseek** is a multi-core Rust CLI and coding toolkit for developers and AI coding agents: fast `search` plus `index`, `impact`, `pack`, `map`, `sym`, `read`, `edit`, `undo`, `memory`, `err`, `report`, `diff`, `blame`, `setup`, and a warm native MCP server (`serve --mcp`). It combines parallel ignore-aware traversal, SIMD-backed literal matching, and automatic memory-mapped scanning with compact, agent-first output.
@@ -14,6 +14,20 @@ description: Install ripseek from GitHub Releases, install scripts, or Cargo, ad
 See [Benchmarks](/benchmarks/) for the full tables, methodology, and clearly labeled historical 100k-file results.
 
 ## Install
+
+### Package managers
+
+**Windows (Scoop):**
+
+```powershell
+scoop install https://raw.githubusercontent.com/vinit-s-shinde/ripseek/master/packaging/scoop/ripseek.json
+```
+
+**macOS / Linux (Homebrew):**
+
+```bash
+brew install vinit-s-shinde/tap/ripseek
+```
 
 ### Windows: prebuilt release (v1.0.1)
 

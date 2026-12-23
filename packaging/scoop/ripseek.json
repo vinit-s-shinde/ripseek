@@ -1,0 +1,15 @@
+{
+  "version": "1.2.1",
+  "description": "Blazing-fast file, symbol, and Tree-sitter AST search & structural editing CLI for developers and AI agents",
+  "homepage": "https://ripseek.netlify.app",
+  "license": "Apache-2.0",
+  "url": "https://github.com/vinit-s-shinde/ripseek/releases/download/v1.2.1/ripseek-windows-x86_64.zip",
+  "hash": "824add4ae662eaa4cfd62c5bafad9ecb6098190731753aed8cc91f80529242ec",
+  "bin": "ripseek.exe",
+  "checkver": {
+    "github": "https://github.com/vinit-s-shinde/ripseek"
+  },
+  "autoupdate": {
+    "url": "https://github.com/vinit-s-shinde/ripseek/releases/download/v$version/ripseek-windows-x86_64.zip"
+  }
+}

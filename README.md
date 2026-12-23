@@ -117,6 +117,18 @@ curl -fsSL https://raw.githubusercontent.com/vinit-s-shinde/ripseek/main/install
 
 The Windows installer places `ripseek.exe` in `%LOCALAPPDATA%\ripseek\bin` and adds it to your user `PATH`. The macOS/Linux installer places the binary at `~/.local/bin/ripseek` and reminds you if `~/.local/bin` is not on `PATH`.
 
+**Scoop (Windows):**
+
+```powershell
+scoop install https://raw.githubusercontent.com/vinit-s-shinde/ripseek/master/packaging/scoop/ripseek.json
+```
+
+**Homebrew (macOS / Linux):**
+
+```bash
+brew install vinit-s-shinde/tap/ripseek
+```
+
 **cargo-binstall:**
 
 ```bash
@@ -133,9 +145,12 @@ winget install ripseek
 
 Download the latest release binary from [GitHub Releases](https://github.com/vinit-s-shinde/ripseek/releases/latest):
 
-- **Windows (`x86_64`):** `ripseek.exe`
-- **macOS:** `ripseek-macos` (chmod `+x` and place on your `PATH` as `ripseek`)
-- **Linux (`x86_64`):** `ripseek-linux` (chmod `+x` and place on your `PATH` as `ripseek`)
+- **Windows (`x86_64`):** `ripseek.exe` or `ripseek-windows-x86_64.zip`
+- **macOS (Apple Silicon):** `ripseek-macos` or `ripseek-aarch64-apple-darwin.tar.gz`
+- **macOS (Intel):** `ripseek-x86_64-apple-darwin.tar.gz`
+- **Linux (`x86_64`):** `ripseek-linux` or `ripseek-x86_64-unknown-linux-gnu.tar.gz`
+
+Extract `.tar.gz` archives and place `ripseek` on your `PATH` (`chmod +x ripseek` if needed), or use Scoop/Homebrew above.
 
 ### Build from source
 
@@ -1133,7 +1148,7 @@ At the time of writing:
 - **140 integration tests** exercise the compiled binary against temporary directories: `index_reuse_tests` fresh-index `sym`/`map`/`shape` parity, scope discovery, stale/corrupt/ignored-scope fallback, and edit public-API warning cases; `map --max-per-file` caps/truncation/single-file behaviour; fixed strings, context grouping, JSONL schemas, binary and non-UTF-8 files, CRLF handling, globs, size limits, max-result early exit, parallel output contiguity, sorted determinism, hidden/ignored overrides, file lists, counts, language presets, `--max-count`, `--files-without-match`, `--stats`, `-j`, `--follow`, the large-file mmap path, `--max-tokens` (including parallel worker shutdown), match-centered agent truncation, patternless/patterned `--outline`, `--shape` symbol attachment/grouping/default-output stability, `--dedup` collapse/down-ranking/determinism/combined `--shape --dedup`, plus `map` extraction/skips/JSON/limits/size caps/parallel determinism/empty-single-missing paths/case-insensitive hard skips; `index` build/skip rules/gitignore/JSON summary, incremental modify+delete+add hash reuse, `--rebuild`, `--stats` human/JSON/missing/corrupt/no-rewrite, `--check` fresh/stale/missing/corrupt/old-schema/corruption recovery/no-write, and invalid roots; `impact` separated callers/callees/linked tests/contracts JSON and human output, `graph`/`deps` aliases, `--depth`/`--max-depth`/`--time`/`--diffusion-time`/`--epsilon`/`--tol` validation and effects, `--file` disambiguation with relative/suffix paths, missing/corrupt index, and unknown/empty/ambiguous symbols; `pack` hot-target full bodies vs caller signatures, paired type inclusion, clone/boilerplate/generated dropping, strict JSON+human budgets (including tiny/quoting cases), `budget` alias, explicit path, relevance filtering/no-match behavior, read-only index verification, and invalid query/option/missing/corrupt-index errors; `read` batching/clamping/missing files/JSON/empty-single-line/CRLF/invalid UTF-8/malformed targets/JSON escaping/session hashes and unchanged stubs/`--delta` default session/merged partial-range coverage/invalid session IDs/malformed-facts warnings; `edit` atomic success/conflict abort/whitespace fallback/stdin/syntax warnings/sequential path spellings/ambiguous whitespace/missing files/empty-noop/preexisting syntax errors/invalid schema/non-UTF-8 abort/automatic checkpoints/outside-workspace rejection/malformed-facts warnings; `undo` manifest contents and hashes/list ordering/dry-run/stacked latest-then-previous restores/selective `--id` restores/invalid and missing IDs/tampered-snapshot rejection/manifest traversal rejection/workspace-boundary rejection/Unix permission restore; `hooks` no-config no-op/malformed-config blocking and `--no-hooks` bypass/strict pre-hook abort/advisory pre-hook continuation/post-hook compressed diagnostics/output truncation/config and CLI rollback/phase-files-root-and-batch environment; `memory` fact add/list/check and JSON/duplicate detection/glob-scoped attachment on read and edit/malformed and wrong-version facts handling/invalid glob and fact rejection; `err` filtering/deduplication/warnings/exit-code preservation/spawn failure/noise-only output/quiet failures/merged-split groups/stdout+stderr/ANSI-TS-file-line anchors; `setup` global agent detection/idempotency/CRLF marker replacement/project create-update/default-global/dry-run/confirmation prompt/malformed-marker refusal/no-agent no-op; `report` safe Markdown draft/prefilled URL/redaction/truncation/JSON schema/`feedback` alias; `sym` cross-language exact spans/body vs `--signature-only`/direct file paths/JSON/no-match/missing path/bad args; and `git` diff unstaged/staged/stat/path-filter/non-repo/clean-repo plus blame multi-author/line ranges/JSON/invalid ranges/missing files.
 
 - **MCP coverage.** Unit tests cover the Tokio→rayon `CpuBridge` result forwarding, background pre-warming, timer responsiveness while rayon blocks, warm `IndexCache` Arc reuse/invalidation/corruption recovery and stale-entry reloads, warm-provider reuse across `sym`/`map`/`shape`/`edit`, workspace path confinement and symlink/escape rejection, typed parameter validation, edit/read/blame target rewriting, and the exact instructions/safe-reporting rule. Seven stdio JSON-RPC integration tests spawn the compiled binary and verify `initialize` instructions, tool schemas/annotations (including `map.max_per_file`), successful tool calls and tool-level vs protocol errors, `--root` confinement, warm index caching with rebuild invalidation, corrupt-index recovery, and index-backed tools sharing the warm cache with public-API edit warnings.
-- **CI matrix.** GitHub Actions runs the test suite on `windows-latest`, `macos-latest`, and `ubuntu-latest` (`.github/workflows/release.yml`). Version metadata is validated with `python scripts/version.py check` on pushes/PRs and `--release --tag vX.Y.Z` on tags; on a `v*` tag, after all three builds pass, CI publishes to `crates.io` (Trusted Publishing via OIDC or a `CARGO_REGISTRY_TOKEN` secret, idempotently skipped if the version already exists), updates the Official MCP Registry via GitHub OIDC, and creates the GitHub Release with `ripseek.exe`, `ripseek-macos`, and `ripseek-linux` plus `git-cliff` notes. The cross-platform benchmark matrix runs manually on `windows-latest`, `macos-latest`, and `ubuntu-latest` one OS at a time (`.github/workflows/benchmark.yml`), then auto-commits the merged report and site data. `.github/workflows/security.yml` runs weekly `cargo audit`, strict Clippy, version metadata validation, and a static scan for unexpected build scripts, network APIs, secret patterns, unsafe sprawl, Trojan Source characters, `tokio` usage outside `src/mcp/`, and non-allowlisted `Command::new` sites (`src/tools/err.rs`, `src/tools/git.rs`, `src/tools/hooks.rs`). The reviewed unsafe allowlist covers `MmapOptions::map` call sites plus `rkyv::access_unchecked` in `src/index/store.rs`. Site-only and benchmark-data-only pushes are ignored by `release.yml` and `security.yml` so updating docs or benchmark output does not re-run Rust builds or scans.
+- **CI matrix.** GitHub Actions runs the test suite on `windows-latest`, macOS (`macos-latest` arm64 and `macos-15-intel` x86_64), and `ubuntu-latest` (`.github/workflows/release.yml`). Version metadata is validated with `python scripts/version.py check` on pushes/PRs and `--release --tag vX.Y.Z` on tags; on a `v*` tag, after all builds pass, CI publishes to `crates.io` (Trusted Publishing via OIDC or a `CARGO_REGISTRY_TOKEN` secret, idempotently skipped if the version already exists), updates the Official MCP Registry via GitHub OIDC, and creates the GitHub Release with `ripseek.exe`, `ripseek-macos`, `ripseek-linux`, and the platform archives (`ripseek-windows-x86_64.zip`, `ripseek-aarch64-apple-darwin.tar.gz`, `ripseek-x86_64-apple-darwin.tar.gz`, `ripseek-x86_64-unknown-linux-gnu.tar.gz`) plus `git-cliff` notes. It then updates `packaging/scoop/ripseek.json` and `packaging/homebrew/ripseek.rb` on `master` and syncs `Formula/ripseek.rb` to `vinit-s-shinde/homebrew-tap` when `TAP_GITHUB_TOKEN` or `GH_PAT` is configured. The cross-platform benchmark matrix runs manually on `windows-latest`, `macos-latest`, and `ubuntu-latest` one OS at a time (`.github/workflows/benchmark.yml`), then auto-commits the merged report and site data. `.github/workflows/security.yml` runs weekly `cargo audit`, strict Clippy, version metadata validation, and a static scan for unexpected build scripts, network APIs, secret patterns, unsafe sprawl, Trojan Source characters, `tokio` usage outside `src/mcp/`, and non-allowlisted `Command::new` sites (`src/tools/err.rs`, `src/tools/git.rs`, `src/tools/hooks.rs`). The reviewed unsafe allowlist covers `MmapOptions::map` call sites plus `rkyv::access_unchecked` in `src/index/store.rs`. Site-only and benchmark-data-only pushes are ignored by `release.yml` and `security.yml` so updating docs or benchmark output does not re-run Rust builds or scans.
 
 ---
 
@@ -1172,10 +1187,15 @@ ripseek/
 │   ├── ISSUE_TEMPLATE/
 │   │   └── ai-agent-bug.yml   # structured AI-agent bug report template
 │   └── workflows/
-│       ├── release.yml        # version check + Windows/macOS/Linux tests, artifacts, crates.io/MCP publish, GitHub Release
+│       ├── release.yml        # version check + Windows/macOS/Linux tests, archives, crates.io/MCP publish, GitHub Release, Scoop/Homebrew updates
 │       ├── benchmark.yml      # manual 3-OS benchmark matrix + auto-commit merge job
 │       └── security.yml       # cargo audit, clippy, static security scan (+ tools/{err,git,hooks}.rs Command / index/store.rs unsafe / tokio-in-src/mcp allowlists)
+├── packaging/
+│   ├── scoop/ripseek.json     # Scoop manifest, auto-updated on releases
+│   ├── homebrew/ripseek.rb    # Homebrew formula reference copy (synced to homebrew-tap)
+│   └── winget/                # Winget manifest template
 ├── scripts/
+│   ├── release_packaging.py   # build release archives + render Scoop/Homebrew manifests
 │   └── version.py             # version sync/check/bump for Cargo.toml, server.json, tags, release notes
 ├── src/
 │   ├── main.rs                # thin CLI entrypoint

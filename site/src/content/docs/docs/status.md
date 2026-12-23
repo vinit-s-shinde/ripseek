@@ -25,7 +25,7 @@ description: Current ripseek status — verified features including the warm MCP
 | Benchmarks | Partial coverage | Mixed-corpus Windows run published; macOS and Linux pending the 3-OS GitHub Actions workflow |
 | Documentation | Built & verified | Astro + Starlight docs site build with guides, reference, benchmarks, and release pages |
 | Security checks | Configured in CI | Weekly `cargo audit`, strict Clippy, and static scan (no network/build scripts, `unsafe` allowlist including reviewed `rkyv::access_unchecked`, `tokio` restricted to `src/mcp/`, Trojan Source, secrets); local fmt/Clippy/tests pass |
-| Release assets | Windows + macOS + Linux | Tagged releases attach `ripseek.exe`, `ripseek-macos`, and `ripseek-linux` (v1.0.1+) plus install scripts and `cargo binstall` metadata |
+| Release assets | Windows + macOS + Linux | Tagged releases attach `ripseek.exe`, `ripseek-macos`, `ripseek-linux`, and platform archives for Scoop/Homebrew (`ripseek-windows-x86_64.zip`, `ripseek-aarch64-apple-darwin.tar.gz`, `ripseek-x86_64-apple-darwin.tar.gz`, `ripseek-x86_64-unknown-linux-gnu.tar.gz`) plus install scripts and `cargo binstall` metadata; Scoop manifest and Homebrew formula update automatically on release |
 | Configuration / network | Zero required config | Offline, no telemetry or background daemons; zero required config, with optional `.ripseek/` state (`index.bin`, `hooks.json`, `facts.json`, `sessions/`, `undo/`) and the lazy in-memory index cache inside `serve --mcp` |
 
 ## Benchmark coverage
