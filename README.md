@@ -456,6 +456,7 @@ ripseek serve --mcp --root .
 - **`pack --query <TEXT> [PATH] [--max-tokens <N>] [--json]`** (alias `budget`) combines lexical query matches, shaped symbol spans, clone/density signals, graph expansion, and bounded `hk-relax` scores to build one dense context slice. The highest-scoring non-generated targets keep full bodies, callers are rendered as signatures, callees and paired/type declarations are pulled in, and generated, low-entropy, or near-duplicate boilerplate is dropped. An Ising/QUBO objective (relevance unary terms, graph/type-reference pair bonuses, duplicate penalties) is solved deterministically with greedy fill plus 2-opt swaps over at most 200 candidates. `--max-tokens` (default `4000`) is a hard cap enforced on the rendered human or JSON output using a fast four-characters-per-token estimator; tiny budgets return empty output with exit code `0`.
 
 ### Native MCP server (`ripseek serve --mcp`)
+[![ripseek MCP server](https://mcprush.com/badge/vinit-s-shinde-ripseek-mcp/card.svg)](https://mcprush.com/to/vinit-s-shinde-ripseek-mcp?ref=badge)
 
 `ripseek serve --mcp [--root PATH]` runs a warm Model Context Protocol server over `stdio` using the official Rust `rmcp` crate (newline-delimited JSON-RPC). `--root` defaults to the current directory; the workspace root is canonicalized at startup. The server keeps one in-memory engine and validated index mapping alive for the whole session instead of paying process and index startup costs on every tool call.
 
