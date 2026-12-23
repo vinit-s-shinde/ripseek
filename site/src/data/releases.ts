@@ -10,6 +10,22 @@ export interface ReleaseItem {
 
 export const releasesData: ReleaseItem[] = [
 	{
+		slug: 'v1-2-2',
+		version: 'v1.2.2',
+		date: '2026-12-23',
+		title: 'ripseek v1.2.2 — Automated Scoop & Homebrew Releases, 3-Platform Builds & Faster Reads',
+		description:
+			'Automates Scoop manifest and Homebrew tap updates on every tagged release, supports Windows x86_64, macOS Apple Silicon, and Linux x86_64 only, skips hashing on session-free reads, and streamlines release builds and CI.',
+		highlights: [
+			'Automated Scoop manifest and Homebrew formula generation from release archive checksums',
+			'Generated manifests committed to master and Formula/ripseek.rb pushed to vinit-s-shinde/homebrew-tap',
+			'Three supported targets: Windows x86_64, macOS Apple Silicon, and Linux x86_64 (Intel macOS removed)',
+			'read skips content hashing when no session is active',
+			'Smaller panic = "abort" release binaries and faster Swatinem/rust-cache CI',
+		],
+		content: `## What's New in v1.2.2\n\n- **Automated Scoop & Homebrew Releases**: Tagged releases now package ripseek-windows-x86_64.zip, ripseek-aarch64-apple-darwin.tar.gz, and ripseek-x86_64-unknown-linux-gnu.tar.gz alongside the raw binaries, render packaging/scoop/ripseek.json and packaging/homebrew/ripseek.rb from artifact checksums, commit the manifests back to master with [skip ci], and push Formula/ripseek.rb to vinit-s-shinde/homebrew-tap when TAP_GITHUB_TOKEN (or GH_PAT) is configured.\n- **Install with Scoop & Homebrew**: Windows users can run scoop install https://raw.githubusercontent.com/vinit-s-shinde/ripseek/master/packaging/scoop/ripseek.json; macOS Apple Silicon and Linux x86_64 users can run brew install vinit-s-shinde/tap/ripseek. The Homebrew formula covers only macOS arm64 and Linux x86_64.\n- **Three Supported Targets**: Windows x86_64, macOS Apple Silicon (aarch64-apple-darwin), and Linux x86_64 are the supported release builds. Intel macOS was removed from the release workflow, Homebrew formula, and cargo-binstall overrides.\n- **Session-Free Read Fast Path**: ripseek read skips content hashing when no read session is active, preserving delta-session behavior while cutting overhead from ordinary reads.\n- **Faster CI & Smaller Binaries**: Release builds set panic = "abort" to reduce binary size, CI uses Swatinem/rust-cache, and crates.io publishing uses --no-verify after the build and test jobs pass.\n`,
+	},
+	{
 		slug: 'v1-2-1',
 		version: 'v1.2.1',
 		date: '2026-12-22',

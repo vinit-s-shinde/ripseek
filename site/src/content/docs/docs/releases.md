@@ -1,23 +1,34 @@
 ---
 title: Releases & Changelog
-description: ripseek v1.2.1, v1.2.0, v1.1.1, v1.1.0, v1.0.1, v1.0.0, and v0.1.0 release notes, how tagged releases are built and published, and how to upgrade safely.
+description: ripseek v1.2.2, v1.2.1, v1.2.0, v1.1.1, v1.1.0, v1.0.1, v1.0.0, and v0.1.0 release notes, how tagged releases are built and published, and how to upgrade safely.
 ---
 
 `ripseek` uses semantic-style version numbers. Release metadata is maintained in `site/src/data/releases.ts`, which drives the [releases overview](/releases/) and per-release pages. This page summarizes those releases and explains how a version is shipped.
 
-## Latest release: v1.2.1 (`master` branch)
+## Latest release: v1.2.2 (`master` branch)
 
-The current `master` branch is released as **v1.2.1** across GitHub Releases, `crates.io`, and the Official MCP Registry (`io.github.vinit-s-shinde/ripseek`):
+The current `master` branch is released as **v1.2.2** across GitHub Releases, `crates.io`, the Homebrew tap, and the Official MCP Registry (`io.github.vinit-s-shinde/ripseek`):
 
 | Version | Date | Theme | Release page |
 | --- | --- | --- | --- |
-| **v1.2.1** | 2026-12-22 | Faster unindexed `sym` & automated releases | [/releases/v1-2-1/](/releases/v1-2-1/) |
+| **v1.2.2** | 2026-12-23 | Scoop & Homebrew release automation, 3-platform builds & faster reads | [/releases/v1-2-2/](/releases/v1-2-2/) |
+| v1.2.1 | 2026-12-22 | Faster unindexed `sym` & automated releases | [/releases/v1-2-1/](/releases/v1-2-1/) |
 | **v1.2.0** | 2026-12-22 | Fast indexed map, changed-impact tests, batch `sym` & zero-index `pack` | [/releases/v1-2-0/](/releases/v1-2-0/) |
 | **v1.1.1** | 2026-12-21 | Index reuse, MCP prewarm, balanced maps & `setup --mcp` | [/releases/v1-1-1/](/releases/v1-1-1/) |
 | **v1.1.0** | 2026-12-20 | Warm MCP server, call-graph index & safe edits | [/releases/v1-1-0/](/releases/v1-1-0/) |
 | **v1.0.1** | 2026-12-17 | AI agent auto-setup & zero-build installers | [/releases/v1-0-1/](/releases/v1-0-1/) |
 | v1.0.0 | 2026-12-16 | 5-in-1 AI coding toolkit | [/releases/v1-0-0/](/releases/v1-0-0/) |
 | v0.1.0 | 2026-12-14 | Multi-core search & benchmarks | [/releases/v0-1-0/](/releases/v0-1-0/) |
+
+## v1.2.2 — Automated Scoop & Homebrew Releases, 3-Platform Builds & Faster Reads
+
+Released 2026-12-23. A packaging, release-automation, and performance update:
+
+- **Automated Scoop & Homebrew publishing:** Tagged releases now package `ripseek-windows-x86_64.zip`, `ripseek-aarch64-apple-darwin.tar.gz`, and `ripseek-x86_64-unknown-linux-gnu.tar.gz` alongside the raw binaries, render `packaging/scoop/ripseek.json` and `packaging/homebrew/ripseek.rb` from archive checksums, commit the manifests back to `master` with `[skip ci]`, and push `Formula/ripseek.rb` to `vinit-s-shinde/homebrew-tap` using `TAP_GITHUB_TOKEN` (or `GH_PAT`).
+- **Install with Scoop and Homebrew:** Documented `scoop install https://raw.githubusercontent.com/vinit-s-shinde/ripseek/master/packaging/scoop/ripseek.json` on Windows and `brew install vinit-s-shinde/tap/ripseek` for macOS Apple Silicon and Linux x86_64. The Homebrew formula supports only those two targets.
+- **Three supported build targets:** Release workflows build Windows x86_64, macOS Apple Silicon (`aarch64-apple-darwin`), and Linux x86_64 only. The Intel macOS build, Homebrew formula block, and `cargo-binstall` override were removed.
+- **Faster session-free reads:** `ripseek read` skips content hashing when no read session is active, avoiding hash overhead for ordinary reads while preserving delta-session behavior.
+- **Leaner, faster CI and binaries:** Release builds set `panic = "abort"` to reduce binary size, CI uses `Swatinem/rust-cache`, and crates.io publishing uses `--no-verify` after the build and test jobs pass.
 
 ## v1.2.1 — Faster Unindexed `sym` & Automated Releases
 

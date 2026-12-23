@@ -3,6 +3,23 @@
 All notable changes to ripseek are documented here. Releases are generated from
 Conventional Commits.
 
+## v1.2.2
+
+### Features
+
+- Automate Scoop manifest and Homebrew formula updates on tagged releases, committing generated manifests back to `master` and syncing `Formula/ripseek.rb` to `vinit-s-shinde/homebrew-tap` with `TAP_GITHUB_TOKEN` (or `GH_PAT`).
+- Package deterministic platform archives for Scoop and Homebrew alongside the raw release binaries.
+
+### Fixes and performance
+
+- Skip content hashing in `read` when no read session is active.
+- Speed up CI with `Swatinem/rust-cache` and shrink release binaries with `panic = "abort"`.
+- Drop Intel macOS from builds, the Homebrew formula, and `cargo-binstall` metadata; supported targets are Windows x86_64, macOS Apple Silicon, and Linux x86_64.
+
+### Documentation and maintenance
+
+- Document Scoop and Homebrew installs, package updates, and three-platform release assets in the README and website docs.
+
 ## v1.2.1
 
 ### Features
