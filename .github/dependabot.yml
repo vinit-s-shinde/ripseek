@@ -19,3 +19,8 @@ updates:
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
+    ignore:
+      # Astro's Tailwind integration requires Tailwind 3 until the site migrates to the v4 Vite plugin.
+      - dependency-name: "tailwindcss"
+        update-types:
+          - "version-update:semver-major"
