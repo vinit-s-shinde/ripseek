@@ -93,7 +93,7 @@ $env:RUSTFLAGS = '-C linker=C:\Users\<you>\.rustup\toolchains\stable-x86_64-pc-w
 brew install vinit-s-shinde/tap/ripseek
 ```
 
-The Homebrew formula installs the native Apple Silicon or Intel build automatically.
+The Homebrew formula installs the native Apple Silicon build automatically.
 
 ### Option 2: one-line installer or prebuilt binary
 

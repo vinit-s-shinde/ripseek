@@ -9,10 +9,6 @@ class Ripseek < Formula
       url "https://github.com/vinit-s-shinde/ripseek/releases/download/v1.2.1/ripseek-aarch64-apple-darwin.tar.gz"
       sha256 "eabbca494be4eda0c29abd4c779913691fff4bea31b4957cfcd30ad68cdc4b89"
     end
-    on_intel do
-      url "https://github.com/vinit-s-shinde/ripseek/releases/download/v1.2.1/ripseek-x86_64-apple-darwin.tar.gz"
-      sha256 "43db3f22f54c50bb53b8efcf3cb9f9fa86deaaded778a693c4a289fc40d95379"
-    end
   end
 
   on_linux do

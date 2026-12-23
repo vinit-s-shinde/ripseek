@@ -29,7 +29,6 @@ RELEASES_URL = f"https://github.com/{REPO}/releases/download"
 
 WINDOWS_ZIP = "ripseek-windows-x86_64.zip"
 MACOS_ARM64_TAR = "ripseek-aarch64-apple-darwin.tar.gz"
-MACOS_X64_TAR = "ripseek-x86_64-apple-darwin.tar.gz"
 LINUX_X64_TAR = "ripseek-x86_64-unknown-linux-gnu.tar.gz"
 
 
@@ -76,13 +75,11 @@ def require_file(path: Path, label: str) -> None:
 def run_pack(args: argparse.Namespace) -> int:
     windows_exe = Path(args.windows_exe)
     macos_arm64 = Path(args.macos_arm64)
-    macos_x64 = Path(args.macos_x64)
     linux_x64 = Path(args.linux_x64)
     out_dir = Path(args.out_dir)
 
     require_file(windows_exe, "Windows executable")
     require_file(macos_arm64, "macOS arm64 executable")
-    require_file(macos_x64, "macOS x86_64 executable")
     require_file(linux_x64, "Linux x86_64 executable")
 
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -90,7 +87,6 @@ def run_pack(args: argparse.Namespace) -> int:
     archives = {
         "windows_zip": (WINDOWS_ZIP, lambda dst: write_windows_zip(windows_exe, dst)),
         "macos_arm64": (MACOS_ARM64_TAR, lambda dst: write_unix_tar_gz(macos_arm64, dst)),
-        "macos_x64": (MACOS_X64_TAR, lambda dst: write_unix_tar_gz(macos_x64, dst)),
         "linux_x64": (LINUX_X64_TAR, lambda dst: write_unix_tar_gz(linux_x64, dst)),
     }
 
@@ -146,7 +142,6 @@ def render_scoop(version: str, metadata: dict[str, dict[str, object]]) -> str:
 def render_homebrew(version: str, metadata: dict[str, dict[str, object]]) -> str:
     bare, tag = version_parts(version)
     arm_sha = metadata["macos_arm64"]["sha256"]
-    x64_sha = metadata["macos_x64"]["sha256"]
     linux_sha = metadata["linux_x64"]["sha256"]
     return f"""class Ripseek < Formula
   desc "{DESCRIPTION}"
@@ -158,10 +153,6 @@ def render_homebrew(version: str, metadata: dict[str, dict[str, object]]) -> str
     on_arm do
       url "{RELEASES_URL}/{tag}/{MACOS_ARM64_TAR}"
       sha256 "{arm_sha}"
-    end
-    on_intel do
-      url "{RELEASES_URL}/{tag}/{MACOS_X64_TAR}"
-      sha256 "{x64_sha}"
     end
   end
 
@@ -212,7 +203,6 @@ def build_parser() -> argparse.ArgumentParser:
     pack_parser = subparsers.add_parser("pack", help="Create release archives and checksums")
     pack_parser.add_argument("--windows-exe", required=True)
     pack_parser.add_argument("--macos-arm64", required=True)
-    pack_parser.add_argument("--macos-x64", required=True)
     pack_parser.add_argument("--linux-x64", required=True)
     pack_parser.add_argument("--out-dir", required=True)
     pack_parser.add_argument("--metadata")
