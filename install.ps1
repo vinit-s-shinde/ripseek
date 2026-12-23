@@ -1,5 +1,5 @@
 # ripseek Windows installer
-# Usage: irm https://raw.githubusercontent.com/vinit-s-shinde/ripseek/main/install.ps1 | iex
+# Usage: irm https://raw.githubusercontent.com/vinit-s-shinde/ripseek/master/install.ps1 | iex
 
 $ErrorActionPreference = "Stop"
 $ProgressPreference = "SilentlyContinue"

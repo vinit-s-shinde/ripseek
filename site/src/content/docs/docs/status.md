@@ -21,11 +21,11 @@ description: Current ripseek status — verified features including the warm MCP
 | `ripseek err` / `report` / `diff` / `blame` | Stable | Command wrapper with condensed errors, redacted bug-report drafts, and compact read-only git diff/blame |
 | `ripseek memory` / `setup` / hooks | Stable | Scoped repository facts, managed AI-agent instruction setup, and opt-in `.ripseek/hooks.json` pre/post edit hooks |
 | `ripseek serve --mcp` | Stable | Warm `stdio` MCP server (published on Official MCP Registry as `io.github.vinit-s-shinde/ripseek`) with 13 typed tools, pre-warmed CPU bridge, inline fast paths, confined paths, and shared lazy index cache |
-| Tests | Passing | 180+ unit tests + 140+ integration tests (including `setup_tests`, `index_reuse_tests`, and MCP `stdio` tests); `cargo fmt --check`, `cargo clippy --all-targets --all-features -- -D warnings`, `cargo test --all-features` clean |
-| Benchmarks | Partial coverage | Mixed-corpus Windows run published; macOS and Linux pending the 3-OS GitHub Actions workflow |
-| Documentation | Built & verified | Astro + Starlight docs site build with guides, reference, benchmarks, and release pages |
-| Security checks | Configured in CI | Weekly `cargo audit`, strict Clippy, and static scan (no network/build scripts, `unsafe` allowlist including reviewed `rkyv::access_unchecked`, `tokio` restricted to `src/mcp/`, Trojan Source, secrets); local fmt/Clippy/tests pass |
-| Release assets | Windows + macOS + Linux | Tagged releases attach `ripseek.exe`, `ripseek-macos`, `ripseek-linux`, and platform archives for Scoop/Homebrew (`ripseek-windows-x86_64.zip`, `ripseek-aarch64-apple-darwin.tar.gz`, `ripseek-x86_64-unknown-linux-gnu.tar.gz`) plus install scripts and `cargo binstall` metadata; Scoop manifest and Homebrew formula update automatically on release |
+| Tests | Passing | 180+ unit tests + 140+ integration tests (including `setup_tests`, `index_reuse_tests`, and MCP `stdio` tests) plus release-script `unittest` suites (`python -m unittest discover -s scripts/tests`); `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test --all-features` clean |
+| Benchmarks | Partial coverage | Mixed-corpus Windows run published; macOS and Linux pending the manual 3-OS GitHub Actions workflow (sequential, Cargo cache, optional `baseline_ref` fanout baseline) |
+| Documentation | Built & verified | Astro + Starlight docs site typechecked and built with internal link/anchor/U+FFFD checks (`scripts/check_site_links.py`), guides, reference, benchmarks, and release pages; advisory Lighthouse CI |
+| Security checks | Configured in CI | `ci.yml`/`rust-build.yml` 3-OS tests, release-script tests, and version metadata validation; `packaging.yml` manifest validation; `site.yml` build/link checks; weekly `cargo audit`, `cargo fmt --check`, strict Clippy, and static scan in `security.yml` (no network/build scripts, `Command::new` allowlist including `src/index/impact.rs`, `unsafe` allowlist including reviewed `rkyv::access_unchecked`, `tokio` restricted to `src/mcp/`, Trojan Source, secrets) |
+| Release assets | Windows + macOS + Linux | Tagged releases attach `ripseek.exe`, `ripseek-macos`, `ripseek-linux`, and platform archives for Scoop/Homebrew (`ripseek-windows-x86_64.zip`, `ripseek-aarch64-apple-darwin.tar.gz`, `ripseek-x86_64-unknown-linux-gnu.tar.gz`) plus install scripts and `cargo binstall` metadata; `release-publish.yml` commits updated Scoop/Homebrew/Winget manifests and syncs the Homebrew tap when configured, while `winget.yml` submits Winget updates only when the upstream package and credentials are ready (skipping with warnings otherwise) |
 | Configuration / network | Zero required config | Offline, no telemetry or background daemons; zero required config, with optional `.ripseek/` state (`index.bin`, `hooks.json`, `facts.json`, `sessions/`, `undo/`) and the lazy in-memory index cache inside `serve --mcp` |
 
 ## Benchmark coverage
@@ -53,11 +53,11 @@ The canonical benchmark corpus is `mixed-heavy-v1`:
 | Structure map (`map --max-lines 300`) | 2,020.94 ms | `findstr` definition regex 1,809.02 ms (1.1× faster approximation, no AST); `pwsh` definition regex 18,908.79 ms (9.4× slower); `pwsh` traversal-only walk 1,511.06 ms |
 | Batch read (12 targets) | 10.23 ms | `pwsh` `Get-Content` 569.10 ms (55.6× slower); JSONL read 12.34 ms |
 
-**Pending: macOS and Linux.** `.github/workflows/benchmark.yml` is manual-only and runs the same harness one OS at a time on fresh `windows-latest`, `macos-latest`, and `ubuntu-latest` runners. Its merge job renders and auto-commits `BENCHMARKS.md` and `site/src/data/benchmarks.json`, so pending rows become measured after a workflow run. Until then, their environments remain explicitly pending in `site/src/data/benchmarks.json` and no macOS/Linux numbers are claimed.
+**Pending: macOS and Linux.** `.github/workflows/benchmark.yml` is manual-only (`workflow_dispatch`, optional `baseline_ref` defaulting to the latest reachable `v*` tag). It runs the same harness one OS at a time (`max-parallel: 1`) on fresh `windows-latest`, `macos-latest`, and `ubuntu-latest` runners with `Swatinem/rust-cache`, builds a fanout baseline from `baseline_ref` unless that ref points at `HEAD`, and its merge job renders and auto-commits `BENCHMARKS.md` and `site/src/data/benchmarks.json`, so pending rows become measured after a workflow run. Until then, their environments remain explicitly pending in `site/src/data/benchmarks.json` and no macOS/Linux numbers are claimed.
 
 **Historical data is labeled.** The legacy 100,000-file Windows/macOS results live in `benches/legacy-benchmarks.json` and the historical section of `BENCHMARKS.md`. They used a different corpus and are not comparable with `mixed-heavy-v1`.
 
-See [Benchmarks](/benchmarks/) for the full tables and methodology, and [BENCHMARKS.md](https://github.com/vinit-s-shinde/ripseek/blob/main/BENCHMARKS.md) for the generated report.
+See [Benchmarks](/benchmarks/) for the full tables and methodology, and [BENCHMARKS.md](https://github.com/vinit-s-shinde/ripseek/blob/master/BENCHMARKS.md) for the generated report.
 
 ## Implemented features
 
@@ -68,7 +68,7 @@ See [Benchmarks](/benchmarks/) for the full tables and methodology, and [BENCHMA
 - **Index, impact, and pack:** incremental `rkyv`/`mmap` binary index with magic/version/SHA-256 header, safe `bytecheck` + semantic validation, atomic writes, `--stats`, and `--check`; `impact` blast-radius, test, and contract analysis over CSR edges with bounded `hk-relax` diffusion; `pack` token-budgeted context selection with strict token caps and JSONL.
 - **Err, report, diff, blame, memory, setup:** explicit command wrapper after `--` with byte-level ANSI stripping, noise/warning filtering, deduplicated error anchors, and exit-code passthrough; redacted read-only bug-report drafts (`report`); read-only `git diff`/`git blame` wrappers; scoped repository facts (`memory`); safe marker-wrapped AI-agent instruction setup (`setup`).
 - **Native MCP server:** `ripseek serve --mcp [--root PATH]` exposes 13 typed tools over newline-delimited JSON-RPC `stdio` using `rmcp`, bridges `tokio` transport to a dedicated `rayon` CPU pool via oneshot channels, confines every tool path to the canonical workspace root, separates tool-level errors from protocol errors, captures diagnostics/warnings out of process stdout/stderr, and lazily caches one validated index mapping per workspace.
-- **Documentation & tooling:** shared benchmark JSON with typed site wrapper, generated `BENCHMARKS.md`, release data/pages, documentation site, cross-platform benchmark harness (`run`/`merge`), Criterion benches, and three GitHub Actions workflows.
+- **Documentation & tooling:** shared benchmark JSON with typed site wrapper, generated `BENCHMARKS.md`, release data/pages, documentation site, cross-platform benchmark harness (`run`/`merge`), Criterion benches, modular release-automation scripts with unit tests, and GitHub Actions workflows for CI, packaging, site validation, releases, benchmarks, security, and issue/PR housekeeping.
 
 ## Roadmap
 
@@ -76,8 +76,8 @@ The items below come from the project roadmap. They are directions, not guarante
 
 | Item | Status | Notes |
 | --- | --- | --- |
-| Publish macOS and Linux mixed-corpus rows | Ready for CI | Workflow matrix, merge job, and auto-commit are in place; results must come from real runs |
-| Prebuilt checksums and additional architectures | Planned | v1.0.1 tags attach Windows/macOS/Linux x64 assets; checksums and other architectures are not yet published |
+| Publish macOS and Linux mixed-corpus rows | Ready for CI | Sequential workflow matrix with Cargo caching, optional `baseline_ref` fanout baseline, merge job, and auto-commit are in place; results must come from real runs |
+| Prebuilt checksums and additional architectures | Planned | v1.0.1 tags attach Windows/macOS/Linux x64 assets; release archives carry manifest hashes, but standalone checksum/provenance files and other architectures are not yet published |
 | Optional per-file memory cap | Exploring | Protects against pathological single files after the global size filter |
 | Additional encodings (UTF-16) behind opt-in flag | Exploring | Default remains UTF-8/byte-oriented for speed and safety |
 | Symlink cycle diagnostics and traversal-boundary controls | Exploring | `--follow` exists; current behavior relies on walker loop detection |
@@ -95,13 +95,13 @@ The items below come from the project roadmap. They are directions, not guarante
 - **Token budgets are estimates:** roughly four characters per token, counted on complete records; records are never split.
 - **MCP is stdio-only and single-root:** `serve --mcp` serves one canonical `--root` per process over newline-delimited JSON-RPC `stdio`, exposes 13 tools (`err` and `setup` omitted), rejects path escapes, and never auto-builds `.ripseek/index.bin` for `impact`/`pack` (call `index` first). There is no HTTP/SSE transport, resources, or prompts support.
 - **Mmap assumptions:** memory-mapped scans assume files are not concurrently truncated or rewritten; the same stable-file caveat applies to the cached `.ripseek/index.bin` mapping in a running MCP server.
-- **Status page & docs scope:** documentation describes current `main` behavior on Windows/macOS/Linux shells; macOS/Linux benchmark numbers are not yet published.
+- **Status page & docs scope:** documentation describes current `master` behavior on Windows/macOS/Linux shells; macOS/Linux benchmark numbers are not yet published.
 
 See [Troubleshooting & FAQ](/docs/troubleshooting/), [Design Decisions](/docs/design-decisions/), and the README limitations section for details.
 
 ## How to help
 
-- **Run the benchmark workflow:** maintainers can manually dispatch `.github/workflows/benchmark.yml`; its merge job auto-commits the merged `BENCHMARKS.md` and `site/src/data/benchmarks.json` so pending rows become measured.
+- **Run the benchmark workflow:** maintainers can manually dispatch `.github/workflows/benchmark.yml` with an optional `baseline_ref`; its merge job auto-commits the merged `BENCHMARKS.md` and `site/src/data/benchmarks.json` so pending rows become measured.
 - **Report issues with context:** include `ripseek --version`, OS/shell, exact command, stdout/stderr, and exit code. See [Troubleshooting & FAQ](/docs/troubleshooting/) first.
 - **Contribute code, tests, or docs:** see [Contributing & Development](/docs/contributing/) for local checks, test layout, site build steps, and the PR checklist.
 - **Review security-sensitive changes:** see [Security & Trust Model](/docs/security/) for the offline design, `edit` write lifecycle, `err` child-process contract, and CI checks.

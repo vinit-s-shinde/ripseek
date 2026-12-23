@@ -31,7 +31,7 @@ brew install vinit-s-shinde/tap/ripseek
 
 ### Windows: prebuilt release (v1.0.1)
 
-Download the Windows binary from the [v1.0.1 GitHub Release](https://github.com/vinit-s-shinde/ripseek/releases/tag/v1.0.1), or run the one-line installer `irm https://raw.githubusercontent.com/vinit-s-shinde/ripseek/main/install.ps1 | iex` (see [Installation & Platform Setup](/docs/installation/)):
+Download the Windows binary from the [v1.0.1 GitHub Release](https://github.com/vinit-s-shinde/ripseek/releases/tag/v1.0.1), or run the one-line installer `irm https://raw.githubusercontent.com/vinit-s-shinde/ripseek/master/install.ps1 | iex` (see [Installation & Platform Setup](/docs/installation/)):
 
 1. Download `ripseek.exe` from the release assets.
 2. Move it to a directory on your `PATH`, for example `C:\Users\<you>\.cargo\bin` or a custom `C:\tools\ripseek` folder.
@@ -47,7 +47,7 @@ if ($userPath -notlike '*C:\tools\ripseek*') {
 
 ### macOS: prebuilt binary (v1.0.1)
 
-Download the macOS binary from the [v1.0.1 GitHub Release](https://github.com/vinit-s-shinde/ripseek/releases/tag/v1.0.1), make it executable, and place it on your `PATH` (or use `curl -fsSL https://raw.githubusercontent.com/vinit-s-shinde/ripseek/main/install.sh | sh`):
+Download the macOS binary from the [v1.0.1 GitHub Release](https://github.com/vinit-s-shinde/ripseek/releases/tag/v1.0.1), make it executable, and place it on your `PATH` (or use `curl -fsSL https://raw.githubusercontent.com/vinit-s-shinde/ripseek/master/install.sh | sh`):
 
 ```bash
 chmod +x ./ripseek
@@ -60,7 +60,7 @@ ripseek --version
 Install with the one-line script or the prebuilt `ripseek-linux` asset from the [v1.0.1 GitHub Release](https://github.com/vinit-s-shinde/ripseek/releases/tag/v1.0.1):
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/vinit-s-shinde/ripseek/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/vinit-s-shinde/ripseek/master/install.sh | sh
 ```
 
 Or build/install from source with Cargo (the cross-platform benchmark workflow also runs on `ubuntu-latest`):

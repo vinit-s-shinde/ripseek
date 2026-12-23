@@ -7,9 +7,9 @@ description: Install ripseek on Windows, macOS, and Linux with Scoop, Homebrew, 
 
 | Platform | Recommended install | Requirements |
 | --- | --- | --- |
-| Windows | `scoop install https://raw.githubusercontent.com/vinit-s-shinde/ripseek/master/packaging/scoop/ripseek.json`, `irm https://raw.githubusercontent.com/vinit-s-shinde/ripseek/main/install.ps1 \| iex`, or prebuilt `ripseek.exe` ([latest release](https://github.com/vinit-s-shinde/ripseek/releases/latest)) | [Scoop](https://scoop.sh/) (optional) |
-| macOS | `brew install vinit-s-shinde/tap/ripseek`, `curl -fsSL https://raw.githubusercontent.com/vinit-s-shinde/ripseek/main/install.sh \| sh`, or prebuilt archive ([latest release](https://github.com/vinit-s-shinde/ripseek/releases/latest)) | [Homebrew](https://brew.sh/) (optional) |
-| Linux | `brew install vinit-s-shinde/tap/ripseek`, `curl -fsSL https://raw.githubusercontent.com/vinit-s-shinde/ripseek/main/install.sh \| sh`, or prebuilt `ripseek-linux` ([latest release](https://github.com/vinit-s-shinde/ripseek/releases/latest)) | [Homebrew](https://brew.sh/) on `x86_64` (optional) |
+| Windows | `scoop install https://raw.githubusercontent.com/vinit-s-shinde/ripseek/master/packaging/scoop/ripseek.json`, `irm https://raw.githubusercontent.com/vinit-s-shinde/ripseek/master/install.ps1 \| iex`, or prebuilt `ripseek.exe` ([latest release](https://github.com/vinit-s-shinde/ripseek/releases/latest)) | [Scoop](https://scoop.sh/) (optional) |
+| macOS | `brew install vinit-s-shinde/tap/ripseek`, `curl -fsSL https://raw.githubusercontent.com/vinit-s-shinde/ripseek/master/install.sh \| sh`, or prebuilt archive ([latest release](https://github.com/vinit-s-shinde/ripseek/releases/latest)) | [Homebrew](https://brew.sh/) (optional) |
+| Linux | `brew install vinit-s-shinde/tap/ripseek`, `curl -fsSL https://raw.githubusercontent.com/vinit-s-shinde/ripseek/master/install.sh \| sh`, or prebuilt `ripseek-linux` ([latest release](https://github.com/vinit-s-shinde/ripseek/releases/latest)) | [Homebrew](https://brew.sh/) on `x86_64` (optional) |
 | Rust users (prebuilt) | `cargo binstall ripseek` | `cargo-binstall` |
 | Any platform (from source) | `cargo install ripseek` or `cargo install --git https://github.com/vinit-s-shinde/ripseek` | Stable Rust (2021 edition) + platform C toolchain/linker |
 
@@ -20,12 +20,12 @@ Building from source compiles small C sources inside the tree-sitter grammar cra
 ### Option 1: one-line installer (recommended, no compiler needed)
 
 ```powershell
-irm https://raw.githubusercontent.com/vinit-s-shinde/ripseek/main/install.ps1 | iex
+irm https://raw.githubusercontent.com/vinit-s-shinde/ripseek/master/install.ps1 | iex
 ```
 
 This downloads `ripseek.exe` from the latest GitHub Release to `%LOCALAPPDATA%\ripseek\bin\ripseek.exe`, adds that directory to your user `PATH` if missing, and prints `ripseek --version`.
 
-*(Or install with `cargo binstall ripseek` if you use `cargo-binstall`; a Winget manifest `VinitShinde.ripseek` has also been submitted for `winget install ripseek`.)*
+*(Or install with `cargo binstall ripseek` if you use `cargo-binstall`; Winget manifests for `VinitShinde.ripseek` are maintained under `packaging/winget/`, and automated Winget submission preflights and skips with warnings until the package is accepted upstream in `microsoft/winget-pkgs`.)*
 
 ### Option 2: Scoop
 
@@ -98,7 +98,7 @@ The Homebrew formula installs the native Apple Silicon build automatically.
 ### Option 2: one-line installer or prebuilt binary
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/vinit-s-shinde/ripseek/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/vinit-s-shinde/ripseek/master/install.sh | sh
 ```
 
 Or download `ripseek-macos` manually from the [v1.0.1 GitHub Release](https://github.com/vinit-s-shinde/ripseek/releases/tag/v1.0.1), make it executable, and place it on your `PATH`:
@@ -134,7 +134,7 @@ cargo install --git https://github.com/vinit-s-shinde/ripseek
 Run the one-line installer (installs `ripseek-linux` to `~/.local/bin/ripseek` with zero build dependencies):
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/vinit-s-shinde/ripseek/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/vinit-s-shinde/ripseek/master/install.sh | sh
 ```
 
 On Linux `x86_64`, Homebrew is also supported:

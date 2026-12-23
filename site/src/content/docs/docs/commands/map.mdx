@@ -218,7 +218,7 @@ Files with these extensions are parsed in parallel, one reused parser per worker
 | One exact symbol definition | `sym <NAME>` | Exact span, signature + body (or signature only). |
 | Line-leading definition candidates | `search --outline` | Regex filter on definition lines; see <a href="/docs/commands/search/">search</a>. |
 | Enclosing-symbol framing on matches | `search --shape` | `[in <kind> <name>]` attribution; see <a href="/docs/commands/search/">search</a>. |
-| Blast radius for changing a symbol | `impact <SYMBOL>` | Requires `.ripseek/index.bin`; see <a href="/docs/commands/index/">index, impact & pack</a>. |
+| Blast radius for changing a symbol | `impact <SYMBOL>` | Requires `.ripseek/index.bin`; see <a href="/docs/commands/">index, impact & pack</a>. |
 
 
 `map` and `sym` are exposed over MCP as the `map` and `sym` tools.
@@ -227,6 +227,6 @@ Files with these extensions are parsed in parallel, one reused parser per worker
 
 - [search](/docs/commands/search/) — content search with `--outline`, `--shape`, `--dedup`
 - [read](/docs/commands/read/) — batch line-addressed reads
-- [index, impact & pack](/docs/commands/index/) — call-graph index, blast radius, context packing
+- [index, impact & pack](/docs/commands/) — call-graph index, blast radius, context packing
 - [Supported Languages & Symbol Maps](/docs/languages/) — all 22 search presets and grammar variants
 - [JSON Output & Tooling Schemas](/docs/json-schemas/) — full JSONL field definitions

@@ -27,12 +27,17 @@ cargo test
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo bench --no-run
+python -m unittest discover -s scripts/tests -v
+python scripts/version.py check
+python scripts/release_packaging.py validate
 
 # Release binary for benchmarks and manual testing
 cargo build --release
 ```
 
-On Windows the release binary is `target\release\ripseek.exe`; on macOS and Linux it is `target/release/ripseek`. In PowerShell use `.\target\release\ripseek.exe --version`.
+On Windows the release binary is `target\release\ripseek.exe`; on macOS and Linux it is `target/release/ripseek`. In PowerShell use `.\target\release\ripseek.exe --version`. On macOS/Linux, use `python3` in place of `python` if `python` is not available.
+
+When changing the documentation site under `site/`, also run `npm run build` in `site/` and `python scripts/check_site_links.py --dist site/dist` from the repository root to verify internal links, anchors, and U+FFFD replacement characters.
 
 ## Repository layout
 
@@ -50,9 +55,17 @@ On Windows the release binary is `target\release\ripseek.exe`; on macOS and Linu
 | `benches/benchmark.py` | Cross-platform mixed-corpus harness (`run` and `merge`) |
 | `benches/legacy-benchmarks.json` | Historical 100,000-file results retained only as labeled historical data |
 | `benches/search.rs`, `benches/search_bench.rs` | Criterion micro-benchmarks and synthetic walk/CLI comparisons |
-| `scripts/version.py` | Version source-of-truth helper (`show`, `sync`, `check`, `bump`) for `Cargo.toml`, `server.json`, tags, and release notes |
+| `scripts/version.py` | Thin wrapper around `scripts/release_tools/versioning.py`: version source-of-truth helper (`show`, `sync`, `check`, `bump`) for `Cargo.toml`, `server.json`, tags, and release metadata |
+| `scripts/release_packaging.py` | Thin wrapper around `scripts/release_tools/packaging.py`: deterministic release archives (`pack`), Scoop/Homebrew/Winget manifest rendering, and structural/cross-manifest `validate` |
+| `scripts/release_prep.py` | Thin wrapper around `scripts/release_tools/release_prep.py`: groups Conventional Commits and idempotently updates release metadata, docs, and changelog for review |
+| `scripts/check_site_links.py` | Thin wrapper around `scripts/release_tools/site_links.py`: built-site internal href/src, anchor, and U+FFFD checker |
+| `scripts/release_tools/` | Modular release automation helpers (`common.py`, `versioning.py`, `packaging.py`, `site_links.py`, `release_prep.py`, and CLI entrypoints) |
+| `scripts/tests/` | Standard-library `unittest` suites for versioning, packaging, release prep, and site-link checks |
+| `packaging/` | Generated Scoop (`packaging/scoop/ripseek.json`) and Homebrew (`packaging/homebrew/ripseek.rb`) manifests plus Winget manifests and preflight/publishing notes under `packaging/winget/` |
 | `site/` | Astro + Starlight documentation site and shared benchmark/release data |
-| `.github/workflows/` | `release.yml`, `benchmark.yml`, and `security.yml` |
+| `.github/dependabot.yml` | Weekly grouped dependency updates for GitHub Actions, Cargo, and npm |
+| `lighthouserc.json` | Advisory Lighthouse CI thresholds for the built static site |
+| `.github/workflows/` | Modular CI and automation: `ci.yml`, `rust-build.yml`, `release.yml`, `release-publish.yml`, `winget.yml`, `release-prep.yml`, `packaging.yml`, `site.yml`, `benchmark.yml`, `security.yml`, `triage.yml`, `stale.yml`, and `welcome.yml` |
 
 For deeper internal details, see [How It Works](/docs/how-it-works/).
 
@@ -102,7 +115,7 @@ cargo build --release
 python3 benches/benchmark.py run --binary target/release/ripseek
 ```
 
-Useful flags for `run`: `--quick` (small smoke corpus), `--corpus-dir`, `--output-dir`, `--runs`, `--startup-runs`, `--timeout`, `--skip-generate`, `--force-generate`, `--source-files-per-language`, and `--print-markdown`. For example, a smoke check that does not touch `bench-results/`:
+Useful flags for `run`: `--quick` (small smoke corpus), `--corpus-dir`, `--output-dir`, `--runs`, `--startup-runs`, `--timeout`, `--skip-generate`, `--force-generate`, `--source-files-per-language`, `--fanout-baseline-binary <path>` (compare cross-file fanout against a baseline binary), and `--print-markdown`. For example, a smoke check that does not touch `bench-results/`:
 
 ```bash
 python3 benches/benchmark.py run --binary target/release/ripseek --quick --output-dir /tmp/ripseek-bench-smoke
@@ -127,7 +140,7 @@ Rules for benchmark changes:
 
 ### GitHub benchmark workflow
 
-`.github/workflows/benchmark.yml` is manual-only (`workflow_dispatch`) and uses a concurrency group so only one benchmark run executes at a time. Each matrix job gets its own fresh VM (`windows-latest`, `macos-latest`, `ubuntu-latest`) and `max-parallel: 1` runs the operating systems one at a time so the three benchmarks do not overlap. It builds a release binary on each OS, runs the full harness (`--runs 3 --startup-runs 10`), and uploads per-OS artifacts. A `merge` job downloads all artifacts, regenerates `BENCHMARKS.md` + `site/src/data/benchmarks.json`, uploads the merged report artifact, and auto-commits the updated report and site JSON back to the branch with `GITHUB_TOKEN`. Because `GITHUB_TOKEN` pushes do not trigger new workflow runs, and because `release.yml`/`security.yml` ignore `site/**`, `README.md`, `BENCHMARKS.md`, `bench-results/**`, and `netlify.toml`, publishing benchmark results never re-runs Rust builds or security scans.
+`.github/workflows/benchmark.yml` is manual-only (`workflow_dispatch`, with an optional `baseline_ref` input). A concurrency group allows only one benchmark run at a time, and `max-parallel: 1` runs the three fresh VMs (`windows-latest`, `macos-latest`, `ubuntu-latest`) sequentially. Each job caches Cargo (`Swatinem/rust-cache@v2.9.3`), builds the current release binary, and builds a fanout baseline from `baseline_ref` (defaulting to the latest reachable `v*` tag; skipped when that ref points at `HEAD` or no tag exists). The baseline worktree copies the current `Cargo.lock` (generated by the current release build; the lockfile is intentionally git-ignored) and builds into `target/baseline-target`. Each job runs the full harness (`--runs 3 --startup-runs 10`, adding `--fanout-baseline-binary` when a baseline exists) and uploads per-OS artifacts. A `merge` job downloads all artifacts, regenerates `BENCHMARKS.md` + `site/src/data/benchmarks.json`, uploads the merged report artifact, and auto-commits the updated report and site JSON back to the branch with `GITHUB_TOKEN`. Because `GITHUB_TOKEN` pushes do not trigger new workflow runs, and because `ci.yml`/`security.yml` ignore `site/**`, `README.md`, `CHANGELOG.md`, `BENCHMARKS.md`, `bench-results/**`, and `netlify.toml`, publishing benchmark results never re-runs Rust builds or security scans.
 
 ## Documentation site
 
@@ -155,18 +168,28 @@ When adding or editing docs:
 
 1. Create/update the Markdown file with accurate, tested commands for Windows PowerShell, and macOS/Linux where quoting or shim behavior differs.
 2. Add the page to the correct sidebar group in `site/astro.config.mjs`.
-3. Run `npm run build` and check that internal links and anchors resolve and no replacement characters (`U+FFFD`) appear.
+3. Run `npm run build` and, from the repository root, `python scripts/check_site_links.py --dist site/dist` to check that internal links and anchors resolve and no replacement characters (`U+FFFD`) appear.
 4. Keep `README.md`, `BENCHMARKS.md`, and the site consistent when behavior, output formats, or benchmark numbers change.
 
-If a page documents release facts, update `site/src/data/releases.ts` rather than duplicating release pages manually. Never hardcode the current version in components or pages — import `APP_VERSION` / `APP_VERSION_TAG` from `~/data/version`. Bump the version with `python scripts/version.py bump X.Y.Z` (it updates `Cargo.toml` and `server.json`), then validate with `python scripts/version.py check --release --tag vX.Y.Z` after updating the release notes/docs. Never edit `site/dist/`, `site/node_modules/`, or `bench-results/` into commits; they are ignored build/output directories.
+If a page documents release facts, update `site/src/data/releases.ts` rather than duplicating release pages manually. Maintainers can dispatch `.github/workflows/release-prep.yml` (or run `python scripts/release_prep.py --version X.Y.Z`) to group Conventional Commits since the previous `v*` tag and idempotently update `Cargo.toml`, `server.json`, `site/src/data/releases.ts`, `releases.md`, `status.md`, and `CHANGELOG.md` on a reviewable `release-prep/vX.Y.Z` PR; always review the generated title, description, highlights, and release content before merging. Never hardcode the current version in components or pages — import `APP_VERSION` / `APP_VERSION_TAG` from `~/data/version`. Bump the version with `python scripts/version.py bump X.Y.Z` (it updates `Cargo.toml` and `server.json`), then validate with `python scripts/version.py check --release --tag vX.Y.Z` and `python scripts/release_packaging.py validate` after updating the release notes/docs. Never edit `site/dist/`, `site/node_modules/`, or `bench-results/` into commits; they are ignored build/output directories.
 
 ## Continuous integration workflows
 
 | Workflow | Triggers | What it runs |
 | --- | --- | --- |
-| `release.yml` | Code/workflow pushes to `main`/`master` or `v*` tags, pull requests, manual dispatch; site-only and benchmark-data-only changes are ignored | `validate-version` (`scripts/version.py check`, plus `--release --tag` on tags); `cargo test` and release build on Windows (`x86_64-pc-windows-msvc`), macOS (Apple Silicon), and Linux; uploads artifacts. On `v*` tags, after all builds pass, `publish-crates` publishes to `crates.io` via Trusted Publishing or `CARGO_REGISTRY_TOKEN` (idempotent skip if the version exists), `publish-mcp` updates the Official MCP Registry via GitHub OIDC, and the final `release` job attaches the legacy raw binaries plus platform archives to the GitHub Release with `git-cliff` notes, commits the updated Scoop manifest and Homebrew reference formula to `master`, and syncs `Formula/ripseek.rb` to `vinit-s-shinde/homebrew-tap` when a tap token is configured |
-| `benchmark.yml` | Manual dispatch only (concurrency-limited) | Sequential 3-OS release build + mixed-corpus harness (one fresh VM per OS, one OS at a time), per-OS artifact upload, then a merge job that produces and auto-commits `BENCHMARKS.md` + `site/src/data/benchmarks.json` and uploads result JSON artifacts |
-| `security.yml` | Code/workflow pushes, pull requests, `v*` tags, weekly schedule (Monday 06:00 UTC), manual dispatch; site-only and benchmark-data-only changes are ignored | `cargo audit` dependency audit and a static security scan: version metadata consistency (`scripts/version.py check`, plus `--release --tag` on tags), strict Clippy, no `build.rs`, banned network/HTTP crates, no network APIs in `src/`, `Command::new` only in `src/tools/err.rs`, `src/tools/git.rs`, and `src/tools/hooks.rs`, `tokio` usage restricted to `src/mcp/`, `unsafe` allowlist (including reviewed `rkyv::access_unchecked` in `src/index/store.rs`), secret patterns, Trojan Source characters |
+| `ci.yml` | Pushes and pull requests to `master` (site-only, README, `CHANGELOG.md`, `BENCHMARKS.md`, benchmark-data-only, and `netlify.toml` changes are ignored) and manual dispatch | Calls reusable `rust-build.yml` for 3-OS `cargo test --all-features` + release builds without uploading artifacts; runs `python3 -m unittest discover -s scripts/tests -v` and `python3 scripts/version.py check` |
+| `rust-build.yml` | Reusable (`workflow_call`) called by `ci.yml` and `release.yml` | Matrix `cargo test --all-features` + `cargo build --release` on `windows-latest`, `macos-latest` (Apple Silicon), and `ubuntu-latest` with `Swatinem/rust-cache@v2.9.3`; renames non-Windows binaries to `ripseek-macos`/`ripseek-linux` and optionally uploads artifacts |
+| `release.yml` | `v*` tag pushes and manual dispatch only | Validates version metadata (`scripts/version.py check`, plus `--release --tag "$GITHUB_REF_NAME"` on tags) and packaging manifests, calls `rust-build.yml` with artifact upload, and on `v*` tags publishes to `crates.io` (Trusted Publishing via OIDC or `CARGO_REGISTRY_TOKEN`, skipped if the version exists) and the Official MCP Registry via GitHub OIDC, then calls `release-publish.yml` and `winget.yml` |
+| `release-publish.yml` | Reusable (`workflow_call`) from `release.yml` | Downloads build artifacts, packages deterministic archives with `scripts/release_packaging.py pack`, generates `git-cliff` notes, creates the GitHub Release with raw and archived binaries, renders/validates Scoop/Homebrew/Winget manifests from archive hashes and URLs, commits `packaging/scoop/ripseek.json`, `packaging/homebrew/ripseek.rb`, and `packaging/winget/*.yaml` to `master` with `[skip ci]`, and syncs `Formula/ripseek.rb` to `vinit-s-shinde/homebrew-tap` when `TAP_GITHUB_TOKEN` or `GH_PAT` is configured (otherwise warns) |
+| `winget.yml` | Reusable (`workflow_call`) from `release.yml` and manual dispatch | Preflights `WINGET_TOKEN`, the upstream `microsoft/winget-pkgs` package directory, the `WINGET_FORK_USER` fork, and the published `ripseek.exe` asset; skips with warnings and a summary when any prerequisite is missing, and otherwise validates and submits the Winget update with `vedantmgoyal2009/winget-releaser@v2` |
+| `release-prep.yml` | Manual dispatch (`workflow_dispatch`) with target `version`, optional `date`, `title`, `description`, and `since_ref` | Runs `scripts/release_prep.py` to group Conventional Commits since the previous `v*` tag, updates release metadata/changelog/docs, validates with `scripts/version.py check --release --tag` and `scripts/release_packaging.py validate`, and pushes/opens or updates a `release-prep/vX.Y.Z` PR using `RELEASE_PREP_TOKEN` (fallback `github.token`) |
+| `packaging.yml` | Pushes/PRs to `master` touching `packaging/**`, packaging release-script files, or its own workflow; manual dispatch | Runs `scripts/release_packaging.py validate` (structural and cross-manifest version consistency) and the packaging unit tests |
+| `site.yml` | Pushes/PRs to `master` touching `site/**`, `Cargo.toml`, site-link script files, `lighthouserc.json`, or its own workflow; manual dispatch | Sets up Node from `site/.nvmrc`, runs `npm ci`, `npm run typecheck`, `npm run build`, and `scripts/check_site_links.py --dist site/dist`, uploads `site/dist`, and runs advisory `continue-on-error` Lighthouse CI (`lighthouserc.json`, warn-level assertions) |
+| `benchmark.yml` | Manual dispatch only (optional `baseline_ref`, concurrency-limited) | Sequential `max-parallel: 1` 3-OS release builds with Cargo cache, optional fanout baseline build from `baseline_ref` (default latest reachable `v*` tag, skipped when it points at `HEAD`), mixed-corpus harness, per-OS artifact upload, then a merge job that produces `BENCHMARKS.md` + `site/src/data/benchmarks.json`, uploads the report artifact, and auto-commits both |
+| `security.yml` | Pushes to `master`, `v*` tags, pull requests, weekly schedule (Monday 06:00 UTC), manual dispatch; site-only, README, `CHANGELOG.md`, `BENCHMARKS.md`, `bench-results/**`, and `netlify.toml` changes are ignored | `cargo audit` dependency audit and a static security scan: version metadata validation (`--release --tag` on tags), `cargo fmt --check`, strict Clippy, no `build.rs`, banned network/HTTP crates, no network APIs or `include_bytes!` in `src/`, `Command::new` only in `src/index/impact.rs`, `src/tools/err.rs`, `src/tools/git.rs`, and `src/tools/hooks.rs`, `tokio` restricted to `src/mcp/`, `unsafe` allowlist (including reviewed `rkyv::access_unchecked` in `src/index/store.rs`), secret patterns, and Trojan Source characters |
+| `triage.yml` | `issues` opened or reopened | Mints a GitHub App token from `APP_ID`/`APP_PRIVATE_KEY` and uses `actions/github-script@v7` to classify, label, and set the native GitHub Issue Type without posting comments |
+| `stale.yml` | Weekly schedule (Monday 05:00 UTC) and manual dispatch | Marks inactive issues/PRs stale and closes them after the grace period, exempting pinned/security/roadmap/work-in-progress labels |
+| `welcome.yml` | `issues` and `pull_request_target` opened events | Posts first-interaction guidance for new contributors with local check commands and safe bug-report tips |
 
 ## Coding rules and security expectations
 
@@ -174,7 +197,7 @@ If a page documents release facts, update `site/src/data/releases.ts` rather tha
 - **Keep the hot path byte-oriented:** compile regexes as `regex::bytes`, use `memchr`/`memmem` for literals, reuse per-worker scratch buffers, avoid per-line `String` allocations in count/list modes, and preserve per-file atomic output.
 - **Respect output contracts:** stdout carries only data (lines, paths, diffs, JSONL). Diagnostics, warnings, stats, and edit syntax warnings go to stderr. Preserve exit-code semantics: completed searches exit `0` even with zero matches; validation/runtime errors exit `2`; `err` returns the child's status. MCP handlers capture diagnostics into tool output instead of writing process stdout/stderr, which carry JSON-RPC.
 - **No configuration, network, or background state:** keep `ripseek` deterministic and offline. New dependencies must be justified for size, build cost, and security; banned network/HTTP crates are enforced in CI, and `tokio`/`rmcp` are limited to the local `stdio` MCP transport under `src/mcp/`.
-- **Security-sensitive code:** `Command::new` belongs only in `src/tools/err.rs`, `src/tools/git.rs`, and `src/tools/hooks.rs`; avoid adding `unsafe`, `include_bytes!`, or network APIs. The existing `unsafe` allowlist (memory mapping, reviewed `rkyv::access_unchecked` in `src/index/store.rs`, and the outline regex literal) is checked by `security.yml`; changing it requires explicit security review. Never add a root `build.rs`.
+- **Security-sensitive code:** `Command::new` belongs only in `src/index/impact.rs`, `src/tools/err.rs`, `src/tools/git.rs`, and `src/tools/hooks.rs`; avoid adding `unsafe`, `include_bytes!`, or network APIs. The existing `unsafe` allowlist (memory mapping, reviewed `rkyv::access_unchecked` in `src/index/store.rs`, and the outline regex literal) is checked by `security.yml`; changing it requires explicit security review. Never add a root `build.rs`.
 - **Cross-platform correctness:** handle Windows paths, CRLF/LF line endings, case-insensitive directory skips where documented, and OS-specific `err` exit codes. Update docs examples for PowerShell, `cmd.exe`, and POSIX shells where relevant.
 - **Preserve bounded behavior:** `--max-results`, `--max-count`, `--max-tokens`, `--max-filesize`, map read caps, and the edit diff fallback protect memory and agent context. Features should not introduce unbounded buffering without a documented reason.
 - **Library and CLI parity:** the crate exposes `ripseek::execute`, `ripseek::run`, and public modules; keep `execute` returning the process exit code (needed for `err`) while `run` maps non-zero statuses to errors.
@@ -185,13 +208,15 @@ If a page documents release facts, update `site/src/data/releases.ts` rather tha
 - [ ] `cargo clippy --all-targets -- -D warnings` passes.
 - [ ] `cargo test` passes (add regression tests for fixes).
 - [ ] `cargo bench --no-run` passes if benches or dependencies changed.
-- [ ] Release build and mixed-corpus benchmark re-run if performance behavior or benchmark tooling changed; `BENCHMARKS.md`/site JSON regenerated only via `benchmark.py merge`.
+- [ ] `python -m unittest discover -s scripts/tests -v` passes when release automation changes.
+- [ ] `python scripts/version.py check` and `python scripts/release_packaging.py validate` pass when version metadata, manifests, or release scripts change.
+- [ ] Release build and mixed-corpus benchmark re-run if performance behavior or benchmark tooling changed; `BENCHMARKS.md`/site JSON regenerated only via `benchmark.py merge` (or `benchmark.yml`, optionally with `baseline_ref` for fanout comparisons).
 - [ ] Docs updated: CLI Reference for new/changed flags, relevant guides, sidebars in `site/astro.config.mjs`, and `README.md` where needed.
-- [ ] `npm run build` passes in `site/` when site/content/data changed (verify links and anchors).
+- [ ] `npm run build` and `python scripts/check_site_links.py --dist site/dist` pass when site/content/data changed (verify links, anchors, and no U+FFFD replacement characters).
 - [ ] Security reviewed: no new network/config/build-script code, no unapproved `unsafe` or child-process sites, new crates pass `cargo audit`.
 - [ ] Cross-platform impact considered and noted in the PR description.
-- [ ] No generated/ignored artifacts (`target/`, `site/dist/`, `site/node_modules/`, `bench-results/`) committed.
+- [ ] No generated/ignored artifacts (`target/`, `site/dist/`, `site/node_modules/`, `bench-results/`, `__pycache__/`) committed.
 
 ## License
 
-`ripseek` is licensed under the [Apache License, Version 2.0](https://github.com/vinit-s-shinde/ripseek/blob/main/LICENSE). Contributions are accepted under the same license. For security reporting and the trust model, see [Security & Trust Model](/docs/security/).
+`ripseek` is licensed under the [Apache License, Version 2.0](https://github.com/vinit-s-shinde/ripseek/blob/master/LICENSE). Contributions are accepted under the same license. For security reporting and the trust model, see [Security & Trust Model](/docs/security/).

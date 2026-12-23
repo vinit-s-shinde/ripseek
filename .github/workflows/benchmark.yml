@@ -2,6 +2,11 @@ name: Cross-Platform Benchmarks
 
 on:
   workflow_dispatch:
+    inputs:
+      baseline_ref:
+        description: Optional git ref for the fanout baseline binary (default latest reachable v* tag)
+        required: false
+        type: string
 
 permissions:
   contents: read
@@ -17,6 +22,7 @@ jobs:
     timeout-minutes: 60
     strategy:
       fail-fast: false
+      max-parallel: 1
       matrix:
         include:
           - os: windows-latest
@@ -34,53 +40,96 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
+      - name: Resolve benchmark baseline ref
+        id: baseline
+        shell: bash
+        env:
+          BASELINE_REF_INPUT: ${{ inputs.baseline_ref }}
+        run: |
+          set -euo pipefail
+          ref="${BASELINE_REF_INPUT:-}"
+          if [[ -n "$ref" ]]; then
+            if ! git rev-parse --verify --quiet "${ref}^{commit}" >/dev/null; then
+              echo "::error::baseline_ref '${ref}' is not a valid git ref"
+              exit 1
+            fi
+          else
+            ref="$(git tag --merged HEAD --list 'v[0-9]*' --sort=-v:refname | head -n 1 || true)"
+          fi
+
+          if [[ -z "$ref" ]]; then
+            echo "::warning::No reachable v* tag found; running benchmark without a fanout baseline binary."
+            {
+              echo "enabled=false"
+              echo "ref="
+            } >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          baseline_commit="$(git rev-parse "${ref}^{commit}")"
+          head_commit="$(git rev-parse HEAD)"
+          echo "ref=${ref}" >> "$GITHUB_OUTPUT"
+          if [[ "$baseline_commit" == "$head_commit" ]]; then
+            echo "Baseline ref ${ref} points at HEAD; skipping baseline binary build."
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "Using baseline ref ${ref} (${baseline_commit})."
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Cache Cargo dependencies
-        uses: actions/cache@v6
+        uses: Swatinem/rust-cache@v2.9.3
         with:
-          path: |
-            ~/.cargo/bin/
-            ~/.cargo/registry/index/
-            ~/.cargo/registry/cache/
-            ~/.cargo/git/db/
-            target/
-          key: ${{ runner.os }}-bench-${{ hashFiles('Cargo.toml') }}
+          cache-on-failure: true
 
       - name: Build release binary
         run: cargo build --release
 
-      - name: Build latest-release baseline binary (v1.1.1)
+      - name: Build fanout baseline binary
+        if: steps.baseline.outputs.enabled == 'true'
         shell: bash
+        env:
+          BASELINE_REF: ${{ steps.baseline.outputs.ref }}
         run: |
-          rm -rf target/v111-src
-          git worktree add --detach target/v111-src v1.1.1
-          cp Cargo.lock target/v111-src/Cargo.lock
+          set -euo pipefail
+          rm -rf target/baseline-src target/baseline-target
+          git worktree add --detach target/baseline-src "$BASELINE_REF"
+          cp Cargo.lock target/baseline-src/Cargo.lock
           cargo build --release \
-            --manifest-path target/v111-src/Cargo.toml \
-            --target-dir target/v111-target
+            --manifest-path target/baseline-src/Cargo.toml \
+            --target-dir target/baseline-target
 
       - name: Run cross-platform benchmark
         shell: bash
         env:
           BENCHMARK_RUN_URL: https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          BASELINE_ENABLED: ${{ steps.baseline.outputs.enabled }}
+          PYTHON_CMD: ${{ matrix.python }}
         run: |
-          baseline="target/v111-target/release/ripseek"
-          if [ "${RUNNER_OS}" = "Windows" ]; then
-            baseline="${baseline}.exe"
-          fi
-          ${{ matrix.python }} benches/benchmark.py run \
-            --binary "${{ matrix.binary }}" \
-            --fanout-baseline-binary "$baseline" \
-            --corpus-dir "${RUNNER_TEMP:-$PWD}/bench-corpus-mixed" \
-            --output-dir bench-results \
-            --runs 3 \
+          set -euo pipefail
+          args=(
+            run
+            --binary "${{ matrix.binary }}"
+            --corpus-dir "${RUNNER_TEMP:-$PWD}/bench-corpus-mixed"
+            --output-dir bench-results
+            --runs 3
             --startup-runs 10
+          )
+          if [[ "$BASELINE_ENABLED" == "true" ]]; then
+            baseline="target/baseline-target/release/ripseek"
+            if [[ "${RUNNER_OS}" == "Windows" ]]; then
+              baseline="${baseline}.exe"
+            fi
+            args+=(--fanout-baseline-binary "$baseline")
+          fi
+          "$PYTHON_CMD" benches/benchmark.py "${args[@]}"
 
       - name: Publish per-OS summary
         shell: bash
@@ -105,7 +154,7 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Download per-OS benchmark results
         uses: actions/download-artifact@v6

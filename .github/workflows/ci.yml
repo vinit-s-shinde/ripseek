@@ -1,0 +1,49 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+    paths-ignore:
+      - "site/**"
+      - "README.md"
+      - "CHANGELOG.md"
+      - "BENCHMARKS.md"
+      - "bench-results/**"
+      - "netlify.toml"
+  pull_request:
+    branches: [master]
+    paths-ignore:
+      - "site/**"
+      - "README.md"
+      - "CHANGELOG.md"
+      - "BENCHMARKS.md"
+      - "bench-results/**"
+      - "netlify.toml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rust:
+    name: Rust build & test
+    uses: ./.github/workflows/rust-build.yml
+    with:
+      upload-artifacts: false
+
+  scripts:
+    name: Release scripts & metadata
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Run release script tests
+        run: python3 -m unittest discover -s scripts/tests -v
+
+      - name: Validate version metadata
+        run: python3 scripts/version.py check

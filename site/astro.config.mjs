@@ -92,7 +92,7 @@ export default defineConfig({
 				maxHeadingLevel: 3,
 			},
 			editLink: {
-				baseUrl: 'https://github.com/vinit-s-shinde/ripseek/edit/main/site/',
+				baseUrl: 'https://github.com/vinit-s-shinde/ripseek/edit/master/site/',
 			},
 			lastUpdated: true,
 			sidebar: [

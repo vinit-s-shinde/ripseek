@@ -1,0 +1,132 @@
+name: Publish Winget Manifest
+
+on:
+  workflow_call:
+    inputs:
+      tag:
+        description: Release tag (for example v1.2.2)
+        required: true
+        type: string
+      version:
+        description: Release version without a v prefix
+        required: false
+        type: string
+        default: ""
+    secrets:
+      WINGET_TOKEN:
+        required: false
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag (defaults to the latest reachable v* tag)
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    name: Validate and publish Winget manifest
+    runs-on: ubuntu-latest
+    env:
+      WINGET_TOKEN: ${{ secrets.WINGET_TOKEN }}
+      WINGET_FORK_USER: ${{ vars.WINGET_FORK_USER || github.repository_owner }}
+      INPUT_TAG: ${{ inputs.tag }}
+      INPUT_VERSION: ${{ inputs.version }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          ref: master
+          fetch-depth: 0
+
+      - name: Preflight Winget publishing prerequisites
+        id: preflight
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="${INPUT_TAG:-}"
+          if [[ -z "$tag" ]]; then
+            tag="$(git describe --tags --abbrev=0 --match 'v[0-9]*' 2>/dev/null || true)"
+          fi
+          version="${INPUT_VERSION:-}"
+          if [[ -n "$tag" && -z "$version" ]]; then
+            version="${tag#v}"
+          fi
+          if [[ -z "$tag" || -z "$version" ]]; then
+            echo "::warning::Winget publish skipped: no release tag/version resolved."
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "fork_user=${WINGET_FORK_USER}" >> "$GITHUB_OUTPUT"
+
+          missing=()
+          if [[ -z "${WINGET_TOKEN:-}" ]]; then
+            missing+=("WINGET_TOKEN secret is not configured")
+          fi
+
+          upstream_status="$(curl --silent --show-error --location --output /dev/null --write-out '%{http_code}' \
+            -H 'User-Agent: ripseek-release-workflow (https://github.com/vinit-s-shinde/ripseek)' \
+            "https://api.github.com/repos/microsoft/winget-pkgs/contents/manifests/v/VinitShinde/ripseek")"
+          if [[ "$upstream_status" != "200" ]]; then
+            missing+=("upstream package directory manifests/v/VinitShinde/ripseek is not present in microsoft/winget-pkgs (HTTP ${upstream_status})")
+          fi
+
+          if [[ -n "${WINGET_FORK_USER:-}" ]]; then
+            fork_status="$(curl --silent --show-error --location --output /dev/null --write-out '%{http_code}' \
+              -H 'User-Agent: ripseek-release-workflow (https://github.com/vinit-s-shinde/ripseek)' \
+              "https://api.github.com/repos/${WINGET_FORK_USER}/winget-pkgs")"
+            if [[ "$fork_status" != "200" ]]; then
+              missing+=("fork ${WINGET_FORK_USER}/winget-pkgs is not accessible (HTTP ${fork_status})")
+            fi
+          else
+            missing+=("WINGET_FORK_USER is empty")
+          fi
+
+          asset_status="$(curl --silent --show-error --location --head --output /dev/null --write-out '%{http_code}' \
+            -H 'User-Agent: ripseek-release-workflow (https://github.com/vinit-s-shinde/ripseek)' \
+            "https://github.com/vinit-s-shinde/ripseek/releases/download/${tag}/ripseek.exe")"
+          if [[ "$asset_status" != "200" && "$asset_status" != "206" ]]; then
+            missing+=("release asset ${tag}/ripseek.exe is not available (HTTP ${asset_status})")
+          fi
+
+          if (( ${#missing[@]} > 0 )); then
+            {
+              echo "## Winget publish skipped"
+              echo ""
+              for item in "${missing[@]}"; do
+                echo "- ${item}"
+              done
+            } >> "$GITHUB_STEP_SUMMARY"
+            for item in "${missing[@]}"; do
+              echo "::warning::Winget publish skipped: ${item}"
+            done
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "ready=true" >> "$GITHUB_OUTPUT"
+
+      - name: Validate Winget manifests
+        if: steps.preflight.outputs.ready == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/release_packaging.py validate \
+            --winget-dir packaging/winget \
+            --version "${{ steps.preflight.outputs.version }}"
+
+      - name: Submit Winget manifest update
+        if: steps.preflight.outputs.ready == 'true'
+        uses: vedantmgoyal2009/winget-releaser@v2
+        with:
+          identifier: VinitShinde.ripseek
+          version: ${{ steps.preflight.outputs.version }}
+          release-tag: ${{ steps.preflight.outputs.tag }}
+          release-repository: ${{ github.repository }}
+          installers-regex: '^ripseek\.exe$'
+          max-versions-to-keep: 5
+          fork-user: ${{ steps.preflight.outputs.fork_user }}
+          token: ${{ env.WINGET_TOKEN }}

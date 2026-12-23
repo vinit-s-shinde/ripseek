@@ -259,7 +259,7 @@ Use `--json` for `search`, `map`, `sym`, `read`, `blame`, `index`, `impact`, `pa
 
 ### Why do the benchmarks only show Windows numbers?
 
-The current mixed-corpus run was measured locally on Windows. The repository includes a manual cross-platform benchmark workflow that runs one OS at a time on `windows-latest`, `macos-latest`, and `ubuntu-latest` and auto-commits the merged report and site data; macOS and Linux stay explicitly marked as pending until that workflow runs. See [Benchmarks](/benchmarks/) and [Project Status & Roadmap](/docs/status/).
+The current mixed-corpus run was measured locally on Windows. The repository includes a manual cross-platform benchmark workflow (`workflow_dispatch`, optional `baseline_ref`) that runs one OS at a time on `windows-latest`, `macos-latest`, and `ubuntu-latest` with Cargo caching and auto-commits the merged report and site data; macOS and Linux stay explicitly marked as pending until that workflow runs. See [Benchmarks](/benchmarks/) and [Project Status & Roadmap](/docs/status/).
 
 ### Why are there two sets of benchmark numbers?
 
@@ -267,7 +267,7 @@ The mixed-corpus (`mixed-heavy-v1`) tables use the current 1,931-file / 66.7 MB 
 
 ### How do I reproduce the benchmarks?
 
-Build a release binary, run `python benches/benchmark.py run --binary target/release/ripseek` (use `python3` where needed), then `python benches/benchmark.py merge --input-dir bench-results`. You can also manually dispatch `.github/workflows/benchmark.yml`, which runs the same harness on all three operating systems and auto-commits the merged outputs. See [Contributing & Development](/docs/contributing/) for the full workflow.
+Build a release binary, run `python benches/benchmark.py run --binary target/release/ripseek` (use `python3` where needed), then `python benches/benchmark.py merge --input-dir bench-results`. You can also manually dispatch `.github/workflows/benchmark.yml` (optionally supplying `baseline_ref` for the fanout baseline build, defaulting to the latest reachable `v*` tag), which runs the same harness sequentially on all three operating systems and auto-commits the merged outputs. See [Contributing & Development](/docs/contributing/) for the full workflow.
 
 ### Why do OS built-ins look slower on the search table?
 

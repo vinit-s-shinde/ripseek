@@ -173,7 +173,7 @@ Read-only compact git blame wrapper for a file or 1-indexed inclusive `:LINE` / 
 | Condense compiler/test output | `err -- <command>` | Actionable anchors + context, exit-code passthrough. |
 | Review uncommitted changes | `diff [--staged] [--stat]` | Changed lines only, compact headers. |
 | See who last touched a line range | `blame <PATH>[:START-END]` | Timezone-adjusted dates, optional JSONL. |
-| Assess blast radius before editing | `impact <SYMBOL>` | Requires `.ripseek/index.bin`; see <a href="/docs/commands/index/">index, impact & pack</a>. |
+| Assess blast radius before editing | `impact <SYMBOL>` | Requires `.ripseek/index.bin`; see <a href="/docs/commands/">index, impact & pack</a>. |
 | Apply validated edits then verify | `edit` → `err -- cargo test` | See <a href="/docs/commands/edit/">edit & undo</a>. |
 
 
@@ -183,6 +183,6 @@ Read-only compact git blame wrapper for a file or 1-indexed inclusive `:LINE` / 
 
 - [search](/docs/commands/search/) — locate failing code before wrapping the build in `err`
 - [edit & undo](/docs/commands/edit/) — apply edits, then verify with `err`
-- [index, impact & pack](/docs/commands/index/) — blast radius for symbols
+- [index, impact & pack](/docs/commands/) — blast radius for symbols
 - [memory, setup & report](/docs/commands/memory-setup-report/) — scoped facts and redacted bug reports
 - [JSON Output & Tooling Schemas](/docs/json-schemas/) — blame JSONL field definitions

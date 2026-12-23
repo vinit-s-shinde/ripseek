@@ -1,6 +1,6 @@
 #!/bin/sh
 # ripseek installer for macOS and Linux
-# Usage: curl -fsSL https://raw.githubusercontent.com/vinit-s-shinde/ripseek/main/install.sh | sh
+# Usage: curl -fsSL https://raw.githubusercontent.com/vinit-s-shinde/ripseek/master/install.sh | sh
 
 set -eu
 

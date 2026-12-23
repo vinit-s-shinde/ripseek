@@ -1,0 +1,47 @@
+name: Stale Issues and Pull Requests
+
+on:
+  schedule:
+    # Weekly Monday 05:00 UTC
+    - cron: "0 5 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+  pull-requests: write
+
+jobs:
+  stale:
+    name: Mark and close stale items
+    runs-on: ubuntu-latest
+    steps:
+      - name: Stale issues and PRs
+        uses: actions/stale@v11.0.0
+        with:
+          stale-issue-message: >-
+            This issue has been marked stale because it has had no activity for
+            60 days. Comment or remove the stale label to keep it open; it will
+            be closed after another 14 days without activity.
+          close-issue-message: >-
+            This issue was closed because it remained stale for 14 days after
+            being marked stale. Feel free to reopen or open a new issue with
+            updated details if it is still relevant.
+          stale-pr-message: >-
+            This pull request has been marked stale because it has had no
+            activity for 45 days. Rebase, comment, or push an update to keep it
+            open; it will be closed after another 14 days without activity.
+          close-pr-message: >-
+            This pull request was closed because it remained stale for 14 days
+            after being marked stale. Feel free to reopen it once it is ready
+            for review.
+          days-before-issue-stale: 60
+          days-before-issue-close: 14
+          days-before-pr-stale: 45
+          days-before-pr-close: 14
+          stale-issue-label: stale
+          stale-pr-label: stale
+          exempt-issue-labels: pinned,security,roadmap
+          exempt-pr-labels: pinned,security,work-in-progress
+          remove-stale-when-updated: true
+          operations-per-run: 100

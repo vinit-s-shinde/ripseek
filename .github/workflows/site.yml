@@ -1,0 +1,91 @@
+name: Site CI
+
+on:
+  push:
+    branches: [master]
+    paths:
+      - "site/**"
+      - "Cargo.toml"
+      - "scripts/check_site_links.py"
+      - "scripts/release_tools/common.py"
+      - "scripts/release_tools/site_links.py"
+      - "lighthouserc.json"
+      - ".github/workflows/site.yml"
+  pull_request:
+    branches: [master]
+    paths:
+      - "site/**"
+      - "Cargo.toml"
+      - "scripts/check_site_links.py"
+      - "scripts/release_tools/common.py"
+      - "scripts/release_tools/site_links.py"
+      - "lighthouserc.json"
+      - ".github/workflows/site.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: site-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Typecheck, build, and link checks
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version-file: site/.nvmrc
+          cache: npm
+          cache-dependency-path: site/package-lock.json
+
+      - name: Install dependencies
+        working-directory: site
+        run: npm ci
+
+      - name: Typecheck
+        working-directory: site
+        run: npm run typecheck
+
+      - name: Build site
+        working-directory: site
+        run: npm run build
+
+      - name: Check internal links and anchors
+        run: python3 scripts/check_site_links.py --dist site/dist
+
+      - name: Upload built site
+        uses: actions/upload-artifact@v6
+        with:
+          name: site-dist
+          path: site/dist
+          retention-days: 1
+          if-no-files-found: error
+
+  lighthouse:
+    name: Lighthouse CI (advisory)
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Download built site
+        uses: actions/download-artifact@v6
+        with:
+          name: site-dist
+          path: site/dist
+
+      - name: Run Lighthouse CI
+        uses: treosh/lighthouse-ci-action@v13
+        continue-on-error: true
+        with:
+          configPath: ./lighthouserc.json
+          uploadArtifacts: true
+          temporaryPublicStorage: true

@@ -15,7 +15,7 @@ description: Why ripseek is safe to put in agent loops and CI — offline by des
 | Read-only commands | `search`, `map`, and read-only helpers never modify target files | Files are opened for reading only; content search and `map` skip binary/invalid files where required |
 | State-writing helpers | Only `read --session`/`--delta`, `memory add`, `edit`, `undo`, `index`, and `setup` write state | Session JSON, `.ripseek/facts.json`, undo checkpoints, and `.ripseek/index.bin` are written by their explicit workflows; `edit` validates the entire batch before staging or renaming |
 | MCP server | Single-root `stdio`, confined paths, no stdout/stderr pollution | `--root` is canonicalized; tool paths are normalized and checked via the filesystem (including symlink/nearest-ancestor escapes); expected misses are MCP tool errors; handlers capture warnings/facts/stats |
-| Child processes | Only allowlisted sites spawn processes | `Command::new` is restricted to `src/tools/err.rs` (explicit command after `--`), `src/tools/git.rs` (`git diff`/`git blame`), and `src/tools/hooks.rs` (opt-in `.ripseek/hooks.json`) |
+| Child processes | Only allowlisted sites spawn processes | `Command::new` is restricted to `src/index/impact.rs` (linked Rust test runner for `ripseek test`), `src/tools/err.rs` (explicit command after `--`), `src/tools/git.rs` (`git diff`/`git blame`), and `src/tools/hooks.rs` (opt-in `.ripseek/hooks.json`) |
 | Build scripts | No `build.rs` | Enforced by the repository security scan |
 | `unsafe` code | Minimal, reviewed allowlist | Only memory-map calls in `searcher.rs`/`read.rs`/`index/store.rs`, reviewed `rkyv::access_unchecked` in `index/store.rs` after full load-time validation, and the generated outline regex literal in `matcher.rs` |
 | Diagnostics | stdout is data; diagnostics go to stderr (or captured in MCP tool output) | Errors, warnings, `--stats`, and `edit` syntax warnings never mix into stdout; MCP handlers return them as tool text |
@@ -87,14 +87,18 @@ These are output and memory-safety bounds, not a full sandbox. `--hidden`, `--no
 
 ## Supply-chain and CI checks
 
-Two workflows guard the repository:
+Workflows under `.github/workflows/` guard the repository:
 
-- **`.github/workflows/security.yml`** runs on code/workflow pushes and pull requests (site-only, README, `BENCHMARKS.md`, `bench-results/`, and `netlify.toml` changes are ignored), version tags, weekly on Monday at 06:00 UTC, and on manual dispatch:
+- **`ci.yml`** runs on pushes and pull requests to `master` (site-only, README, `CHANGELOG.md`, `BENCHMARKS.md`, benchmark-output-only, and `netlify.toml` changes are ignored) and on manual dispatch. It calls reusable **`rust-build.yml`** for `cargo test --all-features` and release builds on Windows, macOS Apple Silicon, and Linux with Cargo caching, and separately runs the Python release-script unit tests (`python3 -m unittest discover -s scripts/tests -v`) and `python3 scripts/version.py check`.
+- **`packaging.yml`** runs `scripts/release_packaging.py validate` (structural checks and cross-manifest version consistency for Scoop, Homebrew, and Winget) plus the packaging unit tests.
+- **`site.yml`** typechecks and builds the Astro site from the Node version pinned in `site/.nvmrc`, runs `scripts/check_site_links.py --dist site/dist` to verify internal links/anchors and reject U+FFFD replacement characters, uploads `site/dist`, and runs advisory non-blocking Lighthouse CI (`continue-on-error`, warn-level assertions in `lighthouserc.json`).
+- **`security.yml`** runs on pushes to `master`, `v*` tags, pull requests, weekly on Monday at 06:00 UTC, and on manual dispatch (site-only, README, `CHANGELOG.md`, `BENCHMARKS.md`, `bench-results/`, and `netlify.toml` changes are ignored):
   - **`dependency-audit`** regenerates the lockfile and runs `cargo audit` against the RustSec advisory database.
-  - **`static-security-scan`** runs `cargo clippy --all-targets -- -D warnings` and a static Python scan over `src`, `tests`, `benches`, and `.github`.
-- **`.github/workflows/release.yml`** runs the test suite and release build on `windows-latest` and `macos-latest` for code/workflow pushes and pull requests (same path ignores) and on manual dispatch, uploads artifacts, and attaches binaries to GitHub Releases on `v*` tags.
-
-`.github/workflows/benchmark.yml` is manual-only, runs one OS at a time on fresh runners, and auto-commits only `BENCHMARKS.md` and `site/src/data/benchmarks.json` using `GITHUB_TOKEN`; that push does not trigger `release.yml` or `security.yml`.
+  - **`static-security-scan`** validates version metadata (`scripts/version.py check`, plus `--release --tag` on tags), runs `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings`, and runs a static Python scan over `src`, `tests`, `benches`, and `.github`.
+- **`release.yml`** is tag-only (`v*`) plus manual dispatch. It validates version metadata and packaging manifests, calls `rust-build.yml`, publishes to `crates.io` and the Official MCP Registry on tags (idempotently skipping versions that already exist), and calls reusable **`release-publish.yml`** to create the GitHub Release with raw and archived binaries, generate `git-cliff` notes, render/validate/commit `packaging/scoop/ripseek.json`, `packaging/homebrew/ripseek.rb`, and `packaging/winget/*.yaml` to `master`, and sync the Homebrew tap when `TAP_GITHUB_TOKEN` or `GH_PAT` is configured. **`winget.yml`** runs afterward, preflights `WINGET_TOKEN`, the upstream `microsoft/winget-pkgs` package directory, the configured fork, and the published `ripseek.exe` asset, and skips with warnings instead of failing when prerequisites are missing.
+- **`release-prep.yml`** (manual dispatch) runs `scripts/release_prep.py` to group Conventional Commits and update release metadata/docs/changelog, validates the prepared metadata and manifests, and opens or updates a reviewable `release-prep/vX.Y.Z` PR using `RELEASE_PREP_TOKEN` (fallback `github.token`).
+- **`.github/workflows/benchmark.yml`** is manual-only, runs one OS at a time on fresh runners with Cargo caching and an optional fanout `baseline_ref`, and its merge job auto-commits only `BENCHMARKS.md` and `site/src/data/benchmarks.json` using `GITHUB_TOKEN`; that push is ignored by CI/security and does not re-run Rust builds or scans.
+- **`triage.yml`**, **`stale.yml`**, and **`welcome.yml`** handle GitHub App–based issue triage (labels and native Issue Type via `APP_ID`/`APP_PRIVATE_KEY`), stale issue/PR housekeeping, and first-contributor guidance, and **`.github/dependabot.yml`** checks GitHub Actions, Cargo, and npm dependencies weekly.
 
 The static scan checks for:
 
@@ -102,7 +106,7 @@ The static scan checks for:
 - No banned network/HTTP crates in `Cargo.toml`: `reqwest`, `ureq`, `hyper`, `curl`, `socket2`, `winhttp`, `openssl`.
 - `tokio` usage is restricted to `src/mcp/` (the scan rejects `tokio::`/`use tokio` outside that module); `rmcp` features are minimal (`base64`, `macros`, `server`, `transport-io`).
 - No Trojan Source bidirectional control characters and no accidental hardcoded secret patterns.
-- In `src/`: no network APIs (`std::net`, `TcpStream`, `TcpListener`, `UdpSocket`), no `include_bytes!`, and `Command::new` only in `src/tools/err.rs`, `src/tools/git.rs`, and `src/tools/hooks.rs`.
+- In `src/`: no network APIs (`std::net`, `TcpStream`, `TcpListener`, `UdpSocket`), no `include_bytes!`, and `Command::new` only in `src/index/impact.rs` (linked test runner for `ripseek test`), `src/tools/err.rs`, `src/tools/git.rs`, and `src/tools/hooks.rs`.
 - `unsafe` usages are limited to the reviewed allowlist (`MmapOptions::new().map` in `src/search/searcher.rs`, `src/tools/read.rs`, and `src/index/store.rs`; `rkyv::access_unchecked` in `src/index/store.rs` after full header/checksum/`bytecheck`/semantic validation; and the `OUTLINE_PATTERN` regex literal in `src/search/matcher.rs`); comments are ignored.
 
 ## Hardening checklist for agents and CI

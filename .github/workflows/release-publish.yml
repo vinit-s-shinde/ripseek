@@ -1,0 +1,160 @@
+name: Publish GitHub Release and Packaging Manifests
+
+on:
+  workflow_call:
+    inputs:
+      tag:
+        description: Release tag to publish (for example v1.2.2)
+        required: true
+        type: string
+      version:
+        description: Release version without a v prefix
+        required: true
+        type: string
+    secrets:
+      TAP_GITHUB_TOKEN:
+        required: false
+      GH_PAT:
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    name: Publish GitHub Release and packaging manifests
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      TAP_TOKEN: ${{ secrets.TAP_GITHUB_TOKEN || secrets.GH_PAT }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Download release artifacts
+        uses: actions/download-artifact@v6
+        with:
+          path: artifacts
+
+      - name: Verify downloaded artifacts
+        shell: bash
+        run: |
+          set -euo pipefail
+          ls -l \
+            artifacts/ripseek-windows-x86_64/ripseek.exe \
+            artifacts/ripseek-macos/ripseek-macos \
+            artifacts/ripseek-linux/ripseek-linux
+
+      - name: Package release archives
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/release_packaging.py pack \
+            --windows-exe artifacts/ripseek-windows-x86_64/ripseek.exe \
+            --macos-arm64 artifacts/ripseek-macos/ripseek-macos \
+            --linux-x64 artifacts/ripseek-linux/ripseek-linux \
+            --out-dir dist \
+            --metadata dist/release-assets.json
+
+      - name: Generate release notes from Conventional Commits
+        uses: orhun/git-cliff-action@v4
+        with:
+          config: cliff.toml
+          args: --latest --strip header
+        env:
+          OUTPUT: RELEASE_NOTES.md
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag }}
+          name: ${{ inputs.tag }}
+          files: |
+            dist/ripseek.exe
+            dist/ripseek-macos
+            dist/ripseek-linux
+            dist/ripseek-windows-x86_64.zip
+            dist/ripseek-aarch64-apple-darwin.tar.gz
+            dist/ripseek-x86_64-unknown-linux-gnu.tar.gz
+          body_path: RELEASE_NOTES.md
+          fail_on_unmatched_files: true
+
+      - name: Render and validate Scoop, Homebrew, and Winget manifests
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="${{ inputs.version }}"
+          run="${RUNNER_TEMP}/ripseek-manifests"
+          rm -rf "$run"
+          mkdir -p "$run/winget"
+          python3 scripts/release_packaging.py render \
+            --version "${VERSION}" \
+            --metadata dist/release-assets.json \
+            --scoop "$run/ripseek.json" \
+            --homebrew "$run/ripseek.rb" \
+            --winget-dir "$run/winget"
+          python3 scripts/release_packaging.py validate \
+            --version "${VERSION}" \
+            --metadata dist/release-assets.json \
+            --scoop "$run/ripseek.json" \
+            --homebrew "$run/ripseek.rb" \
+            --winget-dir "$run/winget"
+
+      - name: Commit packaging manifests to master
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="${{ inputs.version }}"
+          run="${RUNNER_TEMP}/ripseek-manifests"
+          git fetch origin master
+          git checkout -B master FETCH_HEAD
+          mkdir -p packaging/scoop packaging/homebrew packaging/winget
+          cp "$run/ripseek.json" packaging/scoop/ripseek.json
+          cp "$run/ripseek.rb" packaging/homebrew/ripseek.rb
+          cp "$run/winget/"*.yaml packaging/winget/
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add packaging/scoop/ripseek.json packaging/homebrew/ripseek.rb packaging/winget/
+          if git diff --cached --quiet; then
+            echo "Packaging manifests are already up to date."
+          else
+            git commit -m "chore(release): update Scoop, Homebrew, and Winget manifests for v${VERSION} [skip ci]"
+            git push origin HEAD:master
+          fi
+
+      - name: Check out Homebrew tap
+        if: env.TAP_TOKEN != ''
+        uses: actions/checkout@v7
+        with:
+          repository: vinit-s-shinde/homebrew-tap
+          token: ${{ env.TAP_TOKEN }}
+          path: homebrew-tap
+
+      - name: Update Homebrew tap formula
+        if: env.TAP_TOKEN != ''
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="${{ inputs.version }}"
+          run="${RUNNER_TEMP}/ripseek-manifests"
+          mkdir -p homebrew-tap/Formula
+          cp "$run/ripseek.rb" homebrew-tap/Formula/ripseek.rb
+          cd homebrew-tap
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Formula/ripseek.rb
+          if git diff --cached --quiet; then
+            echo "Homebrew tap formula is already up to date."
+          else
+            git commit -m "chore: update ripseek to v${VERSION}"
+            git push origin HEAD
+          fi
+
+      - name: Warn when Homebrew tap token is missing
+        if: env.TAP_TOKEN == ''
+        shell: bash
+        run: |
+          echo "::warning::Homebrew tap was not updated because TAP_GITHUB_TOKEN (or GH_PAT) is not configured."

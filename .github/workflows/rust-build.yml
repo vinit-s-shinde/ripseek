@@ -1,0 +1,68 @@
+name: Rust Build & Test
+
+on:
+  workflow_call:
+    inputs:
+      upload-artifacts:
+        description: Upload the built release binaries as workflow artifacts
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build (${{ matrix.label }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            label: windows
+            artifact_name: ripseek-windows-x86_64
+            binary_name: ripseek.exe
+            upload_path: target/release/ripseek.exe
+          - os: macos-latest
+            label: macos
+            artifact_name: ripseek-macos
+            binary_name: ripseek-macos
+            upload_path: target/release/ripseek-macos
+          - os: ubuntu-latest
+            label: linux
+            artifact_name: ripseek-linux
+            binary_name: ripseek-linux
+            upload_path: target/release/ripseek-linux
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2.9.3
+        with:
+          cache-on-failure: true
+
+      - name: Run tests
+        run: cargo test --all-features
+
+      - name: Build release binary
+        run: cargo build --release
+
+      - name: Prepare release binary name
+        if: runner.os != 'Windows'
+        shell: bash
+        run: cp target/release/ripseek "target/release/${{ matrix.binary_name }}"
+
+      - name: Upload release binary
+        if: inputs.upload-artifacts
+        uses: actions/upload-artifact@v6
+        with:
+          name: ${{ matrix.artifact_name }}
+          path: ${{ matrix.upload_path }}
+          if-no-files-found: error

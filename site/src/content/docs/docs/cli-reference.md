@@ -46,9 +46,9 @@ Search flags and subcommands cannot be combined. Use `--` before a literal subco
 | `ripseek memory` | — | [memory, setup & report](/docs/commands/memory-setup-report/) |
 | `ripseek setup` | — | [memory, setup & report](/docs/commands/memory-setup-report/) |
 | `ripseek report` | `feedback` | [memory, setup & report](/docs/commands/memory-setup-report/) |
-| `ripseek index [PATH]` | — | [index, impact & pack](/docs/commands/index/) |
-| `ripseek impact <SYMBOL>` | `graph`, `deps` | [index, impact & pack](/docs/commands/index/) |
-| `ripseek pack --query <TEXT>` | `budget` | [index, impact & pack](/docs/commands/index/) |
+| `ripseek index [PATH]` | — | [index, impact & pack](/docs/commands/) |
+| `ripseek impact <SYMBOL>` | `graph`, `deps` | [index, impact & pack](/docs/commands/) |
+| `ripseek pack --query <TEXT>` | `budget` | [index, impact & pack](/docs/commands/) |
 | `ripseek serve --mcp` | — | [serve --mcp](/docs/commands/mcp/) |
 
 `err` and `setup` are CLI-only and not exposed over MCP; all other commands above have an MCP tool equivalent.
@@ -150,7 +150,7 @@ Notable consequences:
 - [read](/docs/commands/read/) — line windows, `--session`/`--delta`, `@<short_hash>` stubs, facts
 - [edit & undo](/docs/commands/edit/) — atomic batch edits, `.ripseek/hooks.json`, undo checkpoints
 - [err, diff & blame](/docs/commands/err-and-git/) — error condensing, compact git views
-- [index, impact & pack](/docs/commands/index/) — `.ripseek/index.bin`, Heat Kernel, context packing
+- [index, impact & pack](/docs/commands/) — `.ripseek/index.bin`, Heat Kernel, context packing
 - [memory, setup & report](/docs/commands/memory-setup-report/) — scoped facts, agent setup, bug reports
 - [serve --mcp](/docs/commands/mcp/) — 13 MCP tools over stdio, warm index cache
 - [Workspace State (.ripseek/)](/docs/workspace-state/) — `.ripseek/` files and `.gitignore` guidance

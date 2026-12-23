@@ -2,7 +2,7 @@ name: Security & Supply-Chain Audit
 
 on:
   push:
-    branches: [main, master]
+    branches: [master]
     tags: ["v*"]
     paths-ignore:
       - "site/**"
@@ -12,7 +12,7 @@ on:
       - "bench-results/**"
       - "netlify.toml"
   pull_request:
-    branches: [main, master]
+    branches: [master]
     paths-ignore:
       - "site/**"
       - "README.md"
@@ -30,7 +30,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -58,7 +58,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Validate version metadata
         shell: bash
@@ -72,17 +72,15 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          components: clippy
+          components: rustfmt, clippy
 
       - name: Cache Cargo dependencies
-        uses: actions/cache@v6
+        uses: Swatinem/rust-cache@v2.9.3
         with:
-          path: |
-            ~/.cargo/registry/index/
-            ~/.cargo/registry/cache/
-            ~/.cargo/git/db/
-            target/
-          key: ${{ runner.os }}-sec-cargo-${{ hashFiles('**/Cargo.toml') }}
+          cache-on-failure: true
+
+      - name: Check formatting
+        run: cargo fmt --check
 
       - name: Run Clippy strict lints
         run: cargo clippy --all-targets -- -D warnings

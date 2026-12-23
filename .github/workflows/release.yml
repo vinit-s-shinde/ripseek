@@ -2,138 +2,50 @@ name: Build & Release
 
 on:
   push:
-    branches: [main, master]
     tags: ["v*"]
-    paths-ignore:
-      - "site/**"
-      - "README.md"
-      - "CHANGELOG.md"
-      - "BENCHMARKS.md"
-      - "bench-results/**"
-      - "netlify.toml"
-  pull_request:
-    branches: [main, master]
-    paths-ignore:
-      - "site/**"
-      - "README.md"
-      - "CHANGELOG.md"
-      - "BENCHMARKS.md"
-      - "bench-results/**"
-      - "netlify.toml"
   workflow_dispatch:
 
 permissions:
   contents: read
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   validate-version:
     runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Validate version metadata
+        id: version
         shell: bash
         run: |
+          set -euo pipefail
+          VERSION="$(python3 scripts/version.py show)"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
           if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
             python3 scripts/version.py check --release --tag "${GITHUB_REF_NAME}"
           else
             python3 scripts/version.py check
           fi
 
-  build-windows:
+      - name: Validate packaging manifests
+        run: python3 scripts/release_packaging.py validate
+
+  build:
     needs: validate-version
-    runs-on: windows-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v6
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache Cargo dependencies
-        uses: Swatinem/rust-cache@v2
-        with:
-          cache-on-failure: true
-
-      - name: Run tests
-        run: cargo test
-
-      - name: Build release binary
-        run: cargo build --release
-
-      - name: Upload ripseek.exe artifact
-        uses: actions/upload-artifact@v6
-        with:
-          name: ripseek-windows-x86_64
-          path: target/release/ripseek.exe
-          if-no-files-found: error
-
-  build-macos:
-    needs: validate-version
-    runs-on: macos-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v6
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache Cargo dependencies
-        uses: Swatinem/rust-cache@v2
-        with:
-          cache-on-failure: true
-
-      - name: Run tests
-        run: cargo test
-
-      - name: Build release binary
-        run: cargo build --release
-
-      - name: Rename macOS binary
-        run: cp target/release/ripseek target/release/ripseek-macos
-
-      - name: Upload macOS artifact
-        uses: actions/upload-artifact@v6
-        with:
-          name: ripseek-macos
-          path: target/release/ripseek-macos
-          if-no-files-found: error
-
-  build-linux:
-    needs: validate-version
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v6
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache Cargo dependencies
-        uses: Swatinem/rust-cache@v2
-        with:
-          cache-on-failure: true
-
-      - name: Run tests
-        run: cargo test
-
-      - name: Build release binary
-        run: cargo build --release
-
-      - name: Rename Linux binary
-        run: cp target/release/ripseek target/release/ripseek-linux
-
-      - name: Upload Linux artifact
-        uses: actions/upload-artifact@v6
-        with:
-          name: ripseek-linux
-          path: target/release/ripseek-linux
-          if-no-files-found: error
+    uses: ./.github/workflows/rust-build.yml
+    with:
+      upload-artifacts: true
 
   publish-crates:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [validate-version, build-windows, build-macos, build-linux]
+    needs: [validate-version, build]
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -142,7 +54,7 @@ jobs:
       CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -204,7 +116,7 @@ jobs:
       MCP_PUBLISHER_VERSION: v1.8.41
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Check MCP Registry
         id: registry_check
@@ -268,126 +180,22 @@ jobs:
             sleep 30
           done
 
-  release:
+  publish-release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [validate-version, publish-crates, publish-mcp]
-    runs-on: ubuntu-latest
+    needs: [validate-version, build, publish-crates, publish-mcp]
     permissions:
       contents: write
-    env:
-      TAP_TOKEN: ${{ secrets.TAP_GITHUB_TOKEN || secrets.GH_PAT }}
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v6
-        with:
-          fetch-depth: 0
+    uses: ./.github/workflows/release-publish.yml
+    with:
+      tag: ${{ github.ref_name }}
+      version: ${{ needs.validate-version.outputs.version }}
+    secrets: inherit
 
-      - name: Download release artifacts
-        uses: actions/download-artifact@v6
-        with:
-          path: artifacts
-
-      - name: Verify downloaded artifacts
-        shell: bash
-        run: |
-          set -euo pipefail
-          ls -l \
-            artifacts/ripseek-windows-x86_64/ripseek.exe \
-            artifacts/ripseek-macos/ripseek-macos \
-            artifacts/ripseek-linux/ripseek-linux
-
-      - name: Package release archives
-        shell: bash
-        run: |
-          set -euo pipefail
-          python3 scripts/release_packaging.py pack \
-            --windows-exe artifacts/ripseek-windows-x86_64/ripseek.exe \
-            --macos-arm64 artifacts/ripseek-macos/ripseek-macos \
-            --linux-x64 artifacts/ripseek-linux/ripseek-linux \
-            --out-dir dist \
-            --metadata dist/release-assets.json
-
-      - name: Generate release notes from Conventional Commits
-        uses: orhun/git-cliff-action@v4
-        with:
-          config: cliff.toml
-          args: --latest --strip header
-        env:
-          OUTPUT: RELEASE_NOTES.md
-
-      - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
-        with:
-          files: |
-            dist/ripseek.exe
-            dist/ripseek-macos
-            dist/ripseek-linux
-            dist/ripseek-windows-x86_64.zip
-            dist/ripseek-aarch64-apple-darwin.tar.gz
-            dist/ripseek-x86_64-unknown-linux-gnu.tar.gz
-          body_path: RELEASE_NOTES.md
-          fail_on_unmatched_files: true
-
-      - name: Render Scoop and Homebrew manifests
-        shell: bash
-        run: |
-          set -euo pipefail
-          VERSION="${GITHUB_REF_NAME#v}"
-          python3 scripts/release_packaging.py render \
-            --version "${VERSION}" \
-            --metadata dist/release-assets.json \
-            --scoop "${RUNNER_TEMP}/ripseek.json" \
-            --homebrew "${RUNNER_TEMP}/ripseek.rb"
-
-      - name: Commit packaging manifests to master
-        shell: bash
-        run: |
-          set -euo pipefail
-          VERSION="${GITHUB_REF_NAME#v}"
-          git fetch origin master
-          git checkout -B master FETCH_HEAD
-          mkdir -p packaging/scoop packaging/homebrew
-          cp "${RUNNER_TEMP}/ripseek.json" packaging/scoop/ripseek.json
-          cp "${RUNNER_TEMP}/ripseek.rb" packaging/homebrew/ripseek.rb
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add packaging/scoop/ripseek.json packaging/homebrew/ripseek.rb
-          if git diff --cached --quiet; then
-            echo "Packaging manifests are already up to date."
-          else
-            git commit -m "chore(release): update Scoop and Homebrew manifests for v${VERSION} [skip ci]"
-            git push origin HEAD:master
-          fi
-
-      - name: Check out Homebrew tap
-        if: env.TAP_TOKEN != ''
-        uses: actions/checkout@v6
-        with:
-          repository: vinit-s-shinde/homebrew-tap
-          token: ${{ env.TAP_TOKEN }}
-          path: homebrew-tap
-
-      - name: Update Homebrew tap formula
-        if: env.TAP_TOKEN != ''
-        shell: bash
-        run: |
-          set -euo pipefail
-          VERSION="${GITHUB_REF_NAME#v}"
-          mkdir -p homebrew-tap/Formula
-          cp "${RUNNER_TEMP}/ripseek.rb" homebrew-tap/Formula/ripseek.rb
-          cd homebrew-tap
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add Formula/ripseek.rb
-          if git diff --cached --quiet; then
-            echo "Homebrew tap formula is already up to date."
-          else
-            git commit -m "chore: update ripseek to v${VERSION}"
-            git push origin HEAD
-          fi
-
-      - name: Warn when Homebrew tap token is missing
-        if: env.TAP_TOKEN == ''
-        shell: bash
-        run: |
-          echo "::warning::Homebrew tap was not updated because TAP_GITHUB_TOKEN (or GH_PAT) is not configured."
+  publish-winget:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [validate-version, publish-release]
+    uses: ./.github/workflows/winget.yml
+    with:
+      tag: ${{ github.ref_name }}
+      version: ${{ needs.validate-version.outputs.version }}
+    secrets: inherit
