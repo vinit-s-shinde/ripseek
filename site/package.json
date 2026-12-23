@@ -13,7 +13,7 @@
 	"dependencies": {
 		"@astrojs/check": "0.9.12",
 		"@astrojs/mdx": "^8.1.6",
-		"@astrojs/sitemap": "3.7.6",
+		"@astrojs/sitemap": "3.7.8",
 		"@astrojs/starlight": "^0.43.1",
 		"@astrojs/tailwind": "^6.0.2",
 		"@biomejs/biome": "2.6.8",
