@@ -31,9 +31,6 @@ pkg-fmt = "bin"
 [package.metadata.binstall.overrides.x86_64-pc-windows-msvc]
 pkg-url = "https://github.com/vinit-s-shinde/ripseek/releases/download/v{ version }/ripseek.exe"
 
-[package.metadata.binstall.overrides.x86_64-apple-darwin]
-pkg-url = "https://github.com/vinit-s-shinde/ripseek/releases/download/v{ version }/ripseek-macos"
-
 [package.metadata.binstall.overrides.aarch64-apple-darwin]
 pkg-url = "https://github.com/vinit-s-shinde/ripseek/releases/download/v{ version }/ripseek-macos"
 
