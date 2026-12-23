@@ -14,6 +14,7 @@ permissions:
 jobs:
   welcome:
     name: Welcome first-time contributors
+    if: github.actor != 'dependabot[bot]'
     runs-on: ubuntu-latest
     steps:
       - name: Post first-interaction message

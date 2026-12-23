@@ -1,8 +1,9 @@
-use criterion::{black_box, criterion_group, criterion_main, Criterion};
+use criterion::{criterion_group, criterion_main, Criterion};
 use ripseek::matcher::{build_matcher, Matcher};
 use ripseek::searcher::{bench_scan_file, IoStrategy, SearchConfig, SearchMode};
 use std::fmt::Write as _;
 use std::fs;
+use std::hint::black_box;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
