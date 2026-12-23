@@ -61,7 +61,7 @@ jobs:
         run: python3 scripts/check_site_links.py --dist site/dist
 
       - name: Upload built site
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: site-dist
           path: site/dist
@@ -77,7 +77,7 @@ jobs:
         uses: actions/checkout@v7
 
       - name: Download built site
-        uses: actions/download-artifact@v6
+        uses: actions/download-artifact@v8
         with:
           name: site-dist
           path: site/dist

@@ -136,7 +136,7 @@ jobs:
         run: cat "bench-results/${{ matrix.label }}.md" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload per-OS benchmark results
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: benchmark-${{ matrix.label }}
           path: |
@@ -157,7 +157,7 @@ jobs:
         uses: actions/checkout@v7
 
       - name: Download per-OS benchmark results
-        uses: actions/download-artifact@v6
+        uses: actions/download-artifact@v8
         with:
           pattern: benchmark-*
           path: bench-results
@@ -174,7 +174,7 @@ jobs:
         run: cat BENCHMARKS.md >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload merged benchmark report
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: benchmark-report
           path: |
