@@ -47,7 +47,7 @@ The server advertises 13 typed tools. `err` and `setup` are **CLI-only** and not
 | `edit` | `operations` (`[{file, search, replace}]`), `no_hooks`, `rollback_on_hook_fail` | destructive |
 | `impact` | `symbol`, `file`, `depth`, `time`, `epsilon`, `json` | read-only |
 | `pack` | `query`, `max_tokens`, `json` | read-only |
-| `index` | `rebuild`, `stats`, `check`, `json` | non-destructive mutator |
+| `index` | `rebuild`, `stats`, `check`, `loc`, `loc_cached`, `loc_refresh`, `json` | non-destructive mutator |
 | `diff` | `path`, `staged`, `stat` | read-only |
 | `blame` | `target` (optional `:START-END`), `json` | read-only |
 | `memory` | `action` (`add`/`list`/`check`), `glob`, `fact`, `paths`, `json` | non-destructive mutator (`add` writes facts) |
@@ -59,6 +59,16 @@ The server advertises 13 typed tools. `err` and `setup` are **CLI-only** and not
 ## Warm lazy index cache & invalidation
 
 The first `impact` or `pack` call lazily loads and validates `.ripseek/index.bin` once and caches the read-only mapping (checked against file length and modification time). `sym`, `map`, `search --shape`, and `edit` also reuse that warm cache automatically when fresh (silently falling back to disk otherwise). The server **never builds the index implicitly**: a missing index returns a tool error with the `ripseek index` hint on `impact`/`pack`, and a corrupt index returns a rebuild hint. Call the `index` tool first to build or refresh it. `index` builds invalidate the warm cache before and after rebuilding.
+
+## Repository line counts with `index`
+
+| Arguments | Result |
+| --- | --- |
+| `{"loc":true}` | Scan the workspace and group counts by extension. |
+| `{"loc":true,"loc_refresh":true}` | Scan and save the summary to `.ripseek/loc-v1.json`. |
+| `{"loc":true,"loc_cached":true,"json":true}` | Read the last saved summary as JSON. |
+
+Add `json: true` to any of these calls for a single JSON record in the first content block. If the cached snapshot is unavailable, the tool returns live counts and a warning in a separate content block. LOC calls leave the warm graph mapping in place.
 
 ## Workspace path confinement
 

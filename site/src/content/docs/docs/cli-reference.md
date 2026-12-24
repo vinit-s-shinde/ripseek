@@ -11,7 +11,8 @@ This page is a quick-lookup summary. Detailed flag tables, recipes, examples, ed
 
 ```
 ripseek [OPTIONS] [PATTERN] [PATHS]...
-ripseek index [PATH] [--rebuild] [--stats] [--check] [--json]
+ripseek index [PATH] [--rebuild | --stats | --check | --loc [--loc-cached | --loc-refresh]] [--json]
+ripseek -c PATTERN [PATHS]... --loc [--json]
 ripseek impact <SYMBOL> [PATH] [--file <PATH>] [--depth N] [--time T] [--epsilon EPS] [--json]
 ripseek pack --query <TEXT> [PATH] [--max-tokens N] [--json]
 ripseek map [PATH] [--max-lines N] [--max-filesize SIZE] [--max-per-file N] [--json]

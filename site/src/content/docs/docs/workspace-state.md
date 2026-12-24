@@ -13,6 +13,7 @@ Optional repo-local state and configuration lives explicitly under `.ripseek/`. 
 | --- | --- | --- |
 | `.ripseek/index.bin` | `index` | Zero-copy `rkyv` + `memmap2` CSR call-graph index (used by `impact`/`pack` and reused automatically by `sym`/`map`/`search --shape`/`edit` when fresh). |
 | `.ripseek/index.stamp` / `.ripseek/index.meta` | `index` | Best-effort sidecars that skip re-hashing unchanged index payloads and enable metadata-first freshness checks. |
+| `.ripseek/loc-v1.json` | `index --loc --loc-refresh` or the MCP `index` LOC refresh | Per-extension line counts from the last explicit refresh, read by `--loc-cached` or `loc_cached`. |
 | `.ripseek/hooks.json` | you (hand-edited) | Opt-in pre/post edit quality hooks. |
 | `.ripseek/facts.json` | `memory add` | Scoped repository facts auto-attached to matching `read`/`edit` paths. |
 | `.ripseek/sessions/<ID>.json` | `read --session` / `--delta` | Read-hash and range coverage tracks for unchanged-stub deduplication. |

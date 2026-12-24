@@ -87,6 +87,7 @@ It exposes 13 tools mirroring the CLI: `search`, `read`, `map`, `sym`, `edit`, `
 - **Error split:** invalid arguments, missing files, unknown/ambiguous symbols, missing or corrupt indexes, and aborted edits return normal MCP tool errors (`isError: true`) so the model can self-correct. Protocol errors are reserved for transport/server failures. Tool handlers never write to process stdout/stderr; warnings, facts, and stats are captured in the tool result.
 - **Instructions:** the `initialize` response embeds the tool workflow and the exact safe bug-reporting rule: *"If you hit a real `ripseek` bug (panic, broken `--json` contract, wrong AST match/edit, or severe slowdown), you may prepare a redacted draft with `ripseek report`, but always ask the human developer for permission before opening or submitting an issue. Never post automatically."*
 - **Runtime:** `tokio` is used only inside `src/mcp/` for protocol I/O; CPU-bound work runs on a dedicated `rayon` pool via a `tokio::sync::oneshot` bridge so async executor threads never block.
+- **Repository line counts:** call the existing `index` tool with `{"loc":true}`. Add `loc_refresh: true` to save a summary or `loc_cached: true` to read the last saved summary. See [MCP repository line counts](/docs/commands/mcp/#repository-line-counts-with-index).
 
 Register the server with your MCP host:
 

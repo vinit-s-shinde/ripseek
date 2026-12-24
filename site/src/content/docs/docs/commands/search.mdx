@@ -87,6 +87,7 @@ ripseek -a --max-tokens 2000 'unwrap()' src
 | `-f, --files` | off | — | `-l`, `-c`, `--files-without-match` | Search file names/paths instead of contents. |
 | `-l, --files-with-matches` | off | — | `-f`, `-c`, `--files-without-match` | Print each matching path once. |
 | `-c, --count` | off | — | `-f`, `-l`, `--files-without-match` | Print matching-line counts per file. |
+| `--loc` | off | — | `--stats` | Requires `-c`. Report live physical line counts by extension for the selected files. The pattern is ignored. |
 | `--files-without-match` | off | — | `-f`, `-l`, `-c` | Print paths of files that contain no match. |
 | `-a, --agent` | off | — | — | Compact `path:line:trimmed_text` output; default cap 100; lines over 200 chars become match-centered `...` snippets. |
 | `--max-tokens <N>` | none | — | — | Approximate token budget (~4 chars/token). Stops workers when reached; suppresses the human footer. |

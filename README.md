@@ -479,7 +479,7 @@ The server advertises 13 tools. Each tool accepts one typed JSON object whose sc
 | `edit` | `ripseek edit` (`operations` array of `{file, search, replace}`, `no_hooks`, `rollback_on_hook_fail`) | destructive |
 | `impact` | `ripseek impact` (`symbol`, `file`, `depth`, `time`, `epsilon`, `json`) | read-only |
 | `pack` | `ripseek pack` (`query`, `max_tokens`, `json`) | read-only |
-| `index` | `ripseek index` (`rebuild`, `stats`, `check`, `json`) | non-read-only (builds the index) |
+| `index` | `ripseek index` (`rebuild`, `stats`, `check`, `loc`, `loc_cached`, `loc_refresh`, `json`) | non-read-only (can build the index or save a LOC snapshot) |
 | `diff` | `ripseek diff` (`path`, `staged`, `stat`) | read-only |
 | `blame` | `ripseek blame` (`target` with optional `:START-END`, `json`) | read-only |
 | `memory` | `ripseek memory` (`action`: `add`/`list`/`check`, `glob`, `fact`, `paths`, `json`) | non-read-only (writes facts on `add`) |
@@ -617,6 +617,26 @@ ripseek index . --stats --json
 ripseek index . --check --json
 # {"type":"index_check","status":"fresh","added":0,"modified":0,"removed":0,"files_total":2,"schema_version":1,"index_size":652,"message":null}
 ```
+
+### Repository line counts (`--loc`)
+
+```sh
+ripseek index . --loc
+ripseek -c '\S' . --loc --json
+```
+
+Both forms report files, code, blank, and total lines by case-insensitive extension, with a separate group for extensionless files. Code means any nonblank physical line, including comments. Empty files count as files, and files containing NUL bytes are skipped. The `-c` form uses the search scope and file filters while ignoring the pattern. `--json` emits a single record with `extensions` and `total` counts.
+
+By default, LOC reads live files because the index lacks blank counts and covers only files supported by the indexer. Live reporting needs no index and creates no `.ripseek/` state.
+
+```sh
+ripseek index . --loc --loc-refresh  # Scan and save the summary
+ripseek index . --loc --loc-cached   # Read the saved summary
+```
+
+The explicit refresh writes `.ripseek/loc-v1.json`. Cached reports reflect the last successful refresh and can include files that have since changed or been deleted. A missing or invalid snapshot triggers a live scan and a diagnostic. Ordinary indexing and `--stats` use the graph archive independently of the LOC snapshot.
+
+Over MCP, call the existing `index` tool with `{"loc":true}` for live counts. Add `"loc_refresh":true` to save the snapshot or `"loc_cached":true` to read it. With `"json":true`, the first content block contains the JSON report and any fallback warning appears in a separate content block.
 
 ### Blast-radius & contract analysis (`ripseek impact`)
 
@@ -768,7 +788,8 @@ ripseek -a -j 8 "needle" .
 
 ```text
 ripseek [OPTIONS] [PATTERN] [PATHS]...
-ripseek index [PATH] [--rebuild] [--stats] [--check] [--json]
+ripseek index [PATH] [--rebuild | --stats | --check | --loc [--loc-cached | --loc-refresh]] [--json]
+ripseek -c PATTERN [PATHS]... --loc [--json]
 ripseek impact <SYMBOL> [PATH] [--file <PATH>] [--depth N] [--time T] [--epsilon EPS] [--json]
 ripseek pack --query <TEXT> [PATH] [--max-tokens N] [--json]
 ripseek map [PATH] [--max-lines N] [--max-filesize SIZE] [--max-per-file N] [--json]
@@ -799,6 +820,7 @@ no-op because line numbers are always shown. `-A N` / `--after-context N` and
 | `-f, --files` | off | Search file names/paths instead of file contents. Conflicts with `-l`, `-c`, and `--files-without-match`. |
 | `-l, --files-with-matches` | off | Print each matching path once. Conflicts with `-f`, `-c`, and `--files-without-match`. |
 | `-c, --count` | off | Print matching-line counts per file. Conflicts with `-f`, `-l`, and `--files-without-match`. |
+| `--loc` | off | With `-c`, report live line counts by extension for the selected files and ignore the pattern. Conflicts with `--stats`. |
 | `--files-without-match` | off | Print paths of files with no match. Conflicts with `-f`, `-l`, and `-c`. |
 | `-a, --agent` | off | Compact `path:line:trimmed_text` output, no summary, default cap of 100. Lines over 200 characters are truncated around the match. |
 | `--max-tokens <N>` | none | Approximate token budget (~4 chars/token). Emits complete records only, stops workers when reached, and suppresses the human summary. |
@@ -891,6 +913,7 @@ Whitespace around the matched text is trimmed, there is no footer, and results a
 | `blame` | `path`, `line`, `sha`, `author`, `date`, `text` | `blame --json` |
 | `index` | `files_indexed`, `files_reused`, `files_removed`, `files_total`, `files_added`, `files_modified`, `symbols`, `imports`, `edges`, `index_size`, `elapsed_ms`, `schema_version`, `rebuilt`, `full_rebuild` | `index --json` |
 | `index_stats` | `files`, `symbols`, `imports`, `raw_calls`, `edges`, `schema_version`, `index_size` | `index --stats --json` |
+| `loc` | `extensions` (extension to counts), `total` (grand counts); each count has `files`, `code`, `blank`, `total` | `index --loc --json`, `-c PATTERN --loc --json` |
 | `index_check` | `status` (`fresh`/`stale`/`missing`/`corrupt`), `added`, `modified`, `removed`, `files_total`, `schema_version` (`null` when unreadable), `index_size`, `message` (`null` unless corrupt) | `index --check --json` |
 | `impact` | `target` (`id`, `name`, `kind`, `path`, `line`, `end_line`, `signature`, `public`), `direct_callers`, `transitive_callers`, `callees`, `transitive_callees` (`id`, `name`, `kind`, `path`, `line`, `end_line`, `distance`, `score`), `linked_tests` (`path`, `symbols`: `name`, `kind`, `line`, `distance`, `direct`), `contracts` (`kind`, `name`, `path`, `line`, `signature`), `diffusion` (`time`, `epsilon`, `iterations`, `visited`, `truncated`), `counts` | `impact --json` |
 | `pack` | `query`, `max_tokens`, `snippets` (`name`, `kind`, `path`, `start_line`, `end_line`, `mode`, `relevance`, `signature`, `body` for `full`, `tokens`), `stats` (`candidates`, `selected`, `dropped_boilerplate`, `duplicate_pairs`, `swaps`, `lexical_seeds`, `diffusion`: `iterations`, `visited`, `truncated`) | `pack --json` |
@@ -989,7 +1012,8 @@ Source is organized into `src/search/`, `src/ast/`, `src/index/`, `src/tools/`, 
 | `src/search/searcher.rs` | Byte-level scanning, mmap fast path, reusable per-worker buffers, outline filtering, binary/UTF-8 checks, context, caps, stats; shaped/grouped hit variants and group labels. |
 | `src/search/output.rs` | Human, `--agent`, and `--json` formatters, token budgets, agent truncation, shaped annotations/similar locations/group summaries, human summary, stderr stats. |
 | `src/ast/syntax.rs` | Shared tree-sitter grammar registry, parsing, `LineSpan`/`Signature`/`Symbol` helpers, cross-language symbol extraction and declaration body spans, enclosing-symbol lookup, exact-name symbol search, signature normalization (including Python import-name recovery for indexed outlines), error-line detection. |
-| `src/index/mod.rs` | `ripseek index` entrypoint, build/stats/check mode dispatch, human and single-record JSON renderers, exit-code handling. |
+| `src/index/mod.rs` | `ripseek index` entrypoint, build/stats/check/LOC dispatch, index renderers, exit-code handling. |
+| `src/loc.rs` | Parallel physical line counting, per-extension reports, and optional LOC snapshots shared by CLI and MCP. |
 | `src/index/schema.rs` | `rkyv` index schema (files, symbols, imports, raw call offsets/names, forward/reverse CSR arrays), owned/archived validation, bounded edge resolution (`callees`/`callers`, same-file preference, 32-definition fanout cap, import-scoped generic names, 128-target per-source cap), CSR rebuild helpers. |
 | `src/index/extract.rs` | Per-file tree-sitter extraction of retained declaration kinds, imports, and body call/reference identifiers across Rust/Java/Python/TypeScript/JavaScript, with 1-indexed inclusive spans and declaration traversal order preserved for indexed outlines. |
 | `src/index/build.rs` | Ignore-aware metadata-first walk with expanded hard-skip/2 MiB/binary checks, parallel rayon read/hash/extraction with per-worker parsers, `(size, mtime)` metadata cache reuse, deleted-file pruning, CSR rebuild, best-effort sidecars, freshness `--check`, and read-only `--stats`. |

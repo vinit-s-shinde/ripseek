@@ -103,6 +103,14 @@ Warnings (empty file, start beyond EOF, end clamped, malformed `facts.json`) go 
 - **Stats (`ripseek index --stats --json`):** `{"type":"index_stats","files","symbols","imports","raw_calls","edges","schema_version","index_size"}`
 - **Freshness check (`ripseek index --check --json`):** `{"type":"index_check","status":"fresh|stale|missing|corrupt","added","modified","removed","files_total","schema_version","index_size","message"}`
 
+## Repository line counts JSON (`--loc --json`)
+
+Both CLI forms and the MCP `index` tool with `loc: true, json: true` return the same object. `extensions` maps lowercase extensions to counts, using `(no extension)` for files without an extension. Each row and the grand `total` use `files`, `code`, `blank`, and `total` integer fields.
+
+```json
+{"type":"loc","extensions":{"rs":{"files":2,"code":9,"blank":3,"total":12}},"total":{"files":2,"code":9,"blank":3,"total":12}}
+```
+
 ## Impact JSON (`ripseek impact <SYMBOL> --json`)
 
 Single JSON object:

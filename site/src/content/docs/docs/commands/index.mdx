@@ -1,6 +1,6 @@
 ---
 title: index, impact & pack
-description: Build the `.ripseek/index.bin` call-graph index, analyze blast radius with `impact`/`graph`/`deps`, and pack token-budgeted context with `pack`/`budget`.
+description: Build the call-graph index, count repository lines by extension with `index --loc`, analyze blast radius with `impact`, and pack token-budgeted context with `pack`.
 ---
 
 import { Tabs, TabItem } from '@astrojs/starlight/components';
@@ -22,7 +22,7 @@ import { Tabs, TabItem } from '@astrojs/starlight/components';
 ### Syntax
 
 ```
-ripseek index [PATH] [--rebuild] [--stats] [--check] [--json]
+ripseek index [PATH] [--rebuild | --stats | --check | --loc [--loc-cached | --loc-refresh]] [--json]
 ```
 
 | Flag | Default | Aliases | Conflicts with | Description |
@@ -32,7 +32,20 @@ ripseek index [PATH] [--rebuild] [--stats] [--check] [--json]
 | `--stats` | off | — | `--check` | Inspect existing index counts, schema version, and size without rebuilding. |
 | `--check` | off | — | `--stats`, `--rebuild` | Check whether the existing index is fresh (exit `0`) or stale/missing/corrupt (exit `2`). |
 | `--json` | off | — | — | Emit a single structured JSON summary record. |
+| `--loc` | off | — | `--rebuild`, `--stats`, `--check` | Report files, code, blank, and total lines by extension. |
+| `--loc-cached` | off | — | `--loc-refresh` | Requires `--loc`. Read the last saved summary or scan live if it is unavailable. |
+| `--loc-refresh` | off | — | `--loc-cached` | Requires `--loc`. Scan live and save `.ripseek/loc-v1.json`. |
 
+
+### Repository line counts
+
+```sh
+ripseek index . --loc
+ripseek index . --loc --loc-refresh
+ripseek index . --loc --loc-cached --json
+```
+
+Live reports group physical lines by case-insensitive extension and include an extensionless group. Code counts include comments and all other nonblank lines. The scan respects ignore rules, skips NUL-containing files, and needs no graph index. The cached snapshot reflects the last explicit refresh. Ordinary `index` builds do not refresh it. Use `ripseek -c '\S' . --loc` to apply search file filters to a live report.
 
 ### Quick-start recipes
 
@@ -246,6 +259,7 @@ build .ripseek/index.bin                    impact report:                      
 | Task | Use | Why |
 | --- | --- | --- |
 | Build/refresh the call-graph index | `index` | Incremental SHA-256 reuse; required before impact/pack. |
+| Report repository line counts | `index --loc` | Live counts by extension with opt-in snapshot reuse. |
 | Assess blast radius before editing a symbol | `impact <SYMBOL>` | Callers, callees, linked tests, contracts. |
 | Densest context slice under a token budget | `pack --query` | QUBO/greedy/2-opt selection; full bodies + signatures. |
 | Structure outline without bodies | `map` | Tree-sitter outline; see <a href="/docs/commands/map/">map & sym</a>. |
