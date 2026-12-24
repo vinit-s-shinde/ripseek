@@ -44,7 +44,10 @@ def check(entry):
     assert missing.get("isError") and f"lang install {name}" in str(missing), missing
     assert "example" in run("example", filename)
     assert "lang install" in run("map", filename, failure=True)
+    assert f"lang install {name}" in run("--shape", "example", filename, failure=True)
     run("lang", "add", pack, "--catalog", catalog)
+    assert name in run("lang", "list", "--installed")
+    assert "example" in run("--shape", "example", filename)
     result = outline(filename)
     assert not result.get("isError") and "example" in str(result), result
     assert entry["sha256"] in run("lang", "info", name)

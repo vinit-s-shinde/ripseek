@@ -273,10 +273,46 @@ impl PartialEq for Loaded {
 }
 impl Eq for Loaded {}
 static WARM: LazyLock<Mutex<HashMap<PathBuf, &'static Loaded>>> = LazyLock::new(Default::default);
+// Cache both hits and misses across parallel file walkers. Start a new
+// lookup generation for every CLI/MCP request, retaining only loaded modules.
+static GENERATION: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+type Lookup = Result<&'static Loaded>;
+#[derive(Default)]
+struct Lookups {
+    generation: usize,
+    entries: HashMap<&'static str, Lookup>,
+}
+thread_local! {
+    static LOOKUPS: std::cell::RefCell<Lookups> = std::cell::RefCell::default();
+}
+
+pub(crate) fn begin_request() {
+    GENERATION.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+}
+
 pub fn resolve(path: &Path) -> Result<Option<&'static Loaded>> {
     let Some(s) = for_path(path) else {
         return Ok(None);
     };
+    let generation = GENERATION.load(std::sync::atomic::Ordering::Acquire);
+    if generation == 0 {
+        return load_spec(s).map(Some);
+    }
+    LOOKUPS.with_borrow_mut(|cache| {
+        if cache.generation != generation {
+            cache.entries.clear();
+            cache.generation = generation;
+        }
+        cache
+            .entries
+            .entry(&s.id)
+            .or_insert_with(|| load_spec(s))
+            .clone()
+            .map(Some)
+    })
+}
+
+fn load_spec(s: &'static Spec) -> Lookup {
     let load = || {
         let dir = cache()?;
         let entry = installed(&dir, s)?;
@@ -298,7 +334,7 @@ pub fn resolve(path: &Path) -> Result<Option<&'static Loaded>> {
         warm.insert(path, value);
         Ok::<_, String>(value)
     };
-    load().map(Some).map_err(|err| {
+    load().map_err(|err| {
         format!(
             "{} grammar unavailable ({err}). Run ripseek lang install {}",
             s.id, s.id

@@ -29,6 +29,7 @@ use std::time::Instant;
 
 /// Execute a parsed CLI invocation, returning the process exit code.
 pub fn execute(mut cli: Cli) -> Result<i32, String> {
+    lang::begin_request();
     if let Some(command) = cli.command.take() {
         match command {
             Commands::Map(args) => {
