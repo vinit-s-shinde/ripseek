@@ -59,9 +59,10 @@ WINGET_PUBLISHER_URL = "https://github.com/vinit-s-shinde"
 WINGET_SCHEMA_VERSION = "1.6.0"
 WINGET_SHORT_DESCRIPTION = DESCRIPTION + "."
 WINGET_FULL_DESCRIPTION = (
-    "ripseek is an ignore-aware CLI searcher and 5-in-1 coding toolkit with "
-    "search, Tree-sitter map, batch read, validated atomic edit, and condensed "
-    "error output for developers and AI agents."
+    "ripseek is a local-first, ignore-aware Rust CLI and coding toolkit with "
+    "Tree-sitter map/sym, a call-graph index, impact, pack, batch read, atomic "
+    "edit/undo, condensed errors, optional grammar packs, and MCP support for "
+    "developers and AI agents."
 )
 WINGET_TAGS = ("cli", "code-search", "tree-sitter", "ast", "ai-agents")
 

@@ -23,7 +23,7 @@ def build(entry):
     subprocess.run(["clang", "-Os", *flags, "-I", src, *files, "-o", output], check=True)
     data = output.read_bytes()
     print(name, abi, len(data), flush=True)
-    return dict(id=name, target=target, asset=filename, abi=abi, size=len(data), sha256=hashlib.sha256(data).hexdigest(), version=entry["revision"], minimum="1.2.2")
+    return dict(id=name, target=target, asset=filename, abi=abi, size=len(data), sha256=hashlib.sha256(data).hexdigest(), version=entry["revision"], minimum="1.3.0")
 
 if __name__ == "__main__":
     root = Path(sys.argv[1]).resolve()
