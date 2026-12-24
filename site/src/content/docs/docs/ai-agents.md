@@ -13,7 +13,7 @@ AI coding agents burn context and time on shell searches, full-file reads, blind
 - `ripseek memory`, `ripseek diff`, `ripseek blame`, `ripseek err --`, and `ripseek report` for scoped facts, compact git views, condensed build errors, and redacted bug drafts
 - `ripseek serve --mcp` for a warm native MCP `stdio` server exposing 13 tools with a cached index
 
-`ripseek` is 100% offline. Read, search, `sym`, `map`, `diff`, `blame`, `impact`, `pack`, `report`, and range-only `read` commands never modify project files, while `edit`, `undo`, `index`, `memory add`, and `read --session`/`--delta` write only to their documented targets or `.ripseek/`.
+Agent tools run offline. The explicit CLI-only `update` command uses the network to check and install releases. Search, `sym`, `map`, `diff`, `blame`, `impact`, `pack`, `report`, and range-only `read` never modify project files. `edit`, `undo`, `index`, `memory add`, and `read --session`/`--delta` write only to their documented targets or `.ripseek/`.
 
 ## Automatic agent setup (`ripseek setup`)
 

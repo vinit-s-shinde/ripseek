@@ -151,6 +151,18 @@ Download the latest release binary from [GitHub Releases](https://github.com/vin
 
 Extract `.tar.gz` archives and place `ripseek` on your `PATH` (`chmod +x ripseek` if needed), or use Scoop/Homebrew above.
 
+### Update a standalone binary
+
+```sh
+ripseek update --check
+ripseek update
+ripseek update --force
+```
+
+`--check` compares versions using GitHub release metadata. `update` installs a newer verified standalone binary. `--force` also allows a same-version reinstall. Installation requires an embedded Ed25519 release key, a signed manifest, the matching SHA-256, and platform verification. Package-managed copies use their original package manager. Restart running MCP servers after replacing the binary. All other CLI commands run offline.
+
+See the [update guide](https://ripseek.netlify.app/docs/commands/update/) for package-manager commands and recovery, or the [maintainer signing guide](.github/UPDATE_SIGNING.md) for release setup.
+
 ### Build from source
 
 **Prerequisite:** a recent stable Rust toolchain (2021 edition). `ripseek` builds on Windows, macOS, and Linux; macOS and Linux also need a working C compiler (`xcode-select --install`, `gcc`, or `clang`) for the tree-sitter grammar crates. On Windows, install Visual Studio C++ Build Tools with the **Desktop development with C++** workload so the MSVC linker is available — see [Building on Windows](#building-on-windows).
@@ -806,6 +818,7 @@ ripseek sym <NAME>... [PATH] [--path PATH] [--json] [--signature-only]
 ripseek diff [PATH] [--staged] [--stat]
 ripseek blame <PATH>[:START-END] [--json]
 ripseek serve --mcp [--root PATH]
+ripseek update [--check | --force]
 ```
 
 For grep-style search compatibility, `-n` / `--line-number` is accepted as a

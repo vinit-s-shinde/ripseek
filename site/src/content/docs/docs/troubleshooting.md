@@ -245,7 +245,7 @@ No. Flat search, `edit` validation failures, `err`, `map`, `sym`, `report`, `dif
 
 ### Does `ripseek` make network calls or require config files?
 
-No. There are no network calls, no required global config files (no `.ripseekrc`), no telemetry, and no background daemons. Optional repo-local configuration and state under `.ripseek/` (`hooks.json`, `facts.json`, `sessions/`, `undo/`, `index.bin`) are only created or loaded by the workflows that use them, and the MCP server's only in-memory cache is a validated index mapping discarded on exit. Behavior is determined by CLI flags and files on disk. See [Security & Trust Model](/docs/security/).
+Normal commands run offline. The explicit [update command](/docs/commands/update/) checks GitHub release metadata and can install a verified release. There is no required global config, telemetry, or background polling. See [Security & Trust Model](/docs/security/).
 
 ### How do I get machine-readable output?
 

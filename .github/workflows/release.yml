@@ -42,6 +42,14 @@ jobs:
     uses: ./.github/workflows/rust-build.yml
     with:
       upload-artifacts: true
+      sign-update: ${{ github.ref_type == 'tag' && vars.RIPSEEK_UPDATE_PUBLIC_KEY != '' }}
+      release-version: ${{ needs.validate-version.outputs.version }}
+    secrets:
+      UPDATE_WINDOWS_PFX: ${{ secrets.UPDATE_WINDOWS_PFX }}
+      UPDATE_WINDOWS_PASSWORD: ${{ secrets.UPDATE_WINDOWS_PASSWORD }}
+      UPDATE_MACOS_P12: ${{ secrets.UPDATE_MACOS_P12 }}
+      UPDATE_MACOS_PASSWORD: ${{ secrets.UPDATE_MACOS_PASSWORD }}
+      UPDATE_MACOS_NOTARY_KEY: ${{ secrets.UPDATE_MACOS_NOTARY_KEY }}
 
   publish-crates:
     if: startsWith(github.ref, 'refs/tags/v')
@@ -189,7 +197,10 @@ jobs:
     with:
       tag: ${{ github.ref_name }}
       version: ${{ needs.validate-version.outputs.version }}
-    secrets: inherit
+    secrets:
+      TAP_GITHUB_TOKEN: ${{ secrets.TAP_GITHUB_TOKEN }}
+      GH_PAT: ${{ secrets.GH_PAT }}
+      RIPSEEK_UPDATE_PRIVATE_KEY: ${{ secrets.RIPSEEK_UPDATE_PRIVATE_KEY }}
 
   publish-winget:
     if: startsWith(github.ref, 'refs/tags/v')

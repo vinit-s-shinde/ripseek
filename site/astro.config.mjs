@@ -115,6 +115,7 @@ export default defineConfig({
 						{ label: 'index, impact & pack', slug: 'docs/commands' },
 						{ label: 'err, diff & blame', slug: 'docs/commands/err-and-git' },
 						{ label: 'memory, setup & report', slug: 'docs/commands/memory-setup-report' },
+						{ label: 'update', slug: 'docs/commands/update' },
 						{ label: 'serve --mcp', slug: 'docs/commands/mcp' },
 					],
 				},

@@ -63,7 +63,7 @@ That architecture is powerful, but the agent's search/read/edit behavior is ulti
 | Validated batch edit | `edit` JSON batch: unique-match validation, `.ripseek/undo` checkpoints, `.ripseek/hooks.json` pre/post hooks, atomic rename, diff, syntax warnings | No edit workflow (prints matches only) | Interactive replace; Cursor/AI apply edits | Safe semantic refactorings, inspections | Agent-applied edits with product-specific review |
 | Build/test & git context | `err` error condenser plus compact `diff` and `blame` wrappers | No | Integrated terminal/git UI | Build output tool window, git tools | Agent shell/git tools |
 | Headless / CI / MCP | Single binary CLI + warm local `stdio` MCP (`serve --mcp`, 13 tools) | Yes (CLI) | Editor app required for full experience | IDE/index required | Product/agent stack required |
-| Offline & workspace state | 100% offline; zero-config to start, with optional `.ripseek/` index/facts/hooks/sessions/undo | Yes | Extensions/settings sync may exist | Yes locally; index/config state | Cloud models/services typically involved |
+| Offline & workspace state | Offline by default, with optional `.ripseek/` workspace state and explicit `update` | Yes | Extensions/settings sync may exist | Yes locally; index/config state | Cloud models/services typically involved |
 | Semantic refactoring | No (literal, uniqueness-enforced edits) | No | Via LSP extensions | Yes (deep, type-aware) | Via agent + tools |
 | Interactive UI & debugging | No | No | Yes | Yes | Yes |
 

@@ -86,6 +86,7 @@ jobs:
         run: cargo clippy --all-targets -- -D warnings
 
       - name: Scan source for malicious patterns, unsafe sprawl, and Trojan Source
+        shell: bash
         run: |
           python3 - << 'PYEOF' | tee -a "$GITHUB_STEP_SUMMARY"
           import os, re, sys
@@ -102,7 +103,8 @@ jobs:
           # usage is constrained to src/mcp/ by the source scan below.)
           with open("Cargo.toml", "r", encoding="utf-8") as f:
               cargo_toml = f.read()
-          banned_crates = ["reqwest", "ureq", "hyper", "curl", "socket2", "winhttp", "openssl"]
+          # ureq and rustls are confined to the explicit standalone updater.
+          banned_crates = ["reqwest", "hyper", "curl", "socket2", "winhttp", "openssl"]
           for crate in banned_crates:
               if re.search(rf"(?m)^\s*{re.escape(crate)}\s*=", cargo_toml):
                   FAILURES.append(f"Banned network/HTTP crate in Cargo.toml: {crate}")
@@ -114,6 +116,7 @@ jobs:
           }
           secret_re = re.compile(r"(ghp_[A-Za-z0-9]{20,}|gho_[A-Za-z0-9]{20,}|AIza[0-9A-Za-z\-_]{30,}|AKIA[0-9A-Z]{16}|BEGIN (?:RSA |OPENSSH )?PRIVATE KEY)")
           net_re = re.compile(r"\b(std::net|TcpStream|TcpListener|UdpSocket)\b")
+          update_net_re = re.compile(r"\b(?:ureq|rustls)::")
           cmd_re = re.compile(r"\bCommand::new\b")
           unsafe_re = re.compile(r"\bunsafe\b")
           tokio_re = re.compile(r"\btokio::|\buse\s+tokio\b")
@@ -151,12 +154,19 @@ jobs:
                       for lineno, line in enumerate(content.splitlines(), 1):
                           if net_re.search(line):
                               FAILURES.append(f"Unexpected network API in {path}:{lineno}: {line.strip()}")
+                          if update_net_re.search(line) and path != "src/tools/update/transport.rs":
+                              FAILURES.append(f"Updater HTTP/TLS used outside its transport module at {path}:{lineno}")
                           if include_bytes_re.search(line):
                               FAILURES.append(f"Unexpected include_bytes! in {path}:{lineno}: {line.strip()}")
                           if cmd_re.search(line):
                               cmd_hits.append(f"{path}:{lineno}")
-                              if path not in {"src/index/impact.rs", "src/tools/err.rs", "src/tools/git.rs", "src/tools/hooks.rs"}:
-                                  FAILURES.append(f"Unexpected Command::new outside src/index/impact.rs, src/tools/err.rs, src/tools/git.rs, and src/tools/hooks.rs at {path}:{lineno}")
+                              platform_command = (
+                                  (path == "src/tools/update/install.rs" and (
+                                      'Command::new("/usr/bin/codesign")' in line or "Command::new(&self.new_binary)" in line))
+                                  or (path == "src/tools/update/install/windows.rs" and "Command::new(powershell)" in line)
+                              )
+                              if not platform_command and path not in {"src/index/impact.rs", "src/tools/err.rs", "src/tools/git.rs", "src/tools/hooks.rs"}:
+                                  FAILURES.append(f"Unexpected Command::new at {path}:{lineno}")
                           if tokio_re.search(line) and not path.startswith("src/mcp/"):
                               FAILURES.append(f"Unexpected tokio usage outside src/mcp/ at {path}:{lineno}: {line.strip()}")
                           if unsafe_re.search(line):
@@ -166,6 +176,9 @@ jobs:
                                   ("MmapOptions::new().map" in line and path in {"src/search/searcher.rs", "src/tools/read.rs", "src/index/store.rs"})
                                   or ("rkyv::access_unchecked" in line and path == "src/index/store.rs")
                                   or (path == "src/search/matcher.rs" and "OUTLINE_PATTERN" in line)
+                                  or (path == "src/tools/update/install/windows.rs" and (
+                                      line.strip() in {"let status = unsafe {", "if unsafe {"}
+                                      or line.strip().startswith("let length = unsafe { GetSystemDirectoryW(")))
                                   or line.lstrip().startswith("//")
                               )
                               unsafe_hits.append(f"{path}:{lineno}")
@@ -176,7 +189,7 @@ jobs:
           print("")
           print(f"- **Files scanned**: {files_scanned}")
           print(f"- **build.rs present**: No")
-          print(f"- **Network APIs in `src/`**: None")
+          print(f"- **HTTP/TLS APIs in `src/`**: restricted to explicit updater transport")
           print(f"- **Tokio usage**: restricted to `src/mcp/`")
           print(f"- **`Command::new` sites**: {', '.join(cmd_hits) if cmd_hits else 'None'}")
           print(f"- **`unsafe` sites in `src/`**: {', '.join(unsafe_hits) if unsafe_hits else 'None'}")

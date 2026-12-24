@@ -73,6 +73,7 @@ pub fn execute(mut cli: Cli) -> Result<i32, String> {
             Commands::Test(args) => test::run(args),
             Commands::Pack(args) => index::pack::run(args),
             Commands::Serve(args) => mcp::run(args),
+            Commands::Update(args) => tools::update::run(args),
         }
     } else if cli.loc {
         loc::run_search(&cli)

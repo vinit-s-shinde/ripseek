@@ -27,9 +27,10 @@ ripseek sym <NAME> [PATH] [--json] [--signature-only]
 ripseek diff [PATH] [--staged] [--stat]
 ripseek blame <PATH>[:START-END] [--json]
 ripseek serve --mcp [--root PATH]
+ripseek update [--check | --force]
 ```
 
-Search flags and subcommands cannot be combined. Use `--` before a literal subcommand word (`index`, `impact`, `pack`, `map`, `read`, `edit`, `undo`, `memory`, `err`, `setup`, `report`, `sym`, `diff`, `blame`, `serve`, or aliases `graph`, `deps`, `budget`, `feedback`) or a pattern that starts with `-`. Search accepts one or more `PATHS...` per invocation.
+Search flags and subcommands cannot be combined. Use `--` before a literal subcommand word such as `index`, `read`, `serve`, or `update`, or a pattern that starts with `-`. Search accepts one or more `PATHS...` per invocation.
 
 ## Command → documentation page
 
@@ -51,8 +52,9 @@ Search flags and subcommands cannot be combined. Use `--` before a literal subco
 | `ripseek impact <SYMBOL>` | `graph`, `deps` | [index, impact & pack](/docs/commands/) |
 | `ripseek pack --query <TEXT>` | `budget` | [index, impact & pack](/docs/commands/) |
 | `ripseek serve --mcp` | — | [serve --mcp](/docs/commands/mcp/) |
+| `ripseek update` | — | [update](/docs/commands/update/) |
 
-`err` and `setup` are CLI-only and not exposed over MCP; all other commands above have an MCP tool equivalent.
+`err`, `setup`, and `update` are CLI-only. `serve --mcp` starts the server that exposes the MCP tools.
 
 ## `--` literal-word rule
 

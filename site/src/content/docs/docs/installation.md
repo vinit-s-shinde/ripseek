@@ -256,6 +256,7 @@ More details:
 
 ## Next steps
 
+- See [Secure updates](/docs/commands/update/) for standalone updates, reinstalls, and package-manager upgrade commands.
 - Follow the [Overview & Quick Start](/docs/) for your first searches.
 - Review [Troubleshooting & FAQ](/docs/troubleshooting/) for compile, PATH, and flag issues.
 - See every flag and exit code in the [CLI Reference](/docs/cli-reference/).

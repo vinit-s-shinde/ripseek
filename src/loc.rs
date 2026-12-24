@@ -290,35 +290,6 @@ fn render_to(out: &mut impl Write, groups: &Groups, json: bool) -> Result<(), St
         .map_err(|err| format!("failed to write LOC output: {err}"))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::count_lines;
-
-    #[test]
-    fn counts_empty_blank_crlf_and_unterminated_lines_across_chunks() {
-        let cases: &[(&[u8], u64, u64)] = &[
-            (b"", 0, 0),
-            (b"\n", 0, 1),
-            (b"\r\n\t", 0, 2),
-            (b"one\r\n \t\r\n\nlast", 2, 2),
-            (b"one\nlast\n", 2, 0),
-            (b"one\n \x0b\x0c", 1, 1),
-        ];
-        for &(source, code, blank) in cases {
-            for size in 1..=8 {
-                let counts = count_lines(source, &mut vec![0; size]).unwrap().unwrap();
-                assert_eq!(
-                    (counts.files, counts.code, counts.blank, counts.total),
-                    (1, code, blank, code + blank)
-                );
-            }
-        }
-        assert!(count_lines(&b"text\nmore\0"[..], &mut [0; 2])
-            .unwrap()
-            .is_none());
-    }
-}
-
 fn write_report(
     out: &mut impl Write,
     json: bool,
@@ -355,5 +326,34 @@ fn write_report(
             )?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::count_lines;
+
+    #[test]
+    fn counts_empty_blank_crlf_and_unterminated_lines_across_chunks() {
+        let cases: &[(&[u8], u64, u64)] = &[
+            (b"", 0, 0),
+            (b"\n", 0, 1),
+            (b"\r\n\t", 0, 2),
+            (b"one\r\n \t\r\n\nlast", 2, 2),
+            (b"one\nlast\n", 2, 0),
+            (b"one\n \x0b\x0c", 1, 1),
+        ];
+        for &(source, code, blank) in cases {
+            for size in 1..=8 {
+                let counts = count_lines(source, &mut vec![0; size]).unwrap().unwrap();
+                assert_eq!(
+                    (counts.files, counts.code, counts.blank, counts.total),
+                    (1, code, blank, code + blank)
+                );
+            }
+        }
+        assert!(count_lines(&b"text\nmore\0"[..], &mut [0; 2])
+            .unwrap()
+            .is_none());
     }
 }

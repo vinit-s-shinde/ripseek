@@ -7,9 +7,9 @@ This page records the main design choices behind `ripseek` and the trade-offs ea
 
 ## 1. Single binary, zero configuration, offline by design
 
-**Decision:** Ship one native binary with zero required global config, no environment-driven modes, no network calls, no background daemons, and no hidden caches. Behavior is determined by CLI flags and files on disk; optional repo-local config and state under `.ripseek/` (`hooks.json`, `facts.json`, `sessions/`, `undo/`, `index.bin`) are explicit and only used by the workflows that opt in. The async runtime (`tokio`) exists only inside `src/mcp/` for the local MCP `stdio` transport, with no HTTP/network capability.
+**Decision:** Ship one native binary with zero required global config. Search, editing and MCP run offline. The CLI-only updater connects to official release endpoints when explicitly invoked. Optional repo-local state under `.ripseek/` is used by the workflows that opt in. The async runtime (`tokio`) exists only inside `src/mcp/` for the local MCP `stdio` transport.
 
-**Why:** Agents and CI need deterministic, reproducible tool calls that work in air-gapped containers and on any OS without onboarding. A config file or hidden persistent index adds hidden state, precedence rules, and failure modes that differ across machines. Keeping the dependency set free of HTTP clients and TLS stacks — and confining the async runtime to the local MCP transport — keeps the audit surface small while still enabling a warm native MCP server.
+**Why:** Agents and CI need deterministic tool calls that work in air-gapped containers without onboarding. Confining HTTP and TLS to the updater lets normal commands work without network access.
 
 **Trade-off:** There are no user preferences or project overrides; discoverability relies on `--help` and this documentation. Common choices must be passed explicitly on each invocation (or baked into agent instructions). Users who opt into `.ripseek/index.bin`, facts, hooks, undo, or read sessions get explicit repo-local state to manage or ignore via `.gitignore`.
 

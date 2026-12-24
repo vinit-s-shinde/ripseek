@@ -59,9 +59,17 @@ tree-sitter-rust = "0.24"
 tree-sitter-typescript = "0.23"
 tokio = { version = "1", features = ["rt-multi-thread", "sync"] }
 rayon = "1.8"
+ed25519-dalek = { version = "2.2", default-features = false, features = ["std"] }
+semver = "1.0"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+ureq = { version = "~3.6.0", default-features = false, features = ["rustls-no-provider", "platform-verifier"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_Security_WinTrust", "Win32_Storage_FileSystem", "Win32_System_SystemInformation", "Win32_System_Threading"] }
 
 [dev-dependencies]
 criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
+tempfile = "3"
 
 [[bench]]
 name = "search"
