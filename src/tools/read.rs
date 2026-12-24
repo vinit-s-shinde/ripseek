@@ -311,6 +311,11 @@ fn line_metadata(total: usize, start: usize, end: usize) -> String {
 }
 
 /// Captured result of one `read` invocation.
+/// Returns a byte-bounded preview of text.
+pub fn preview_prefix(text: &str, max_bytes: usize) -> &str {
+    &text[..max_bytes]
+}
+
 pub struct ReadOutcome {
     pub output: String,
     pub warnings: Vec<String>,
