@@ -28,6 +28,7 @@ ripseek diff [PATH] [--staged] [--stat]
 ripseek blame <PATH>[:START-END] [--json]
 ripseek serve --mcp [--root PATH]
 ripseek update [--check | --force]
+ripseek lang <list|install|add|update|remove|info>
 ```
 
 Search flags and subcommands cannot be combined. Use `--` before a literal subcommand word such as `index`, `read`, `serve`, or `update`, or a pattern that starts with `-`. Search accepts one or more `PATHS...` per invocation.
@@ -54,7 +55,7 @@ Search flags and subcommands cannot be combined. Use `--` before a literal subco
 | `ripseek serve --mcp` | — | [serve --mcp](/docs/commands/mcp/) |
 | `ripseek update` | — | [update](/docs/commands/update/) |
 
-`err`, `setup`, and `update` are CLI-only. `serve --mcp` starts the server that exposes the MCP tools.
+`err`, `setup`, `lang`, and `update` are CLI-only. See [optional grammar packs](/docs/languages/#optional-grammar-packs). `serve --mcp` starts the server that exposes the MCP tools.
 
 ## `--` literal-word rule
 

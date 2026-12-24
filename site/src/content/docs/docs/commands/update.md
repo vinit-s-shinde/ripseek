@@ -33,4 +33,4 @@ The updater stages beside the running executable and flushes the download before
 
 If an interruption leaves `.ripseek-update` beside your executable, first make sure no updater or MCP process is still using that installation. If the executable is missing, the Windows recovery copy is `.ripseek-update/previous.exe`. A Unix recovery copy, if retained, is `.ripseek-update/previous`. Restore the previous binary before retrying if the executable is missing. If the current binary is present and usable, remove only the files left in that staging directory after confirming you have a working copy. When the directory is unwritable, use the original installer or package manager.
 
-Restart running `ripseek serve --mcp` processes after installation. Existing processes keep running their loaded version. `update` is CLI-only. Network activity starts only when you explicitly invoke it.
+Restart running `ripseek serve --mcp` processes after installation. Existing processes keep running their loaded version. `update` is CLI-only. Only explicit self-update and language-pack install or update commands use the network.

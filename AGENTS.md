@@ -23,6 +23,8 @@
   - Outline definitions: `ripseek -a --outline --sort`
   - Token-budgeted output: `ripseek -a --max-tokens 500 "TODO" .`
 
+Optional native grammars are user-scoped. Use `ripseek lang list` offline. Install explicitly with `ripseek lang install <id>` and retry MCP without restarting.
+
 ## AI Agent Subcommands
 - Map structure with tree-sitter (Rust, Java, Python, TypeScript/TSX, JavaScript/JSX, Go, C, Bash, Ruby, and PHP): `ripseek map [PATH]` (`--max-lines N`, default 300; `--max-filesize SIZE`, default `2M` / alias `--max-file-size`; `--json` for JSONL records). Walks in parallel, respects `.gitignore`, and hard-skips `.git`, `target`, `node_modules`, `build`, `.gradle`, binaries, and files over the size cap.
 - Batch read files or inclusive 1-indexed ranges: `ripseek read src/main.rs:1-40 Cargo.toml` (add `--json` for line records). Output includes line numbers and a `-- lines X-Y of TOTAL --` footer with the total line count. Missing files and out-of-range bounds are handled without panicking.

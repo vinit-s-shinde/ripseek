@@ -10,6 +10,70 @@ description: All 22 ripseek language presets, the eleven tree-sitter grammar var
 
 Presets are extension-based (not content or shebang sniffing). For deeper type-aware navigation (such as full trait resolution or dynamic dispatch), pair `ripseek` with your language server or compiler.
 
+## Optional grammar packs
+
+**Local-first and offline by default.** Only explicit `ripseek lang install`, `ripseek lang update`, and `ripseek update` commands use the network. Project code is never uploaded.
+
+```sh
+ripseek lang list --available
+ripseek lang install cpp
+ripseek lang info cpp
+ripseek lang list --installed
+ripseek lang update cpp
+ripseek lang update --all
+ripseek lang remove cpp
+```
+
+The ten built-in languages include Bash (`.sh`, `.bash`) and TypeScript with TSX. Use `fish` for Fish shell scripts. C headers use the built-in C parser. Use `.hpp` for C++ headers. File extension filters and installed parsers are independent.
+
+| Pack | Extensions | Sample extraction tested in release CI |
+| --- | --- | --- |
+| `cpp` | `.cpp`, `.cc`, `.cxx`, `.hpp`, `.hh`, `.hxx` | function |
+| `csharp` | `.cs` | class |
+| `kotlin` | `.kt`, `.kts` | function |
+| `swift` | `.swift` | function |
+| `fish` | `.fish` | function |
+| `html` | `.html`, `.htm` | element |
+| `css` | `.css` | rule |
+| `json` | `.json` | key |
+| `yaml` | `.yaml`, `.yml` | key |
+| `toml` | `.toml` | key |
+| `markdown` | `.md`, `.markdown` | heading |
+| `sql` | `.sql` | table |
+| `xml` | `.xml` | element |
+| `scala` | `.scala` | class |
+| `groovy` | `.groovy`, `.gradle` | class |
+| `clojure` | `.clj`, `.cljs`, `.cljc` | function |
+| `dart` | `.dart` | class |
+| `lua` | `.lua` | function |
+| `zig` | `.zig` | function |
+| `astro` | `.astro` | element |
+| `vue` | `.vue` | element |
+| `scss` | `.scss` | rule |
+| `graphql` | `.graphql`, `.gql` | type |
+
+These are structural outlines. The smoke suite checks one declaration per grammar. Embedded languages in Vue or Astro and framework-specific semantics have limited coverage. Normal search, read, diff, blame, and report work without any packs.
+
+An explicit AST request for a missing parser returns a command such as `ripseek lang install cpp`. MCP returns a tool error. Install from a trusted terminal and retry in the same server. Mixed directory scans keep working on available languages. Text edits to Markdown, JSON, TOML and Astro can proceed with a warning when syntax checking is unavailable. Run `ripseek index` after changing packs to refresh the graph.
+
+### Offline installation and trust
+
+On a connected machine, fetch the matching library and `ripseek-lang-catalog.json` from the [official pack release](https://github.com/vinit-s-shinde/ripseek/releases/tag/grammars-v1). Transfer both files through a trusted channel. Run, for example:
+
+```sh
+ripseek lang add cpp-x86_64-unknown-linux-gnu.so --catalog ripseek-lang-catalog.json
+```
+
+If you omit `--catalog`, the command reads that filename beside the library. Packs execute native code with your permissions. A checksum only protects against changes relative to a trusted catalog. Never install a library and catalog supplied by an untrusted project. Online installs trust GitHub HTTPS and the official release catalog. The CLI checks size, SHA-256, target, ABI and a sample parse before activating a version.
+
+| Platform | Default directory |
+| --- | --- |
+| Windows x64 | `%LOCALAPPDATA%\ripseek\grammars` |
+| macOS Apple Silicon | `~/Library/Application Support/ripseek/grammars` |
+| Linux GNU x64 and ARM64 | `$XDG_DATA_HOME/ripseek/grammars` or `~/.local/share/ripseek/grammars` |
+
+Use `RIPSEEK_GRAMMAR_DIR` for a private absolute directory outside repositories. Linux users with a noexec home need an executable filesystem. Windows may retain a loaded DLL until processes exit. For a manually downloaded macOS library blocked by browser quarantine, verify it against the official checksum first, then use `xattr -d com.apple.quarantine /path/to/verified.dylib` if permitted by your local policy.
+
 ## Search language presets
 
 `-t, --type <TYPE>` is repeatable; multiple presets are OR-ed together. Combining `-t` with `-e, --ext` requires both filters to pass. Names and aliases are case-insensitive; unknown names exit `2` and print the valid canonical list. A leading dot is optional for `-e`.

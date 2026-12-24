@@ -24,7 +24,7 @@ const platformLabel = windowsEnvironment?.label ?? 'Windows';
 			A single-binary Rust toolkit built to replace slow OS shells in AI coding loops.
 		</h2>
 		<p class="max-w-3xl text-sm sm:text-base text-astro-gray-200 font-light leading-relaxed">
-			Built-in Windows (<code class="font-mono text-astro-gray-100">findstr</code>, <code class="font-mono text-astro-gray-100">Get-ChildItem</code>) and macOS (<code class="font-mono text-astro-gray-100">grep</code>, <code class="font-mono text-astro-gray-100">find</code>) tools are single-threaded, ignore <code class="font-mono text-astro-gray-100">.gitignore</code>, and flood LLM context windows. <strong class="font-medium text-white">ripseek</strong> combines multi-core search, <code class="font-mono text-astro-gray-100">tree-sitter</code> AST maps &amp; symbols, an incremental call-graph index (<code class="font-mono text-astro-gray-100">impact</code>, <code class="font-mono text-astro-gray-100">pack</code>), delta batch reading, checkpointed atomic editing, build-error condensing, and a warm <code class="font-mono text-astro-gray-100">stdio</code> MCP server in one offline native binary.
+			Built-in Windows (<code class="font-mono text-astro-gray-100">findstr</code>, <code class="font-mono text-astro-gray-100">Get-ChildItem</code>) and macOS (<code class="font-mono text-astro-gray-100">grep</code>, <code class="font-mono text-astro-gray-100">find</code>) tools are single-threaded, ignore <code class="font-mono text-astro-gray-100">.gitignore</code>, and flood LLM context windows. <strong class="font-medium text-white">ripseek</strong> combines multi-core search, <code class="font-mono text-astro-gray-100">tree-sitter</code> AST maps &amp; symbols, an incremental call-graph index (<code class="font-mono text-astro-gray-100">impact</code>, <code class="font-mono text-astro-gray-100">pack</code>), delta batch reading, checkpointed atomic editing, build-error condensing, and a warm <code class="font-mono text-astro-gray-100">stdio</code> MCP server in one native binary.
 		</p>
 	</div>
 
@@ -63,12 +63,12 @@ const platformLabel = windowsEnvironment?.label ?? 'Windows';
 			</Fragment>
 		</IntroPoint>
 
-		<IntroPoint title="Safe &amp; offline by design">
+		<IntroPoint title="Local-first and offline by default">
 			<GemIcon slot="icon" icon="ri/shield-fill" gradient="blue-green" />
 			<Fragment slot="description">
-				Search and edit offline. Only an explicit <code>ripseek update</code> connects to release
-				servers. Edits use atomic <code>temp + rename</code> writes.
-			</Fragment>
+				Only explicit language-pack installs, pack updates, and self-updates use the network.
+                Project code is never uploaded.
+            </Fragment>
 		</IntroPoint>
 
 		<IntroPoint title="Cross-platform &amp; verified" gradient="bg-orange-yellow-gradient">
