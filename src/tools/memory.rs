@@ -218,7 +218,7 @@ pub fn save_session(root: &Path, id: &str, state: &SessionState) -> Result<(), S
     write_atomic(&path, rendered.as_bytes())
 }
 
-fn write_atomic(target: &Path, bytes: &[u8]) -> Result<(), String> {
+pub(crate) fn write_atomic(target: &Path, bytes: &[u8]) -> Result<(), String> {
     let parent = target
         .parent()
         .filter(|path| !path.as_os_str().is_empty())

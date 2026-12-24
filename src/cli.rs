@@ -47,6 +47,10 @@ pub struct Cli {
     #[arg(short = 'c', long = "count", conflicts_with = "files_without_match")]
     pub count: bool,
 
+    /// Report physical lines by extension for files in the -c search scope (ignores PATTERN)
+    #[arg(long, requires = "count", conflicts_with = "stats")]
+    pub loc: bool,
+
     /// Only print paths of files that do not contain matches
     #[arg(
         long = "files-without-match",
@@ -258,6 +262,18 @@ pub struct IndexArgs {
     /// Directory to index with .ripseek/index.bin
     #[arg(default_value = ".")]
     pub path: PathBuf,
+
+    /// Report repository lines by extension without building or updating the index
+    #[arg(long, conflicts_with_all = ["rebuild", "stats", "check"])]
+    pub loc: bool,
+
+    /// Read the last LOC snapshot, falling back to a live scan if unavailable
+    #[arg(long, requires = "loc", conflicts_with = "loc_refresh")]
+    pub loc_cached: bool,
+
+    /// Scan live files and save a LOC snapshot for future cached reads
+    #[arg(long, requires = "loc")]
+    pub loc_refresh: bool,
 
     /// Ignore any existing index and rebuild from scratch
     #[arg(long = "rebuild", conflicts_with_all = ["stats", "check"])]

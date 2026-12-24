@@ -1,6 +1,7 @@
 pub mod ast;
 pub mod cli;
 pub mod index;
+mod loc;
 pub mod mcp;
 pub mod search;
 pub mod tools;
@@ -73,6 +74,8 @@ pub fn execute(mut cli: Cli) -> Result<i32, String> {
             Commands::Pack(args) => index::pack::run(args),
             Commands::Serve(args) => mcp::run(args),
         }
+    } else if cli.loc {
+        loc::run_search(&cli)
     } else {
         run_search(&cli)?;
         Ok(0)

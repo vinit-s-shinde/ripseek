@@ -34,6 +34,10 @@ pub use store::{IndexHeader, MappedIndex, StoreError, HEADER_LEN, INDEX_FILE, MA
 
 /// Entry point for `ripseek index [PATH]`.
 pub fn run(args: IndexArgs) -> Result<i32, String> {
+    if args.loc {
+        build::validate_root(&args.path)?;
+        return crate::loc::run_index(&args);
+    }
     let stdout = io::stdout();
     let mut out = BufWriter::new(stdout.lock());
     let exit = run_at(
