@@ -256,7 +256,7 @@ impl RipseekServer {
     /// Build, rebuild, inspect, or check the workspace index.
     #[tool(
         name = "index",
-        description = "Build or rebuild the workspace .ripseek/index.bin index, show index statistics, or check whether the index is fresh. The warm cache is invalidated around builds.",
+        description = "Build, inspect, or check the workspace index, or report live or cached line counts with loc. The warm graph cache is invalidated around index builds.",
         annotations(
             title = "Manage index",
             read_only_hint = false,
@@ -270,6 +270,22 @@ impl RipseekServer {
         Parameters(params): Parameters<IndexParams>,
     ) -> Result<CallToolResult, McpError> {
         let workspace = Arc::clone(&self.workspace);
+        if params.loc {
+            return match self
+                .bridge
+                .run(move || loc_impl(&workspace, params))
+                .await?
+            {
+                Ok((output, warning)) => {
+                    let mut content = vec![ContentBlock::text(output)];
+                    if let Some(warning) = warning {
+                        content.push(ContentBlock::text(warning));
+                    }
+                    Ok(CallToolResult::success(content))
+                }
+                Err(message) => Ok(Self::inline_result(Err(message))),
+            };
+        }
         let cache = Arc::clone(&self.cache);
         self.run_cpu(move || index_impl(&workspace, &cache, params))
             .await
@@ -661,6 +677,26 @@ fn pack_impl(
         params.json,
         Some(cache),
     )
+}
+
+fn loc_impl(
+    workspace: &Workspace,
+    params: IndexParams,
+) -> Result<(String, Option<String>), String> {
+    params.validate()?;
+    if params.loc_cached || params.loc_refresh {
+        let relative = crate::loc::snapshot_path(Path::new(""));
+        workspace.resolve(&relative.to_string_lossy())?;
+    }
+    let mut out = Vec::new();
+    let warning = crate::loc::run_index_at(
+        workspace.root(),
+        params.loc_cached,
+        params.loc_refresh,
+        params.json,
+        &mut out,
+    )?;
+    Ok((utf8_output(out, "LOC")?, warning))
 }
 
 fn index_impl(

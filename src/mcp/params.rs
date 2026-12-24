@@ -344,6 +344,15 @@ impl PackParams {
 /// Parameters for the `index` tool.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 pub struct IndexParams {
+    /// Count physical lines by extension for the workspace root.
+    #[serde(default)]
+    pub loc: bool,
+    /// Read the last LOC snapshot, falling back to a live scan if unavailable. Requires `loc`.
+    #[serde(default)]
+    pub loc_cached: bool,
+    /// Scan live files and save a LOC snapshot. Requires `loc`.
+    #[serde(default)]
+    pub loc_refresh: bool,
     /// Ignore any existing index and rebuild from scratch (conflicts with `stats`/`check`).
     #[serde(default)]
     pub rebuild: bool,
@@ -361,6 +370,15 @@ pub struct IndexParams {
 impl IndexParams {
     /// Validate mutually exclusive mode flags.
     pub fn validate(&self) -> Result<(), String> {
+        if (self.loc_cached || self.loc_refresh) && !self.loc {
+            return Err("loc_cached and loc_refresh require loc".to_string());
+        }
+        if self.loc_cached && self.loc_refresh {
+            return Err("loc_cached and loc_refresh are mutually exclusive".to_string());
+        }
+        if self.loc && (self.rebuild || self.stats || self.check) {
+            return Err("loc conflicts with rebuild, stats, and check".to_string());
+        }
         let selected = [self.rebuild, self.stats, self.check]
             .into_iter()
             .filter(|selected| *selected)

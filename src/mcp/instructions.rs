@@ -20,6 +20,8 @@ pub const INSTRUCTIONS: &str = concat!(
     "`pack` also uses the fresh index when available, and otherwise ranks tree-sitter symbols directly from disk. ",
     "The index is never built implicitly; `impact` requires it, so run the `index` tool when impact reports a missing index. ",
     "Once loaded, the validated mapping stays warm in memory for the whole session.\n",
+    "- Use `index` with `loc: true` to report live workspace line counts by extension. ",
+    "Add `loc_refresh: true` to save a snapshot, or `loc_cached: true` to read the last saved snapshot.\n",
     "- Tool-level failures (invalid arguments, missing files, no symbol match, missing index, aborted edits) are returned ",
     "as normal tool errors so you can correct course and retry; do not report routine user/input errors as bugs. ",
     "If a tool returns a contract violation, impossible result, or other unexpected engine failure, or MCP reports a parameter ",

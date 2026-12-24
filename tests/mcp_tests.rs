@@ -483,6 +483,65 @@ fn root_argument_confines_tools_to_the_workspace() {
 }
 
 #[test]
+fn index_tool_reports_live_and_cached_loc_without_a_graph_archive() {
+    let dir = TestDir::new();
+    dir.write("src/lib.rs", "fn f() {}\n\n");
+    let mut client = McpClient::spawn_default(dir.path());
+    client.handshake();
+
+    let fallback = client.call_tool(
+        "index",
+        json!({"loc": true, "loc_cached": true, "json": true}),
+    );
+    assert_tool_ok(&fallback, "cached LOC without snapshot");
+    let initial: Value =
+        serde_json::from_str(fallback["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(initial["type"], "loc");
+    assert_eq!(
+        initial["extensions"]["rs"],
+        json!({"files": 1, "code": 1, "blank": 1, "total": 2})
+    );
+    assert!(fallback["content"][1]["text"]
+        .as_str()
+        .unwrap()
+        .contains("scanning live files"));
+    assert!(!dir.path().join(".ripseek").exists());
+
+    let refreshed = client.call_tool(
+        "index",
+        json!({"loc": true, "loc_refresh": true, "json": true}),
+    );
+    assert_tool_ok(&refreshed, "refresh LOC snapshot");
+    assert!(dir.path().join(".ripseek/loc-v1.json").is_file());
+    assert!(!dir.path().join(".ripseek/index.bin").exists());
+
+    dir.write("README.md", "# Heading\n");
+    let cached = client.call_tool(
+        "index",
+        json!({"loc": true, "loc_cached": true, "json": true}),
+    );
+    let text = assert_tool_ok(&cached, "cached LOC");
+    assert_eq!(serde_json::from_str::<Value>(&text).unwrap(), initial);
+    let live = client.call_tool("index", json!({"loc": true, "json": true}));
+    let text = assert_tool_ok(&live, "live LOC");
+    assert_eq!(
+        serde_json::from_str::<Value>(&text).unwrap()["total"]["files"],
+        2
+    );
+
+    for params in [
+        json!({"loc_cached": true}),
+        json!({"loc": true, "stats": true}),
+        json!({"loc": true, "loc_cached": true, "loc_refresh": true}),
+    ] {
+        let invalid = client.call_tool("index", params);
+        assert_tool_error(&invalid, "incompatible LOC parameters");
+    }
+    let stderr = client.close();
+    assert!(stderr.is_empty(), "MCP server wrote stderr: {stderr}");
+}
+
+#[test]
 fn index_tools_keep_warm_cache_and_reload_after_rebuilds() {
     let dir = TestDir::new();
     let first_source =
