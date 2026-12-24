@@ -183,7 +183,8 @@ impl ExistingCache {
     fn reusable_without_read(&self, candidate: &CandidateMeta) -> Option<FileStub> {
         let meta = self.meta.as_ref()?;
         let entry = meta.file(&candidate.path)?;
-        if entry.size != candidate.size
+        if entry.grammar.as_deref() != candidate.language.pack_digest()
+            || entry.size != candidate.size
             || entry.mtime_ns == 0
             || entry.mtime_ns != candidate.mtime_ns
         {
@@ -280,6 +281,9 @@ pub fn build_index(root: &Path, rebuild: bool) -> Result<BuildSummary, String> {
     validate_root(root)?;
     let started = Instant::now();
     let candidates = collect_metadata_candidates(root)?;
+    if candidates.is_empty() {
+        crate::lang::missing_scope(root)?;
+    }
     let cache = if rebuild {
         None
     } else {
@@ -317,6 +321,7 @@ pub fn build_index(root: &Path, rebuild: bool) -> Result<BuildSummary, String> {
             outcomes[index] = Some(ReadOutcome {
                 stub,
                 meta: IndexedFileMeta {
+                    grammar: candidate.language.pack_digest().map(str::to_owned),
                     size: candidate.size,
                     mtime_ns: candidate.mtime_ns,
                     hash,
@@ -339,6 +344,10 @@ pub fn build_index(root: &Path, rebuild: bool) -> Result<BuildSummary, String> {
             let candidate = &candidates[index];
             let result = read_text_candidate(&root.join(&candidate.path)).map(|read| {
                 let reuse = cache.is_some()
+                    && candidate.language.pack_digest()
+                        == cache.as_ref().and_then(|c| {
+                            c.meta.as_ref()?.file(&candidate.path)?.grammar.as_deref()
+                        })
                     && known_hashes
                         .get(&candidate.path)
                         .is_some_and(|hash| hash == &read.hash);
@@ -375,6 +384,7 @@ pub fn build_index(root: &Path, rebuild: bool) -> Result<BuildSummary, String> {
                         ReadOutcome {
                             stub,
                             meta: IndexedFileMeta {
+                                grammar: candidate.language.pack_digest().map(str::to_owned),
                                 size,
                                 mtime_ns,
                                 hash,
@@ -568,6 +578,16 @@ pub fn check_index(root: &Path) -> Result<CheckSummary, String> {
     let mut to_read = Vec::new();
     for (index, candidate) in candidates.iter().enumerate() {
         let old_hash = old_hashes.get(candidate.path.as_str()).copied();
+        if old_hash.is_some()
+            && candidate.language.pack_digest()
+                != meta
+                    .as_ref()
+                    .and_then(|m| m.file(&candidate.path)?.grammar.as_deref())
+        {
+            modified += 1;
+            current_paths.insert(candidate.path.clone());
+            continue;
+        }
         let confirmed = meta.as_ref().is_some_and(|meta| {
             let Some(entry) = meta.file(&candidate.path) else {
                 return false;

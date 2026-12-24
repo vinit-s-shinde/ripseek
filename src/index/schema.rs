@@ -31,6 +31,11 @@ pub const SUPPORTED_SYMBOL_KINDS: &[&str] = &[
     "enum",
     "trait",
     "type",
+    "heading",
+    "key",
+    "element",
+    "rule",
+    "table",
     "interface",
     "impl",
 ];

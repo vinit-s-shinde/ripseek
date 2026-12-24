@@ -221,6 +221,8 @@ pub enum Commands {
     Serve(ServeArgs),
     /// Check for or install a standalone update from GitHub Releases
     Update(UpdateArgs),
+    /// Manage optional native tree-sitter grammars
+    Lang(crate::lang::LangArgs),
 }
 
 /// Arguments for `ripseek update`.

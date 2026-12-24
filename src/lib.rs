@@ -1,6 +1,7 @@
 pub mod ast;
 pub mod cli;
 pub mod index;
+pub mod lang;
 mod loc;
 pub mod mcp;
 pub mod search;
@@ -73,6 +74,7 @@ pub fn execute(mut cli: Cli) -> Result<i32, String> {
             Commands::Test(args) => test::run(args),
             Commands::Pack(args) => index::pack::run(args),
             Commands::Serve(args) => mcp::run(args),
+            Commands::Lang(args) => lang::run(args),
             Commands::Update(args) => tools::update::run(args),
         }
     } else if cli.loc {
@@ -300,6 +302,17 @@ pub(crate) fn search_text_with_provider(
             hits = dedup::dedup_hits(hits);
         }
         if request.shape {
+            for root in &roots {
+                crate::lang::require(root)?;
+            }
+            if !hits
+                .iter()
+                .any(|hit| crate::syntax::LanguageId::from_path(hit.path()).is_some())
+            {
+                for hit in &hits {
+                    crate::lang::require(hit.path())?;
+                }
+            }
             hits = shape::shape_hits_with_index(hits, &roots, provider);
         }
 

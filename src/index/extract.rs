@@ -61,7 +61,10 @@ pub fn extract_file(source: &str, language: LanguageId, parser: &mut Parser) -> 
     let Some(tree) = language.parse_with_parser(parser, source) else {
         return extracted;
     };
-    let declarations = extract_declarations_from_tree(&tree, source);
+    let declarations = match language {
+        LanguageId::Pack(pack) => crate::syntax::pack_declarations(&tree, source, pack.spec),
+        _ => extract_declarations_from_tree(&tree, source),
+    };
 
     let mut declaration_ranges = HashSet::new();
     let mut body_ranges: HashMap<(usize, usize), usize> = HashMap::new();

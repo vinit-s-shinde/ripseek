@@ -10,10 +10,10 @@ const ASSET_HOSTS: &[&str] = &[
     "objects.githubusercontent.com",
 ];
 
-pub(super) struct Transport(Agent);
+pub(crate) struct Transport(Agent);
 
 impl Transport {
-    pub(super) fn new() -> Self {
+    pub(crate) fn new() -> Self {
         // Use rustls with its conventional TLS provider so cargo installation
         // still needs only the C toolchain already used for Tree-sitter.
         #[allow(deprecated)]
@@ -36,8 +36,8 @@ impl Transport {
         Self(config.into())
     }
 
-    pub(super) fn metadata(&self, url: &str, max: usize) -> Result<Vec<u8>, String> {
-        let response = self.get(url, false)?;
+    pub(crate) fn metadata(&self, url: &str, max: usize, asset: bool) -> Result<Vec<u8>, String> {
+        let response = self.get(url, asset)?;
         let mut bytes = Vec::new();
         response
             .into_body()
@@ -51,7 +51,7 @@ impl Transport {
         Ok(bytes)
     }
 
-    pub(super) fn asset(&self, url: &str, size: u64) -> Result<Response<Body>, String> {
+    pub(crate) fn asset(&self, url: &str, size: u64) -> Result<Response<Body>, String> {
         let response = self.get(url, true)?;
         if let Some(length) = response.headers().get("content-length") {
             if length

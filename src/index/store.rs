@@ -55,6 +55,8 @@ struct IndexStamp {
 /// Cached source-file metadata for one indexed path.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct IndexedFileMeta {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grammar: Option<String>,
     pub size: u64,
     pub mtime_ns: u64,
     pub hash: String,
@@ -717,6 +719,7 @@ mod tests {
         files.insert(
             "src/lib.rs".to_string(),
             IndexedFileMeta {
+                grammar: None,
                 size: mem.len(),
                 mtime_ns: mem.modified().ok().and_then(system_time_nanos).unwrap(),
                 hash: "b".repeat(64),

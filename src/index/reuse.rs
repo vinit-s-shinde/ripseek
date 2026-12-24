@@ -114,6 +114,14 @@ impl FreshIndex {
         let meta = store::load_index_meta(&index_path, &mapped);
 
         let candidates = build::collect_metadata_candidates(&index_root).ok()?;
+        if candidates.iter().any(|c| {
+            c.language.pack_digest()
+                != meta
+                    .as_ref()
+                    .and_then(|m| m.file(&c.path)?.grammar.as_deref())
+        }) {
+            return None;
+        }
         let candidate_by_path: HashMap<&str, &CandidateMeta> = candidates
             .iter()
             .map(|candidate| (candidate.path.as_str(), candidate))
@@ -417,6 +425,12 @@ impl LoadedIndex {
     pub(crate) fn fresh_file(&self, index_rel: &str, size: u64, mtime_ns: u64) -> Option<usize> {
         let file_id = *self.file_ids.get(index_rel)? as usize;
         let entry = self.meta.file(index_rel)?;
+        if entry.grammar.is_some()
+            && crate::lang::resolve(Path::new(index_rel)).ok()??.digest
+                != *entry.grammar.as_ref()?
+        {
+            return None;
+        }
         if entry.size != size || entry.mtime_ns == 0 || entry.mtime_ns != mtime_ns {
             return None;
         }
