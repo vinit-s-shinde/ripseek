@@ -496,6 +496,10 @@ const inlineCode =
 	function detectPlatform(): PlatformId | null {
 		const nav = navigator as Navigator & { userAgentData?: { platform?: string } };
 		const raw = `${nav.userAgentData?.platform ?? ''} ${nav.platform ?? ''} ${nav.userAgent ?? ''}`.toLowerCase();
+		const isMobile =
+			/android|iphone|ipad|ipod|mobile|ios/i.test(raw) ||
+			(nav.platform === 'MacIntel' && nav.maxTouchPoints > 1);
+		if (isMobile) return null;
 
 		if (raw.includes('win')) return 'windows';
 		if (raw.includes('mac') || raw.includes('darwin')) return 'macos';
@@ -541,13 +545,10 @@ const inlineCode =
 
 <style>
 	[data-os-card][data-detected='true'] {
-		border-color: rgb(232 196 249 / 0.65);
-		background:
-			linear-gradient(180deg, rgb(188 82 238 / 0.12), rgb(12 15 25 / 0.85));
-		box-shadow:
-			0 0 0 1px rgb(232 196 249 / 0.25),
-			0 20px 55px -32px rgb(188 82 238 / 0.85);
-		transform: translateY(-2px);
+		border-color: rgb(148 163 184 / 0.55);
+		background: rgb(24 28 42 / 0.9);
+		box-shadow: 0 10px 24px -24px rgb(0 0 0 / 0.85);
+		transform: translateY(-1px);
 	}
 
 	[data-os-download] {
@@ -559,13 +560,14 @@ const inlineCode =
 	}
 
 	[data-os-download][data-detected='true'] {
-		border-color: transparent;
-		background: linear-gradient(83.21deg, #3245ff 0%, #8b5cf6 55%, #b845ed 100%);
+		border-color: rgb(148 163 184 / 0.7);
+		background: rgb(38 43 58 / 0.9);
 		color: #ffffff;
-		box-shadow: 0 12px 30px -16px rgb(139 92 246 / 0.9);
+		box-shadow: none;
 	}
 
 	[data-os-download][data-detected='true']:hover {
-		filter: brightness(1.08);
+		background: rgb(48 54 72 / 0.95);
+		filter: none;
 	}
 </style>

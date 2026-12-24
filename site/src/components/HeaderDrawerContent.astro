@@ -9,7 +9,6 @@ const base = import.meta.env.BASE_URL.endsWith('/')
 	: `${import.meta.env.BASE_URL}/`;
 
 const githubUrl = 'https://github.com/vinit-s-shinde/ripseek';
-const releasesUrl = `${githubUrl}/releases/tag/${APP_VERSION_TAG}`;
 
 type NavItem = {
 	href: string;
@@ -22,7 +21,7 @@ const nav: NavItem[] = [
 	{ href: `${base}docs/`, label: 'Docs', prefetch: true },
 	{ href: `${base}download/`, label: 'Download', prefetch: true },
 	{ href: `${base}benchmarks/`, label: 'Benchmarks', prefetch: true },
-	{ href: releasesUrl, label: `Releases (${APP_VERSION_TAG})`, external: true },
+	{ href: `${base}releases/`, label: `Releases (${APP_VERSION_TAG})`, prefetch: true },
 	{ href: githubUrl, label: 'GitHub', external: true },
 ];
 ---

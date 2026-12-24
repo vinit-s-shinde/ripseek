@@ -8,7 +8,6 @@ const base = import.meta.env.BASE_URL.endsWith('/')
 	: `${import.meta.env.BASE_URL}/`;
 
 const githubUrl = 'https://github.com/vinit-s-shinde/ripseek';
-const releasesUrl = `${githubUrl}/releases/tag/${APP_VERSION_TAG}`;
 const links = [
 	{ href: `${base}docs/`, label: 'Docs' },
 	{ href: `${base}download/`, label: 'Download' },
@@ -88,8 +87,7 @@ const links = [
 			<a href={`${base}docs/`} data-astro-prefetch>Docs</a>
 			<a href={`${base}download/`} data-astro-prefetch>Download</a>
 			<a href={`${base}benchmarks/`} data-astro-prefetch>Benchmarks</a>
-			<a href={`${base}releases/`} data-astro-prefetch>Releases</a>
-			<a href={releasesUrl} target="_blank" rel="noopener noreferrer">Releases ({APP_VERSION_TAG})</a>
+			<a href={`${base}releases/`} data-astro-prefetch>Releases ({APP_VERSION_TAG})</a>
 			<a href={githubUrl} target="_blank" rel="noopener noreferrer">GitHub</a>
 		</nav>
 	</div>
