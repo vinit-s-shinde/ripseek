@@ -386,7 +386,7 @@ REVIEW_SCHEMA["properties"]["findings"]["items"]["properties"]["side"]["enum"] =
 REVIEW_CATEGORIES = {"Bug", "Edge Case", "Performance", "Maintainability", "Test Coverage"}
 REVIEW_SCHEMA["properties"]["findings"]["items"]["properties"]["category"]["enum"] = sorted(REVIEW_CATEGORIES)
 REVIEW_SCHEMA["properties"]["overview"] = {
-    "type": "array", "items": {"type": "string"}, "minItems": 2, "maxItems": 4,
+    "type": "array", "items": {"type": "string"},
 }
 REVIEW_SCHEMA["required"].append("overview")
 CATEGORIES = {"Performance", "Feature", "Security", "Reliability"}
