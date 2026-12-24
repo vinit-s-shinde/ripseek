@@ -211,7 +211,9 @@ fn parse_blame_target(raw: &str) -> Result<(PathBuf, Option<(usize, usize)>), St
                 {
                     return Err(format!("invalid line range in '{raw}': expected START-END"));
                 }
-                let start: usize = start_text.parse().unwrap();
+                let start: usize = start_text
+                    .parse()
+                    .map_err(|_| format!("invalid line range in '{raw}': value is too large"))?;
                 let end: usize = end_text
                     .parse()
                     .map_err(|_| format!("invalid line range in '{raw}': value is too large"))?;
