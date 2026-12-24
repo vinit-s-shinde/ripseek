@@ -12,6 +12,11 @@ pub enum LanguageId {
     Python,
     TypeScript,
     Tsx,
+    Go,
+    C,
+    Bash,
+    Ruby,
+    Php,
     JavaScript,
 }
 
@@ -26,6 +31,11 @@ impl LanguageId {
             "ts" | "mts" | "cts" => Some(Self::TypeScript),
             "tsx" => Some(Self::Tsx),
             "js" | "jsx" | "mjs" | "cjs" => Some(Self::JavaScript),
+            "go" => Some(Self::Go),
+            "c" | "h" => Some(Self::C),
+            "sh" | "bash" => Some(Self::Bash),
+            "rb" | "rake" | "gemspec" => Some(Self::Ruby),
+            "php" | "phtml" => Some(Self::Php),
             _ => None,
         }
     }
@@ -38,6 +48,11 @@ impl LanguageId {
             Self::Python => "python",
             Self::TypeScript => "typescript",
             Self::Tsx => "tsx",
+            Self::Go => "go",
+            Self::C => "c",
+            Self::Bash => "bash",
+            Self::Ruby => "ruby",
+            Self::Php => "php",
             Self::JavaScript => "javascript",
         }
     }
@@ -49,6 +64,11 @@ impl LanguageId {
             Self::Python => tree_sitter_python::LANGUAGE.into(),
             Self::TypeScript => tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
             Self::Tsx => tree_sitter_typescript::LANGUAGE_TSX.into(),
+            Self::Go => tree_sitter_go::LANGUAGE.into(),
+            Self::C => tree_sitter_c::LANGUAGE.into(),
+            Self::Bash => tree_sitter_bash::LANGUAGE.into(),
+            Self::Ruby => tree_sitter_ruby::LANGUAGE.into(),
+            Self::Php => tree_sitter_php::LANGUAGE_PHP.into(),
             Self::JavaScript => tree_sitter_javascript::LANGUAGE.into(),
         }
     }
@@ -207,7 +227,12 @@ fn visit_node(node: Node<'_>, source: &str, declarations: &mut Vec<ExtractedDecl
         return;
     }
 
-    if let Some(symbol_kind) = symbol_kind(node, source) {
+    if let Some(symbol_kind) = symbol_kind(node, source).filter(|_| {
+        !(kind == "import_declaration"
+            && node
+                .named_child(0)
+                .is_some_and(|child| matches!(child.kind(), "import_spec" | "import_spec_list")))
+    }) {
         declarations.push(make_symbol(node, source, symbol_kind));
     }
 
@@ -274,6 +299,39 @@ fn symbol_kind_for_declaration(node: Node<'_>, source: &str) -> Option<&'static 
         "use_declaration" | "import_declaration" | "import_statement" | "import_from_statement" => {
             Some("import")
         }
+        "import_spec"
+        | "preproc_include"
+        | "include_expression"
+        | "include_once_expression"
+        | "require_expression"
+        | "require_once_expression"
+        | "namespace_use_declaration" => Some("import"),
+        "command" if has_import_name(node, "name", source, &["source", "."]) => Some("import"),
+        "call"
+            if node.child_by_field_name("receiver").is_none()
+                && has_import_name(
+                    node,
+                    "method",
+                    source,
+                    &["require", "require_relative", "load"],
+                ) =>
+        {
+            Some("import")
+        }
+        "type_spec" | "type_alias" => match node.child_by_field_name("type")?.kind() {
+            "struct_type" => Some("struct"),
+            "interface_type" => Some("interface"),
+            _ => Some("type"),
+        },
+        "type_definition" => Some("type"),
+        "struct_specifier" | "union_specifier" if node.child_by_field_name("body").is_some() => {
+            Some("struct")
+        }
+        "enum_specifier" if node.child_by_field_name("body").is_some() => Some("enum"),
+        "class" | "module" if *node.language() == tree_sitter_ruby::LANGUAGE.into() => {
+            Some("class")
+        }
+        "trait_declaration" => Some("trait"),
         "class_declaration"
         | "abstract_class_declaration"
         | "record_declaration"
@@ -295,7 +353,10 @@ fn symbol_kind_for_declaration(node: Node<'_>, source: &str) -> Option<&'static 
                 Some("function")
             }
         }
-        "method_declaration"
+        "method"
+        | "singleton_method"
+        | "method_elem"
+        | "method_declaration"
         | "constructor_declaration"
         | "compact_constructor_declaration"
         | "method_definition"
@@ -303,6 +364,31 @@ fn symbol_kind_for_declaration(node: Node<'_>, source: &str) -> Option<&'static 
         | "abstract_method_signature" => Some("method"),
         _ => None,
     }
+}
+
+fn has_import_name(node: Node<'_>, field: &str, source: &str, names: &[&str]) -> bool {
+    node.child_by_field_name(field)
+        .is_some_and(|name| names.contains(&node_text(name, source)))
+}
+
+fn declaration_name(node: Node<'_>) -> Option<Node<'_>> {
+    if let Some(name) = node.child_by_field_name("name") {
+        return Some(name);
+    }
+    if matches!(node.kind(), "function_definition" | "type_definition") {
+        let mut declarator = node.child_by_field_name("declarator")?;
+        loop {
+            if matches!(declarator.kind(), "identifier" | "type_identifier") {
+                return Some(declarator);
+            }
+            declarator = declarator.child_by_field_name("declarator").or_else(|| {
+                (declarator.kind() == "parenthesized_declarator")
+                    .then(|| declarator.named_child(0))
+                    .flatten()
+            })?;
+        }
+    }
+    None
 }
 
 fn is_method_context(node: Node<'_>, _source: &str) -> bool {
@@ -317,7 +403,17 @@ fn is_method_context(node: Node<'_>, _source: &str) -> bool {
 }
 
 fn symbol_body(node: Node<'_>) -> Option<Node<'_>> {
-    node.child_by_field_name("body")
+    node.child_by_field_name("body").or_else(|| {
+        if node.kind() != "type_spec" {
+            return None;
+        }
+        let ty = node.child_by_field_name("type")?;
+        match ty.kind() {
+            "struct_type" => ty.named_child(0),
+            "interface_type" => Some(ty),
+            _ => None,
+        }
+    })
 }
 
 fn make_symbol(node: Node<'_>, source: &str, kind: &'static str) -> ExtractedDeclaration {
@@ -333,9 +429,12 @@ fn make_symbol_span(
     kind: &'static str,
 ) -> ExtractedDeclaration {
     let line = outer.start_position().row + 1;
-    let name = declaration
-        .child_by_field_name("name")
-        .map(|name_node| node_text(name_node, source).to_string());
+    // Indexed imports retain their signature, without a separate alias/name.
+    let name = if kind == "import" && matches!(declaration.kind(), "command" | "import_spec") {
+        None
+    } else {
+        declaration_name(declaration).map(|name_node| node_text(name_node, source).to_string())
+    };
     let body = symbol_body(declaration);
     let (signature, signature_end) = if kind == "import" {
         (
@@ -344,10 +443,15 @@ fn make_symbol_span(
         )
     } else if let Some(body_node) = body {
         let start = outer.start_byte();
-        let end = body_node
-            .start_byte()
-            .max(start)
-            .min(declaration.end_byte());
+        let body_start = if body_node.kind() == "interface_type" {
+            body_node
+                .children(&mut body_node.walk())
+                .find(|child| child.kind() == "{")
+                .map_or(body_node.start_byte(), |brace| brace.start_byte())
+        } else {
+            body_node.start_byte()
+        };
+        let end = body_start.max(start).min(declaration.end_byte());
         (normalize_signature(&source[start..end]), end)
     } else {
         (

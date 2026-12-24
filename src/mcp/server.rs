@@ -134,7 +134,7 @@ impl RipseekServer {
     /// Outline code structure with tree-sitter.
     #[tool(
         name = "map",
-        description = "Render a tree-sitter structural outline of a file or directory (symbols, imports, and signatures) without function bodies.",
+        description = "Render a tree-sitter structural outline of a file or directory across ten built-in languages (symbols, imports, and signatures) without function bodies.",
         annotations(
             title = "Map structure",
             read_only_hint = true,

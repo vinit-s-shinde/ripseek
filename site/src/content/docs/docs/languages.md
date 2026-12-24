@@ -1,12 +1,12 @@
 ---
 title: Supported Languages & Symbol Maps
-description: All 22 ripseek language presets, the six tree-sitter grammar variants behind map, sym, search --shape, index/impact/pack, and edit checks, symbol kinds, extraction rules, supported text/config files, and what gets skipped.
+description: All 22 ripseek language presets, the eleven tree-sitter grammar variants behind map, sym, search --shape, index/impact/pack, and edit checks, symbol kinds, extraction rules, supported text/config files, and what gets skipped.
 ---
 
 `ripseek` has two language-aware systems that serve different purposes:
 
 1. **Search presets (`-t, --type`)** filter candidate files by extension so searches stay fast and focused. There are **22 canonical presets** with aliases.
-2. **Tree-sitter parsing (`map`, `sym`, `search --shape`, `index`/`impact`/`pack`, and `edit` syntax checks)** understands six grammar variants across five language families: Rust, Java, Python, TypeScript, TSX, and JavaScript. `map` turns those parse trees into structural outlines, `sym` extracts exact definitions, `--shape` annotates enclosing symbols, and `index` extracts symbol/import/call nodes into `.ripseek/index.bin`.
+2. **Tree-sitter parsing (`map`, `sym`, `search --shape`, `index`/`impact`/`pack`, and `edit` syntax checks)** understands eleven grammar variants across ten language families: Rust, Java, Python, TypeScript/TSX, JavaScript/JSX, Go, C, Bash, Ruby, and PHP. `map` turns those parse trees into structural outlines, `sym` extracts exact definitions, `--shape` annotates enclosing symbols, and `index` extracts symbol/import/call nodes into `.ripseek/index.bin`.
 
 Presets are extension-based (not content or shebang sniffing). For deeper type-aware navigation (such as full trait resolution or dynamic dispatch), pair `ripseek` with your language server or compiler.
 
@@ -21,15 +21,15 @@ Presets are extension-based (not content or shebang sniffing). For deeper type-a
 | `python` | `py` | `.py`, `.pyi` | Parsed (Python) |
 | `typescript` | `ts` | `.ts`, `.tsx`, `.mts`, `.cts` | `.ts`/`.mts`/`.cts` parsed as TypeScript; `.tsx` parsed as TSX |
 | `javascript` | `js` | `.js`, `.jsx`, `.mjs`, `.cjs` | Parsed (JavaScript) |
-| `go` | — | `.go` | Omitted by `map` |
-| `c` | — | `.c`, `.h` | Omitted by `map` |
-| `cpp` | `c++`, `cxx` | `.cpp`, `.cc`, `.cxx`, `.hpp`, `.hh`, `.hxx`, `.h` | Omitted by `map` |
+| `go` | — | `.go` | Parsed (Go) |
+| `c` | — | `.c`, `.h` | Parsed (C) |
+| `cpp` | `c++`, `cxx` | `.cpp`, `.cc`, `.cxx`, `.hpp`, `.hh`, `.hxx`, `.h` | Only `.h` is parsed (as C) |
 | `csharp` | `cs`, `c#` | `.cs` | Omitted by `map` |
-| `ruby` | `rb` | `.rb`, `.rake` | Omitted by `map` |
-| `php` | — | `.php` | Omitted by `map` |
+| `ruby` | `rb` | `.rb`, `.rake` | Parsed (Ruby) |
+| `php` | — | `.php` | Parsed (PHP) |
 | `kotlin` | `kt` | `.kt`, `.kts` | Omitted by `map` |
 | `swift` | — | `.swift` | Omitted by `map` |
-| `shell` | `sh`, `bash` | `.sh`, `.bash`, `.zsh`, `.fish` | Omitted by `map` |
+| `shell` | `sh`, `bash` | `.sh`, `.bash`, `.zsh`, `.fish` | `.sh` and `.bash` parsed as Bash |
 | `html` | — | `.html`, `.htm` | Omitted by `map` |
 | `css` | — | `.css` | Omitted by `map` |
 | `json` | — | `.json` | Reported as text/config (`supported: false`, line count only) |
@@ -40,6 +40,8 @@ Presets are extension-based (not content or shebang sniffing). For deeper type-a
 | `xml` | — | `.xml` | Omitted by `map` |
 
 Notes:
+
+- AST parsing treats `.h` as C. C++ and C# are available as search presets.
 
 - Extension matching is case-insensitive. `.h` is included by both `c` and `cpp`; `.tsx` is included by `typescript` and parsed with the TSX grammar in `map`.
 - Presets are only file filters. A file named `script.py` containing JSON is still treated as Python by `-t python`.
@@ -52,8 +54,8 @@ ripseek -a -t ts -t tsx "createContext" .
 # Preset and extension filters are AND-ed
 ripseek -a -t typescript -e tsx "createContext" .
 
-# A preset that map does not parse still works for search
-ripseek -a -t go "func main" .
+# A preset can filter files without a built-in grammar
+ripseek -a -t cpp "int main" .
 ```
 
 ## What `map` parses with tree-sitter
@@ -68,8 +70,15 @@ ripseek -a -t go "func main" .
 | TypeScript | `.ts`, `.mts`, `.cts` | `tree-sitter-typescript` (TypeScript grammar) | `typescript` |
 | TSX | `.tsx` | `tree-sitter-typescript` (TSX grammar) | `tsx` |
 | JavaScript | `.js`, `.jsx`, `.mjs`, `.cjs` | `tree-sitter-javascript` | `javascript` |
+| Go | `.go` | `tree-sitter-go` | `go` |
+| C | `.c`, `.h` | `tree-sitter-c` | `c` |
+| Bash | `.sh`, `.bash` | `tree-sitter-bash` | `bash` |
+| Ruby | `.rb`, `.rake`, `.gemspec` | `tree-sitter-ruby` | `ruby` |
+| PHP | `.php`, `.phtml` | `tree-sitter-php` | `php` |
 
 Files with these extensions are parsed in parallel, one reused parser per worker. A supported file with no declarations is still reported with `supported: true` and an empty `symbols` array (text output: `(0 symbols)`).
+
+Existing binary indexes use the same format. Run `ripseek index` to discover newly supported source files and reuse existing file stubs.
 
 ### Recognized text/config files
 
@@ -81,8 +90,9 @@ Files with these extensions are parsed in parallel, one reused parser per worker
 
 | `kind` | Grammar nodes (examples) |
 | --- | --- |
-| `import` | Rust `use`, Java `import`, Python `import`/`from`, JS/TS `import` statements and `export ... from "..."` re-exports |
-| `class` | Rust/JS/TS/Python classes, Java classes and records |
+| `type` | Go type declarations and aliases, C typedefs |
+| `import` | Go imports, C includes, Bash source commands, Ruby requires, PHP imports and includes. Rust `use`, Java `import`, Python `import`/`from`, JS/TS `import` statements and `export ... from "..."` re-exports |
+| `class` | JS/TS, Python, Ruby, PHP, and Java classes, plus Java records |
 | `interface` | TypeScript and Java interfaces |
 | `struct` | Rust structs |
 | `enum` | Rust, Java, JS/TS, and Python enums |

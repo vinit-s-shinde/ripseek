@@ -31,7 +31,7 @@ ripseek -a -l -F --max-tokens 2000 "entry_point" src tests
 ripseek read src/main.rs:1-80 src/config.rs:1-60
 ```
 
-The map shows imports, types, and signatures for Rust, Java, Python, TypeScript/TSX, and JavaScript/JSX. Supported config files (`.toml`, `.json`, `.md`, `.astro`) show only their path and line count.
+The map shows imports, types, and signatures for Rust, Java, Python, TypeScript/TSX, JavaScript/JSX, Go, C, Bash, Ruby, and PHP. Supported config files (`.toml`, `.json`, `.md`, `.astro`) show only their path and line count.
 
 ## Trace a symbol, its usages, and its blast radius
 

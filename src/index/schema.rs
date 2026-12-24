@@ -30,6 +30,7 @@ pub const SUPPORTED_SYMBOL_KINDS: &[&str] = &[
     "struct",
     "enum",
     "trait",
+    "type",
     "interface",
     "impl",
 ];

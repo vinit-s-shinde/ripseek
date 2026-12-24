@@ -156,7 +156,7 @@ ripseek -a -F 'foo.bar(' .
 ### Map, read, edit, and filter errors
 
 ```powershell
-# 1. Structural outline with tree-sitter (Rust, Java, Python, TypeScript, JavaScript)
+# 1. Structural outline with tree-sitter (Rust, Java, Python, TypeScript/TSX, JavaScript/JSX, Go, C, Bash, Ruby, and PHP)
 ripseek map src --max-lines 120
 
 # 2. Read multiple files and inclusive 1-indexed line ranges in one call

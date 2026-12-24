@@ -237,13 +237,22 @@ pub fn is_public_symbol(meta: &SymbolMeta) -> bool {
         "python" => !meta.name.starts_with('_'),
         "java" => contains_identifier(signature, "public"),
         "typescript" | "tsx" | "javascript" => contains_identifier(signature, "export"),
+        "go" => meta.name.chars().next().is_some_and(char::is_uppercase),
+        "c" => !contains_identifier(signature, "static"),
+        "php" => {
+            !contains_identifier(signature, "private")
+                && !contains_identifier(signature, "protected")
+        }
         _ => false,
     }
 }
 
 /// True for type-like declarations that form schema or API contracts.
 pub fn is_type_declaration(kind: &str) -> bool {
-    matches!(kind, "class" | "struct" | "enum" | "trait" | "interface")
+    matches!(
+        kind,
+        "class" | "struct" | "enum" | "trait" | "interface" | "type"
+    )
 }
 
 /// True when `text` contains `needle` as a whole identifier token.

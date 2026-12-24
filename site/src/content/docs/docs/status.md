@@ -14,7 +14,7 @@ description: Current ripseek status — verified features including the warm MCP
 | Area | Status | Details |
 | --- | --- | --- |
 | Core search | Stable | Parallel ignore-aware traversal, byte regex/literal engines, smart-case, all output modes, filters, caps, JSONL, stats, `--outline`/`--shape`/`--dedup` |
-| `ripseek map` / `sym` | Stable | Tree-sitter outlines for Rust, Java, Python, TypeScript/TSX, and JavaScript/JSX; text/config reporting; exact symbol extraction; `--json`/`--signature-only` |
+| `ripseek map` / `sym` | Stable | Tree-sitter outlines for Rust, Java, Python, TypeScript/TSX, JavaScript/JSX, Go, C, Bash, Ruby, and PHP; text/config reporting; exact symbol extraction; `--json`/`--signature-only` |
 | `ripseek read` | Stable | Batch files/ranges, mmap + lazy line scanning, warnings/errors, JSONL, `--session`/`--delta` hash stubs |
 | `ripseek edit` / `undo` | Stable | JSON batch input, unique-match validation, whitespace fallback, atomic temp-file writes, diff, syntax warnings, checkpoints, opt-in hooks, and checkpoint restore |
 | `ripseek index` / `impact` / `pack` | Stable | Validated incremental `rkyv`/`mmap` index, blast-radius and contract analysis, `hk-relax` diffusion, token-budgeted context packing |
@@ -88,7 +88,7 @@ The items below come from the project roadmap. They are directions, not guarante
 - **UTF-8 text for content output:** content searches skip files with NUL bytes or invalid UTF-8; count/list modes scan raw bytes and binary detection can stop early when a scan exits at the first hit.
 - **Line-oriented matching:** patterns cannot span lines, and `-c` counts matching lines, not per-line occurrences.
 - **Extension-based presets:** `-t` filters by extension only; it does not inspect content or shebangs.
-- **Map is an outline, not a semantic index:** it covers six tree-sitter grammar variants across five language families, strips function bodies, does not follow symlinks, and reports other recognized text/config files only with a line count.
+- **Map is an outline, not a semantic index:** it covers eleven tree-sitter grammar variants across ten language families, strips function bodies, does not follow symlinks, and reports other recognized text/config files only with a line count.
 - **Edit is literal and uniqueness-enforced:** no regex, fuzzy, or semantic refactoring; tree-sitter syntax warnings are advisory and do not block writes; each rename is atomic but the batch is not a crash-transaction across files.
 - **Err is heuristic:** it targets common compiler/runtime/test output formats; `stdin` is null so interactive commands will not work.
 - **Sorting trades concurrency for determinism:** `--sort` is single-threaded, and token budgets cannot stop scanning early under `--sort`.
