@@ -75,8 +75,9 @@ class ReviewTests(unittest.TestCase):
         self.assertEqual(len(selected), 1)
         self.assertEqual(omitted, 4)
         self.assertEqual(anchors, {"src/lib.rs": {"added": {4: "++ code line"}, "removed": {4: "old line"}}})
-        valid = {"path": "src/lib.rs", "side": "added", "line": 4, "quote": "code line",
-                 "problem": "A regression", "fix": "Handle it"}
+        valid = {"path": "src/lib.rs", "side": "added", "line": 4, "category": "Edge Case",
+                 "quote": "code line", "problem": "A regression", "fix": "Handle it",
+                 "suggestion": "return Err(error);"}
         removed = {**valid, "side": "removed", "quote": "old line"}
         findings = agent.valid_findings({"findings": [valid, {**valid, "line": 3}, removed]}, anchors)
         self.assertEqual(list(findings), [valid, removed])
@@ -91,15 +92,40 @@ class ReviewTests(unittest.TestCase):
         mcp.assert_not_called()
 
     def test_bot_body_is_sha_scoped_and_neutralizes_mentions(self):
-        finding = {"path": "a file.rs", "side": "added", "line": 2,
-                   "problem": "@maintainer <script>", "fix": "Check this."}
-        body = agent.review_comment("owner/repo", 42, "abcdef", [finding, {**finding, "side": "removed"}], 1, 2)
+        finding = {"path": "a file.rs", "side": "added", "line": 2, "category": "Bug",
+                   "problem": "@maintainer <script>", "fix": "Check this.",
+                   "suggestion": "return Err(\"bad input\");"}
+        overview = ["Parses user supplied ranges.", "The diff has a panic risk on oversized input."]
+        body = agent.review_comment("owner/repo", 42, "abcdef", overview,
+                                    [finding, {**finding, "side": "removed"}], 1, 2)
         self.assertTrue(body.startswith(agent.MARKER))
+        self.assertIn("### Pull Request Overview", body)
+        self.assertIn("- Parses user supplied ranges.", body)
+        self.assertIn("### `a file.rs`", body)
+        self.assertIn("**Bug**", body)
+        self.assertIn("```suggestion\nreturn Err(\"bad input\");\n```", body)
         self.assertIn("a%20file.rs#L2", body)
         self.assertIn("2 file(s) omitted", body)
         self.assertIn("/pull/42/files", body)
         self.assertNotIn("@maintainer", body)
         self.assertNotIn("<script>", body)
+
+    def test_review_keeps_constructive_categories_and_filters_bad_line_evidence(self):
+        anchors = {"src/lib.rs": {"added": {10: "return Ok(value);"}, "removed": {9: "unwrap()"}}}
+        suggestion = {"path": "src/lib.rs", "side": "added", "line": 10,
+                      "category": "Maintainability", "quote": "Ok(value)",
+                      "problem": "Propagate the conversion error.", "fix": "Use a fallible conversion.",
+                      "suggestion": "return value.try_into();"}
+        invalid = {**suggestion, "line": 11}
+        wrong_category = {**suggestion, "category": "Style"}
+        kept = list(agent.valid_findings({"findings": [suggestion, invalid, wrong_category]}, anchors))
+        self.assertEqual(kept, [suggestion])
+
+    def test_review_schema_requires_overview_and_copyable_suggestions(self):
+        self.assertIn("overview", agent.REVIEW_SCHEMA["required"])
+        fields = agent.REVIEW_SCHEMA["properties"]["findings"]["items"]["properties"]
+        self.assertIn("suggestion", fields)
+        self.assertEqual(set(fields["category"]["enum"]), agent.REVIEW_CATEGORIES)
 
 
 class BridgeTests(unittest.TestCase):
@@ -160,6 +186,18 @@ class BridgeTests(unittest.TestCase):
             with self.assertRaises(agent.QuotaError):
                 agent.Gemini("fixture-key").turn([])
         send.assert_called_once()
+
+    def test_transient_gemini_503_retries_once(self):
+        unavailable = HTTPError("https://example.invalid", 503, "Unavailable", {}, None)
+        response = io.BytesIO(b'{"status":"completed","steps":[]}')
+        gemini = agent.Gemini("fixture-key")
+        with (patch.object(agent, "urlopen", side_effect=[unavailable, response]) as send,
+              patch.object(agent.time, "sleep") as sleep,
+              patch.object(agent.time, "monotonic", return_value=100.0)):
+            gemini.turn([])
+        self.assertEqual(gemini.requests, 2)
+        self.assertEqual(send.call_count, 2)
+        self.assertEqual(sleep.call_args.args[0], agent.PACE_SECONDS)
 
     @unittest.skipUnless(os.environ.get("RIPSEEK_AGENT_TEST_BINARY"), "optional native ripseek smoke test")
     def test_native_stdio_discovery_and_read(self):
