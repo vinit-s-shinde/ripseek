@@ -619,7 +619,7 @@ mod tests {
             .unwrap_err()
             .contains("wrong ripseek version"));
         stage.verify_version(&Version::new(1, 2, 4)).unwrap();
-        assert_eq!(fs::read(path).unwrap(), b"previous executable");
+        assert_eq!(fs::read(&path).unwrap(), b"previous executable");
     }
 
     #[cfg(unix)]
