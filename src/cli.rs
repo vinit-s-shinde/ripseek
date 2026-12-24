@@ -219,7 +219,7 @@ pub enum Commands {
     Pack(PackArgs),
     /// Run ripseek as a long-lived service (native MCP server over stdio)
     Serve(ServeArgs),
-    /// Explicitly check for or install a verified official binary update
+    /// Check for or install a standalone update from GitHub Releases
     Update(UpdateArgs),
 }
 
@@ -230,7 +230,7 @@ pub struct UpdateArgs {
     #[arg(long, conflicts_with = "force")]
     pub check: bool,
 
-    /// Reinstall the same verified version or upgrade a standalone installation
+    /// Reinstall the same release or upgrade a standalone installation
     #[arg(long)]
     pub force: bool,
 }

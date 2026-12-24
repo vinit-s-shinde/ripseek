@@ -254,9 +254,19 @@ More details:
 - **`--` before literal words and leading dashes.** Without it, `map`, `read`, `edit`, `err`, `serve`, and the other subcommands are parsed as subcommands.
 - **`read` range parsing is suffix-based.** A Windows drive letter such as `C:\work\file.rs` stays part of the path; only a trailing `:LINE` or `:START-END` is treated as a range.
 
+## Upgrade ripseek
+
+For a standalone copy installed from GitHub Releases, run `ripseek update`. Use `ripseek update --check` to check the latest stable version without replacing your executable.
+
+| Installation | Upgrade command |
+| --- | --- |
+| Homebrew | `brew upgrade ripseek` |
+| Scoop | `scoop update ripseek` |
+| Cargo | `cargo install ripseek --force` |
+
 ## Next steps
 
-- See [Secure updates](/docs/commands/update/) for standalone updates, reinstalls, and package-manager upgrade commands.
+- See [Update and recovery](/docs/commands/update/) for standalone updates, reinstalls, and package-manager upgrade commands.
 - Follow the [Overview & Quick Start](/docs/) for your first searches.
 - Review [Troubleshooting & FAQ](/docs/troubleshooting/) for compile, PATH, and flag issues.
 - See every flag and exit code in the [CLI Reference](/docs/cli-reference/).

@@ -1,13 +1,10 @@
 use super::{Asset, Target, RELEASES};
 use crate::tools::hash::Sha256;
-use semver::Version;
 #[cfg(unix)]
 use std::fs::File;
 use std::fs::{self, Metadata, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
 
 #[cfg(windows)]
 mod windows;
@@ -77,7 +74,8 @@ impl<'a> Stage<'a> {
                 if cfg!(windows) {
                     name.eq_ignore_ascii_case(target.installed_name())
                 } else {
-                    name == target.installed_name() || name == target.asset()
+                    name == target.installed_name()
+                        || matches!(name, "ripseek-linux" | "ripseek-macos")
                 }
             })
         {
@@ -119,41 +117,41 @@ impl<'a> Stage<'a> {
         input: impl Read,
         asset: &Asset,
         target: Target,
-        version: &Version,
     ) -> Result<(), String> {
-        let mut options = OpenOptions::new();
-        options.create_new(true).read(true).write(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = options
-            .open(&self.new_binary)
-            .map_err(|err| format!("cannot create the staged executable: {err}"))?;
-        self.owns_new_binary = true;
-        write_verified(input, &mut file, asset.size, &asset.sha256)?;
-        validate_binary_format(&mut file, target)?;
-        file.set_permissions(self.original.permissions())
-            .map_err(|err| format!("cannot set staged executable permissions: {err}"))?;
-        file.sync_all()
-            .map_err(|err| format!("cannot flush the staged executable: {err}"))?;
-        drop(file);
-        #[cfg(windows)]
-        let checked_file = windows::open_verified(&self.new_binary);
-        #[cfg(not(windows))]
-        let checked_file = OpenOptions::new().read(true).open(&self.new_binary);
-        let mut checked_file = checked_file.map_err(|err| {
-            format!("cannot reopen the staged executable for final verification: {err}")
-        })?;
-        write_verified(
-            (&mut checked_file).take(asset.size + 1),
-            io::sink(),
-            asset.size,
-            &asset.sha256,
-        )?;
-        platform_verify(&self.new_binary)?;
-        self.verify_version(version)?;
+        let archive_path = self.directory.join("download");
+        let mut archive = OpenOptions::new()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .open(&archive_path)
+            .map_err(|err| format!("cannot stage archive: {err}"))?;
+        let extracted = (|| {
+            write_verified(input, &mut archive, asset.size, asset.digest.as_deref())?;
+            archive.rewind().map_err(|err| err.to_string())?;
+            let mut binary = OpenOptions::new()
+                .create_new(true)
+                .read(true)
+                .write(true)
+                .open(&self.new_binary)
+                .map_err(|err| format!("cannot stage executable: {err}"))?;
+            self.owns_new_binary = true;
+            extract(archive, &mut binary, target)
+                .map_err(|err| format!("cannot extract release binary: {err}"))?;
+            validate_binary_format(&mut binary, target)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                binary
+                    .set_permissions(fs::Permissions::from_mode(0o755))
+                    .map_err(|err| format!("cannot set executable permissions: {err}"))?;
+            }
+            binary
+                .sync_all()
+                .map_err(|err| format!("cannot flush executable: {err}"))
+        })();
+        let cleanup = fs::remove_file(archive_path);
+        extracted?;
+        cleanup.map_err(|err| format!("cannot remove staging archive: {err}"))?;
 
         let actual = fs::symlink_metadata(self.exe)
             .map_err(|err| format!("cannot recheck the installed executable: {err}"))?;
@@ -168,73 +166,7 @@ impl<'a> Stage<'a> {
         let directory_info = fs::metadata(parent)
             .map_err(|err| format!("cannot recheck the install directory: {err}"))?;
         validate_install(&actual, &directory_info)?;
-        let result = self.replace();
-        drop(checked_file);
-        result
-    }
-
-    fn verify_version(&self, version: &Version) -> Result<(), String> {
-        // Run only after manifest, digest, format, and OS verification. This
-        // catches an incompatible loader or a release built with the wrong version.
-        let mut command = Command::new(&self.new_binary);
-        command
-            .arg("--version")
-            .current_dir(&self.directory)
-            .env_clear()
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null());
-        #[cfg(windows)]
-        windows::configure_probe(&mut command)?;
-        let mut child = command
-            .spawn()
-            .map_err(|_| "verified release cannot start on this system; original retained")?;
-        let stdout = child
-            .stdout
-            .take()
-            .expect("version probe stdout configured as a pipe");
-        let (send, receive) = std::sync::mpsc::sync_channel(1);
-        let reader = std::thread::Builder::new()
-            .name("ripseek-update-version".into())
-            .spawn(move || {
-                let mut output = Vec::new();
-                let result = stdout.take(257).read_to_end(&mut output).map(|_| output);
-                let _ = send.send(result);
-            });
-        if reader.is_err() {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err("cannot start the staged version output reader; original retained".into());
-        }
-        let deadline = Instant::now() + Duration::from_secs(8);
-        loop {
-            match child.try_wait() {
-                Ok(Some(status)) if status.success() => break,
-                Ok(None) if Instant::now() < deadline => {
-                    std::thread::sleep(Duration::from_millis(20))
-                }
-                _ => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(
-                        "verified release did not complete its version check; original retained"
-                            .into(),
-                    );
-                }
-            }
-        }
-        let output = receive
-            .recv_timeout(Duration::from_secs(1))
-            .map_err(|_| "timed out reading the staged version; original retained")?
-            .map_err(|_| "cannot read the staged version; original retained")?;
-        if output.len() > 256
-            || String::from_utf8_lossy(&output).trim() != format!("ripseek {version}")
-        {
-            return Err(
-                "staged binary reports the wrong ripseek version; original retained".into(),
-            );
-        }
-        Ok(())
+        self.replace()
     }
 
     #[cfg(unix)]
@@ -376,7 +308,7 @@ fn write_verified(
     mut input: impl Read,
     mut out: impl Write,
     size: u64,
-    digest: &str,
+    digest: Option<&str>,
 ) -> Result<(), String> {
     let mut hasher = Sha256::new();
     let mut buffer = [0; 32 * 1024];
@@ -385,7 +317,7 @@ fn write_verified(
         let bytes = match input.read(&mut buffer) {
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
             result => result.map_err(|_| {
-                "binary download was interrupted; the installed executable was retained"
+                "archive download was interrupted; the installed executable was retained"
             })?,
         };
         if bytes == 0 {
@@ -393,19 +325,59 @@ fn write_verified(
         }
         count += bytes as u64;
         if count > size {
-            return Err("download exceeds its signed binary size".into());
+            return Err("download exceeds its reported archive size".into());
         }
         hasher.update(&buffer[..bytes]);
         out.write_all(&buffer[..bytes])
             .map_err(|err| format!("cannot write the staged executable: {err}"))?;
     }
     if count != size {
-        return Err("binary download was incomplete; size differs from the signed manifest".into());
+        return Err(
+            "archive download was incomplete; size differs from GitHub release metadata".into(),
+        );
     }
-    if !hasher.finalize_hex().eq_ignore_ascii_case(digest) {
-        return Err("binary SHA-256 does not match the signed manifest".into());
+    if digest.is_some_and(|digest| {
+        !digest
+            .strip_prefix("sha256:")
+            .is_some_and(|hex| hasher.finalize_hex().eq_ignore_ascii_case(hex))
+    }) {
+        return Err("archive SHA-256 does not match GitHub release metadata".into());
     }
     Ok(())
+}
+
+fn extract(archive: impl Read + Seek, out: &mut impl Write, target: Target) -> io::Result<()> {
+    fn copy_binary(input: impl Read, out: &mut impl Write) -> io::Result<()> {
+        let size = io::copy(&mut input.take(super::MAX_BINARY + 1), out)?;
+        if !(1..=super::MAX_BINARY).contains(&size) {
+            return Err(io::Error::other("invalid extracted binary size"));
+        }
+        Ok(())
+    }
+
+    let name = target.installed_name();
+    if name.ends_with(".exe") {
+        let mut zip = zip::ZipArchive::new(archive)?;
+        let entry = zip.by_name(name)?;
+        if !entry.is_file() || entry.is_symlink() {
+            return Err(io::Error::other("archive entry is not a regular file"));
+        }
+        return copy_binary(entry, out);
+    }
+
+    // Release packaging puts the executable at the root. Never unpack paths.
+    let decoder = flate2::read::GzDecoder::new(archive).take(super::MAX_BINARY + 1024 * 1024);
+    let mut tar = tar::Archive::new(decoder);
+    for entry in tar.entries()? {
+        let entry = entry?;
+        if entry.path()?.as_ref() == Path::new(name) {
+            if !entry.header().entry_type().is_file() {
+                return Err(io::Error::other("archive entry is not a regular file"));
+            }
+            return copy_binary(entry, out);
+        }
+    }
+    Err(io::Error::other("archive does not contain ripseek"))
 }
 
 fn validate_binary_format(file: &mut (impl Read + Seek), target: Target) -> Result<(), String> {
@@ -416,15 +388,15 @@ fn validate_binary_format(file: &mut (impl Read + Seek), target: Target) -> Resu
         .and_then(|_| file.read_exact(&mut header))
         .map_err(|_| WRONG_FORMAT)?;
     let valid = match target {
-        Target::Linux => {
+        Target::Linux | Target::LinuxArm => {
             header[..7] == *b"\x7fELF\x02\x01\x01"
-                && header[18..20] == [62, 0]
+                && header[18..20] == [if target == Target::Linux { 62 } else { 183 }, 0]
                 && matches!(&header[16..18], [2, 0] | [3, 0])
         }
         Target::Mac => {
             header[..8] == [0xcf, 0xfa, 0xed, 0xfe, 12, 0, 0, 1] && header[12..16] == [2, 0, 0, 0]
         }
-        Target::Windows => {
+        Target::Windows | Target::WindowsArm => {
             let offset = u32::from_le_bytes(header[60..64].try_into().unwrap());
             if header[..2] != *b"MZ" || offset < 64 || u64::from(offset) > super::MAX_BINARY - 26 {
                 return Err(WRONG_FORMAT.into());
@@ -433,7 +405,13 @@ fn validate_binary_format(file: &mut (impl Read + Seek), target: Target) -> Resu
                 .and_then(|_| file.read_exact(&mut header[..26]))
                 .map_err(|_| WRONG_FORMAT)?;
             let flags = u16::from_le_bytes([header[22], header[23]]);
-            header[..6] == *b"PE\0\0\x64\x86"
+            header[..4] == *b"PE\0\0"
+                && header[4..6]
+                    == if target == Target::Windows {
+                        [0x64, 0x86]
+                    } else {
+                        [0x64, 0xaa]
+                    }
                 && flags & 0x2002 == 0x0002
                 && header[24..26] == [0x0b, 0x02]
         }
@@ -445,57 +423,44 @@ fn validate_binary_format(file: &mut (impl Read + Seek), target: Target) -> Resu
     }
 }
 
-#[cfg(windows)]
-fn platform_verify(path: &Path) -> Result<(), String> {
-    windows::verify_authenticode(path)
-}
-
-#[cfg(target_os = "macos")]
-fn platform_verify(path: &Path) -> Result<(), String> {
-    let signature = std::process::Command::new("/usr/bin/codesign")
-        .args([
-            "--verify",
-            "--strict",
-            "--check-notarization",
-            "-R",
-            "=anchor apple generic and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and notarized",
-        ])
-        .arg(path)
-        .env_clear()
-        .output()
-        .map_err(|_| "cannot run macOS Developer ID signature verification")?;
-    if signature.status.success() {
-        Ok(())
-    } else {
-        Err(
-            "macOS did not verify the Developer ID signature and notarization; reinstall using the official package"
-                .into(),
-        )
-    }
-}
-
-#[cfg(not(any(windows, target_os = "macos")))]
-fn platform_verify(_: &Path) -> Result<(), String> {
-    // Linux uses the required detached manifest signature and binary digest.
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn hash(bytes: &[u8]) -> String {
-        let mut sha = Sha256::new();
-        sha.update(bytes);
-        sha.finalize_hex()
+    #[test]
+    fn verifies_archive_digest_and_exact_length() {
+        let bytes = b"abc";
+        let digest = "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        let mut output = Vec::new();
+        write_verified(&bytes[..], &mut output, 3, Some(digest)).unwrap();
+        assert_eq!(output, bytes);
+        assert!(write_verified(&b"abd"[..], io::sink(), 3, Some(digest)).is_err());
+        assert!(write_verified(&bytes[..], io::sink(), 4, None).is_err());
+        assert!(write_verified(&bytes[..], io::sink(), 2, None).is_err());
+        write_verified(&bytes[..], io::sink(), 3, None).unwrap();
     }
 
-    fn linux_header() -> [u8; 64] {
-        let mut bytes = [0; 64];
-        bytes[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
-        bytes[16] = 3;
-        bytes[18] = 62;
-        bytes
+    #[test]
+    fn extracts_only_the_release_executable_from_both_formats() {
+        let bytes = b"binary payload";
+        let mut zip = zip::ZipWriter::new(io::Cursor::new(Vec::new()));
+        zip.start_file("ripseek.exe", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(bytes).unwrap();
+        let mut output = Vec::new();
+        extract(zip.finish().unwrap(), &mut output, Target::Windows).unwrap();
+        assert_eq!(output, bytes);
+
+        let encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        let mut tar = tar::Builder::new(encoder);
+        let mut header = tar::Header::new_gnu();
+        header.set_mode(0o755);
+        header.set_size(bytes.len() as u64);
+        tar.append_data(&mut header, "ripseek", &bytes[..]).unwrap();
+        let gzip = tar.into_inner().unwrap().finish().unwrap();
+        output.clear();
+        extract(io::Cursor::new(gzip), &mut output, Target::Linux).unwrap();
+        assert_eq!(output, bytes);
     }
 
     fn fixture() -> (tempfile::TempDir, PathBuf) {
@@ -511,68 +476,66 @@ mod tests {
     }
 
     #[test]
-    fn interrupted_bad_digest_wrong_arch_and_disk_failure_fail_before_replacement() {
-        struct DeviceError(io::ErrorKind);
-        impl Read for DeviceError {
-            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
-                Err(self.0.into())
-            }
-        }
-        impl Write for DeviceError {
-            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
-                Err(self.0.into())
-            }
-            fn flush(&mut self) -> io::Result<()> {
-                Ok(())
-            }
-        }
+    fn staged_update_rejects_a_bad_digest_then_replaces_the_binary() {
         let (dir, path) = fixture();
-        let mut body = linux_header();
-        let expected = Asset {
-            target: Target::Linux.triple().into(),
-            name: Target::Linux.asset().into(),
-            size: 64,
-            sha256: hash(&body),
-        };
-        assert!(Stage::new(&path, Target::Linux)
-            .unwrap()
-            .install(
-                (&body[..16]).chain(DeviceError(io::ErrorKind::ConnectionReset)),
-                &expected,
+        let mut binary = vec![0; 90];
+        let (target, path, archive) = if cfg!(windows) {
+            let exe = path.with_extension("exe");
+            fs::rename(path, &exe).unwrap();
+            binary[..2].copy_from_slice(b"MZ");
+            binary[60] = 64;
+            binary[64..70].copy_from_slice(b"PE\0\0\x64\x86");
+            binary[86] = 2;
+            binary[88..90].copy_from_slice(&[0x0b, 0x02]);
+            let mut zip = zip::ZipWriter::new(io::Cursor::new(Vec::new()));
+            zip.start_file("ripseek.exe", zip::write::SimpleFileOptions::default())
+                .unwrap();
+            zip.write_all(&binary).unwrap();
+            (Target::Windows, exe, zip.finish().unwrap().into_inner())
+        } else {
+            binary[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+            binary[16] = 3;
+            binary[18] = 62;
+            let encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+            let mut tar = tar::Builder::new(encoder);
+            let mut header = tar::Header::new_gnu();
+            header.set_mode(0o755);
+            header.set_size(binary.len() as u64);
+            tar.append_data(&mut header, "ripseek", &binary[..])
+                .unwrap();
+            (
                 Target::Linux,
-                &Version::new(1, 2, 3)
+                path,
+                tar.into_inner().unwrap().finish().unwrap(),
             )
-            .unwrap_err()
-            .contains("interrupted"));
-        body[18] = 183;
-        assert!(Stage::new(&path, Target::Linux)
-            .unwrap()
-            .install(&body[..], &expected, Target::Linux, &Version::new(1, 2, 3))
-            .unwrap_err()
-            .contains("SHA-256"));
-        let signed_wrong_arch = Asset {
-            sha256: hash(&body),
-            ..expected
         };
-        assert!(Stage::new(&path, Target::Linux)
+        let mut asset = Asset {
+            name: target.archive().into(),
+            size: archive.len() as u64,
+            digest: Some(format!("sha256:{}", "0".repeat(64))),
+        };
+        let result = Stage::new(&path, target)
             .unwrap()
-            .install(
-                &body[..],
-                &signed_wrong_arch,
-                Target::Linux,
-                &Version::new(1, 2, 3)
-            )
-            .unwrap_err()
-            .contains("architecture"));
-        assert!(write_verified(
-            &body[..],
-            DeviceError(io::ErrorKind::StorageFull),
-            64,
-            &hash(&body)
-        )
-        .is_err());
+            .install(&archive[..], &asset, target);
+        assert!(result.unwrap_err().contains("SHA-256"));
         assert_eq!(fs::read(&path).unwrap(), b"previous executable");
+        let mut hash = Sha256::new();
+        hash.update(&archive);
+        asset.digest = Some(format!("sha256:{}", hash.finalize_hex()));
+        Stage::new(&path, target)
+            .unwrap()
+            .install(&archive[..], &asset, target)
+            .unwrap();
+        assert_eq!(fs::read(&path).unwrap(), binary);
         assert!(!dir.path().join(".ripseek-update").exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o755
+            );
+        }
     }
 
     #[test]
@@ -603,23 +566,6 @@ mod tests {
         assert!(staged.is_err());
         assert_eq!(fs::read(&path).unwrap(), b"previous executable");
         assert!(!dir.path().join(".ripseek-update").exists());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn version_probe_rejects_an_unexpected_version() {
-        use std::os::unix::fs::PermissionsExt;
-        let (_dir, path) = fixture();
-        let mut stage = Stage::new(&path, Target::Linux).unwrap();
-        fs::write(&stage.new_binary, b"#!/bin/sh\nprintf 'ripseek 1.2.4\\n'\n").unwrap();
-        stage.owns_new_binary = true;
-        fs::set_permissions(&stage.new_binary, fs::Permissions::from_mode(0o700)).unwrap();
-        assert!(stage
-            .verify_version(&Version::new(1, 2, 3))
-            .unwrap_err()
-            .contains("wrong ripseek version"));
-        stage.verify_version(&Version::new(1, 2, 4)).unwrap();
-        assert_eq!(fs::read(&path).unwrap(), b"previous executable");
     }
 
     #[cfg(unix)]
@@ -682,10 +628,7 @@ mod tests {
         drop(locked);
         assert_eq!(fs::read(&path).unwrap(), b"previous executable");
         assert!(!backup.exists());
-        let verified = windows::open_verified(&staged).unwrap();
-        assert!(OpenOptions::new().write(true).open(&staged).is_err());
         swap_windows(&path, &staged, &backup, windows::move_file).unwrap();
-        drop(verified);
         assert_eq!(fs::read(&path).unwrap(), b"replacement");
         assert_eq!(fs::read(&backup).unwrap(), b"previous executable");
     }

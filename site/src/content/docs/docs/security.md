@@ -23,14 +23,14 @@ description: Why ripseek is safe to put in agent loops and CI — offline by des
 ## Offline, zero required config, and deterministic
 
 - **Zero required config or hidden state.** There is no global `.ripseekrc` or environment-driven mode switch; behavior is determined by CLI flags and files on disk. Optional workspace features live explicitly under `.ripseek/` (`index.bin`, `hooks.json`, `facts.json`, `sessions/`, `undo/`) and are only created or loaded when used. The MCP warm index cache is in-memory per server process and is not persisted.
-- **No telemetry or background update checks.** Normal commands run offline. The explicit `update` command connects to official GitHub Releases and may use platform trust services for code-signing checks.
+- **No telemetry or background update checks.** Normal commands run offline. The explicit `update` command connects to official GitHub Releases.
 - **Isolated dependencies.** `ureq` and Rustls are restricted to the updater. `tokio` is used only for local `stdio` MCP and is statically restricted to `src/mcp/`. `rmcp` uses only `base64`, `macros`, `server`, and `transport-io`.
 
 This makes `ripseek` easy to audit and safe to drop into containers, air-gapped CI runners, and agent sandboxes where outbound network access is unavailable.
 
 ## Self-update trust model
 
-The updater verifies the signed manifest against the Ed25519 release key embedded in the build, then checks the selected binary's target, length, SHA-256, and executable header. Windows also verifies Authenticode. macOS verifies Developer ID and notarization. Missing signing configuration, unsupported platforms, and failed checks prevent replacement. Managed installations use their original package managers. See [update and recovery](/docs/commands/update/).
+The updater trusts the official GitHub repository and HTTPS. It checks the archive against the SHA-256 digest supplied by GitHub when available and checks the extracted binary's target and executable header. Managed installations use their original package managers. See [update and recovery](/docs/commands/update/).
 
 ## Read-only by default
 

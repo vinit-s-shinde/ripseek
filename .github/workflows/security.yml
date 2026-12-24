@@ -161,9 +161,7 @@ jobs:
                           if cmd_re.search(line):
                               cmd_hits.append(f"{path}:{lineno}")
                               platform_command = (
-                                  (path == "src/tools/update/install.rs" and (
-                                      'Command::new("/usr/bin/codesign")' in line or "Command::new(&self.new_binary)" in line))
-                                  or (path == "src/tools/update/install/windows.rs" and "Command::new(powershell)" in line)
+                                  (path == "src/tools/update/install/windows.rs" and "Command::new(powershell)" in line)
                               )
                               if not platform_command and path not in {"src/index/impact.rs", "src/tools/err.rs", "src/tools/git.rs", "src/tools/hooks.rs"}:
                                   FAILURES.append(f"Unexpected Command::new at {path}:{lineno}")
@@ -177,7 +175,7 @@ jobs:
                                   or ("rkyv::access_unchecked" in line and path == "src/index/store.rs")
                                   or (path == "src/search/matcher.rs" and "OUTLINE_PATTERN" in line)
                                   or (path == "src/tools/update/install/windows.rs" and (
-                                      line.strip() in {"let status = unsafe {", "if unsafe {"}
+                                      line.strip() == "if unsafe {"
                                       or line.strip().startswith("let length = unsafe { GetSystemDirectoryW(")))
                                   or line.lstrip().startswith("//")
                               )

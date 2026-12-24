@@ -8,27 +8,11 @@ on:
         required: false
         default: true
         type: boolean
-      sign-update:
-        description: Embed the updater trust key and enable configured platform signing for tagged releases
-        required: false
-        default: false
-        type: boolean
       release-version:
-        description: Expected binary version for a signed release build
+        description: Expected binary version for a tagged release build
         required: false
         type: string
         default: ''
-    secrets:
-      UPDATE_WINDOWS_PFX:
-        required: false
-      UPDATE_WINDOWS_PASSWORD:
-        required: false
-      UPDATE_MACOS_P12:
-        required: false
-      UPDATE_MACOS_PASSWORD:
-        required: false
-      UPDATE_MACOS_NOTARY_KEY:
-        required: false
 
 permissions:
   contents: read
@@ -74,11 +58,9 @@ jobs:
 
       - name: Build release binary
         run: cargo build --release
-        env:
-          RIPSEEK_UPDATE_PUBLIC_KEY: ${{ inputs.sign-update && vars.RIPSEEK_UPDATE_PUBLIC_KEY || '' }}
 
       - name: Verify native build version
-        if: inputs.sign-update
+        if: inputs.release-version != ''
         shell: bash
         env:
           EXPECTED_VERSION: ${{ inputs.release-version }}
@@ -94,40 +76,10 @@ jobs:
         shell: bash
         run: cp target/release/ripseek "target/release/${{ matrix.binary_name }}"
 
-      - name: Sign and verify Windows update asset
-        id: windows-sign
-        if: inputs.sign-update && runner.os == 'Windows' && vars.RIPSEEK_SIGN_WINDOWS == 'true'
-        shell: pwsh
-        env:
-          UPDATE_WINDOWS_PFX: ${{ secrets.UPDATE_WINDOWS_PFX }}
-          UPDATE_WINDOWS_PASSWORD: ${{ secrets.UPDATE_WINDOWS_PASSWORD }}
-        run: ./.github/scripts/sign-update-windows.ps1 -Binary target/release/ripseek.exe -Proof "$env:RUNNER_TEMP/update-platform.sha256"
-
-      - name: Sign and notarize macOS update asset
-        id: macos-sign
-        if: inputs.sign-update && runner.os == 'macOS' && vars.RIPSEEK_SIGN_MACOS == 'true'
-        shell: bash
-        env:
-          UPDATE_MACOS_P12: ${{ secrets.UPDATE_MACOS_P12 }}
-          UPDATE_MACOS_PASSWORD: ${{ secrets.UPDATE_MACOS_PASSWORD }}
-          UPDATE_MACOS_NOTARY_KEY: ${{ secrets.UPDATE_MACOS_NOTARY_KEY }}
-          UPDATE_MACOS_IDENTITY: ${{ vars.UPDATE_MACOS_IDENTITY }}
-          UPDATE_MACOS_KEY_ID: ${{ vars.UPDATE_MACOS_KEY_ID }}
-          UPDATE_MACOS_ISSUER: ${{ vars.UPDATE_MACOS_ISSUER }}
-        run: bash .github/scripts/sign-update-macos.sh target/release/ripseek-macos "$RUNNER_TEMP/update-platform.sha256"
-
       - name: Upload release binary
         if: inputs.upload-artifacts
         uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.artifact_name }}
           path: ${{ matrix.upload_path }}
-          if-no-files-found: error
-
-      - name: Upload platform verification result
-        if: inputs.upload-artifacts && (steps.windows-sign.outcome == 'success' || steps.macos-sign.outcome == 'success')
-        uses: actions/upload-artifact@v6
-        with:
-          name: ${{ matrix.artifact_name }}-update-proof
-          path: ${{ runner.temp }}/update-platform.sha256
           if-no-files-found: error

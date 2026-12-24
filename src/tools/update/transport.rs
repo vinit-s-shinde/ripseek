@@ -36,8 +36,8 @@ impl Transport {
         Self(config.into())
     }
 
-    pub(super) fn metadata(&self, url: &str, max: usize, asset: bool) -> Result<Vec<u8>, String> {
-        let response = self.get(url, asset)?;
+    pub(super) fn metadata(&self, url: &str, max: usize) -> Result<Vec<u8>, String> {
+        let response = self.get(url, false)?;
         let mut bytes = Vec::new();
         response
             .into_body()
@@ -60,26 +60,7 @@ impl Transport {
                 .and_then(|value| value.parse::<u64>().ok())
                 != Some(size)
             {
-                return Err("GitHub binary size does not match the signed manifest".into());
-            }
-        }
-        if let Some(kind) = response.headers().get("content-type") {
-            let mime = kind
-                .to_str()
-                .unwrap_or_default()
-                .split(';')
-                .next()
-                .unwrap_or_default()
-                .trim();
-            if !matches!(
-                mime,
-                "application/octet-stream"
-                    | "application/x-msdownload"
-                    | "application/x-executable"
-                    | "application/x-mach-binary"
-                    | "application/vnd.microsoft.portable-executable"
-            ) {
-                return Err("GitHub returned an unexpected binary content type".into());
+                return Err("GitHub archive size does not match release metadata".into());
             }
         }
         Ok(response)
@@ -125,9 +106,7 @@ impl Transport {
                 {
                     return Err("GitHub update rate limit reached; try again later".into());
                 }
-                404 if asset => {
-                    return Err("required signed release asset is missing on GitHub".into())
-                }
+                404 if asset => return Err("required release archive is missing on GitHub".into()),
                 300..=399 => {
                     return Err(
                         "GitHub update redirect was unexpected or exceeded the limit".into(),
