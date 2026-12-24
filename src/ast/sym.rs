@@ -98,6 +98,7 @@ pub(crate) fn sym_text_many_with_provider(
     if names.iter().any(String::is_empty) {
         return Err("symbol name must not be empty".to_string());
     }
+    crate::lang::require(root)?;
     let fresh_index = FreshIndex::open(root, provider);
     let disk_matches = if fresh_index.is_none() {
         Some(find_matches_many(root, &names)?)
@@ -121,6 +122,7 @@ pub(crate) fn sym_text_many_with_provider(
                 .collect()
         };
         if matches.is_empty() {
+            crate::lang::missing_scope(root)?;
             if let Some(index) = &fresh_index {
                 let suggestions = graph::suggest_names(
                     index

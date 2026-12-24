@@ -1,17 +1,17 @@
 ---
 title: Security & Trust Model
-description: Why ripseek is safe to put in agent loops and CI — offline by design, no configuration or telemetry, read-only defaults, validated atomic edits, bounded resource use, and supply-chain checks.
+description: Why ripseek is safe to put in agent loops and CI — offline by default, no configuration or telemetry, read-only defaults, validated atomic edits, bounded resource use, and supply-chain checks.
 ---
 
-`ripseek` is a local, single-binary CLI and optional warm MCP `stdio` server with no network code, no configuration files, and no background services. Its security model is deliberately small: behavior comes from CLI flags and the files on disk, output contracts are predictable, and only `edit`/`undo` modify source files after validation. State-writing helpers only touch repo-local `.ripseek/` state, and `serve --mcp` runs as a single-workspace, path-confined child of the MCP host.
+`ripseek` is a local, single-binary CLI and optional warm MCP `stdio` server with local processing and no background services. Its security model is deliberately small: behavior comes from CLI flags and the files on disk, output contracts are predictable, and only `edit`/`undo` modify source files after validation. State-writing helpers only touch repo-local `.ripseek/` state, and `serve --mcp` runs as a single-workspace, path-confined child of the MCP host.
 
 ## Posture at a glance
 
 | Area | Guarantee | How it is enforced |
 | --- | --- | --- |
-| Network | Offline by default | Only explicit `update` uses HTTP/TLS. The static scan confines that transport to the updater and keeps MCP on local `stdio`. |
+| Network | Offline by default | Only explicit `lang install`, `lang update`, and `update` use HTTP/TLS. Project code is never uploaded. The static scan confines that transport to the updater and keeps MCP on local `stdio`. |
 | Configuration | Zero required config, no env modes or profiles | Behavior is determined by CLI flags and files on disk; optional opt-in `.ripseek/hooks.json`, `facts.json`, `sessions/`, `undo/`, and `index.bin` live explicitly in the repo |
-| Telemetry & caches | No telemetry or background daemon | No network telemetry or persistent daemon; the only cache is the in-memory validated index mapping inside a running `serve --mcp` process, discarded on exit; `.ripseek/index.bin` is only built by explicit `index` |
+| Telemetry & caches | No telemetry or background daemon | No network telemetry or persistent daemon; native packs use a user cache. The in-memory validated index mapping inside a running `serve --mcp` process, discarded on exit; `.ripseek/index.bin` is only built by explicit `index` |
 | Read-only commands | `search`, `map`, and read-only helpers never modify target files | Files are opened for reading only; content search and `map` skip binary/invalid files where required |
 | Writes | Explicit commands own their documented targets | Workspace operations use their `.ripseek/` state, edit targets, or agent instructions. `update` writes only beside the standalone executable it replaces. |
 | MCP server | Single-root `stdio`, confined paths, no stdout/stderr pollution | `--root` is canonicalized; tool paths are normalized and checked via the filesystem (including symlink/nearest-ancestor escapes); expected misses are MCP tool errors; handlers capture warnings/facts/stats |
@@ -23,10 +23,14 @@ description: Why ripseek is safe to put in agent loops and CI — offline by des
 ## Offline, zero required config, and deterministic
 
 - **Zero required config or hidden state.** There is no global `.ripseekrc` or environment-driven mode switch; behavior is determined by CLI flags and files on disk. Optional workspace features live explicitly under `.ripseek/` (`index.bin`, `hooks.json`, `facts.json`, `sessions/`, `undo/`) and are only created or loaded when used. The MCP warm index cache is in-memory per server process and is not persisted.
-- **No telemetry or background update checks.** Normal commands run offline. The explicit `update` command connects to official GitHub Releases.
+- **No telemetry or background update checks.** Normal commands run offline. Explicit language-pack installation, pack updates, and self-updates connect to official GitHub Releases.
 - **Isolated dependencies.** `ureq` and Rustls are restricted to the updater. `tokio` is used only for local `stdio` MCP and is statically restricted to `src/mcp/`. `rmcp` uses only `base64`, `macros`, `server`, and `transport-io`.
 
 This makes `ripseek` easy to audit and safe to drop into containers, air-gapped CI runners, and agent sandboxes where outbound network access is unavailable.
+
+## Native grammar packs
+
+Optional parsers are executable native libraries. Install only packs from trusted sources. The official catalog is retrieved over HTTPS. Offline installation requires a trusted local copy of the catalog. See [pack verification and storage](/docs/languages/#offline-installation-and-trust).
 
 ## Self-update trust model
 

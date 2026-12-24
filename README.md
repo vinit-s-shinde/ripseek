@@ -4,6 +4,8 @@
 
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
 
+[![Offline by default](https://img.shields.io/badge/local--first-offline_by_default-green)](https://ripseek.netlify.app/docs/languages/)
+
 mcp-name: io.github.vinit-s-shinde/ripseek
 
 **`rip` + `seek`**: `rip` stands for `ripgrep`-class multi-core Rust speed; `seek` stands for precision file, symbol, and Tree-sitter AST node lookup and structural editing.
@@ -150,6 +152,22 @@ Download the latest release binary from [GitHub Releases](https://github.com/vin
 - **Linux (`x86_64`):** `ripseek-linux` or `ripseek-x86_64-unknown-linux-gnu.tar.gz`
 
 Extract `.tar.gz` archives and place `ripseek` on your `PATH` (`chmod +x ripseek` if needed), or use Scoop/Homebrew above.
+
+### Optional tree-sitter grammars
+
+**Local-first and offline by default.** Only explicit `ripseek lang install`, `ripseek lang update`, and `ripseek update` commands use the network. Project code is never uploaded.
+
+```sh
+ripseek lang list --available
+ripseek lang install cpp
+ripseek lang info cpp
+ripseek lang list --installed
+ripseek lang update cpp
+ripseek lang update --all
+ripseek lang remove cpp
+```
+
+For offline setup use `ripseek lang add <library> --catalog <trusted-catalog>`. See the [language guide](https://ripseek.netlify.app/docs/languages/) for supported files, storage, and the trust model.
 
 ### Update a standalone binary
 

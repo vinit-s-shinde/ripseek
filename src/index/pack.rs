@@ -1208,6 +1208,9 @@ fn fallback_pack_output(
         }
     }
 
+    if candidates.is_empty() {
+        crate::lang::missing_scope(root)?;
+    }
     let max_lexical = candidates
         .iter()
         .map(|candidate| candidate.lexical)

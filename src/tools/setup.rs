@@ -46,6 +46,7 @@ const INSTRUCTION_LINES: &[&str] = &[
     "",
     "### Subcommands",
     "",
+    "- Optional AST packs: inspect `ripseek lang list` offline. Install explicitly with `ripseek lang install <id>` and retry the tool. Project code stays local.",
     "- Built-in AST languages: Rust, Java, Python, TypeScript/TSX, JavaScript/JSX, Go, C, Bash, Ruby, and PHP. C headers (`.h`) use the C grammar.",
     "- Structure map (tree-sitter, no function bodies): `ripseek map <path> --max-lines 120 [--max-per-file N]` (0 = unlimited; alias `--max-symbols-per-file`; keeps one large file from crowding out the rest)",
     "- Batch read files/ranges (1-indexed inclusive): `ripseek read src/main.rs:1-40 Cargo.toml`",

@@ -1,0 +1,90 @@
+name: Native grammar packs
+on:
+  workflow_dispatch:
+  push:
+    branches: [master, feat/grammar-packs]
+    paths:
+      - src/grammars.json
+      - scripts/build_grammars.py
+      - scripts/check_grammars.py
+      - .github/workflows/grammars.yml
+  pull_request:
+    paths: [src/lang.rs, src/grammars.json, scripts/*grammars.py, .github/workflows/grammars.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+          - os: macos-latest
+            target: aarch64-apple-darwin
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --bin ripseek
+      - run: python scripts/build_grammars.py packs ${{ matrix.target }}
+      - name: Verify native ABI, extraction, integrity and warm MCP reload
+        run: python scripts/check_grammars.py target/debug/ripseek${{ runner.os == 'Windows' && '.exe' || '' }} packs/assets/${{ matrix.target }}.json
+      - uses: actions/upload-artifact@v7
+        with:
+          name: grammar-${{ matrix.target }}
+          path: packs/assets
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    if: github.ref == 'refs/heads/master' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    concurrency: publish-grammar-packs
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: grammar-*
+          path: dist
+          merge-multiple: true
+      - name: Assemble verified catalog and publish separately from CLI releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          cd dist
+          python3 - <<'PY'
+          from pathlib import Path
+          import hashlib, json
+          catalogs = sorted(Path(".").glob("*.json"))
+          assert len(catalogs) == 4
+          entries = []
+          for catalog in catalogs:
+              for entry in json.loads(catalog.read_text()):
+                  file = Path(entry["asset"])
+                  assert file.name == entry["asset"] and file.is_file()
+                  assert hashlib.sha256(file.read_bytes()).hexdigest() == entry["sha256"]
+                  entries.append(entry)
+              catalog.unlink()
+          Path("ripseek-lang-catalog.json").write_text(json.dumps(entries, indent=2))
+          PY
+          sha256sum *.so *.dylib *.dll ripseek-lang-catalog.json > SHA256SUMS
+          gh release view grammars-v1 >/dev/null || gh release create grammars-v1 --prerelease --target "$GITHUB_SHA" --title "Native grammar packs" --notes "Optional native parsers for ripseek lang. Download the matching library and catalog for offline use."
+          gh release upload grammars-v1 *.so *.dylib *.dll SHA256SUMS --clobber
+          gh release upload grammars-v1 ripseek-lang-catalog.json --clobber

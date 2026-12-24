@@ -605,8 +605,20 @@ pub(crate) fn apply_edits_with_provider(
         });
     }
     let file_groups = group_edits(raw_edits, root)?;
-
     let mut warnings = Vec::new();
+    for file in &file_groups {
+        if let Err(error) = crate::lang::require(&file.path) {
+            // Existing text/config edits are valid without optional syntax checks.
+            if matches!(
+                file.path.extension().and_then(|e| e.to_str()),
+                Some("md" | "toml" | "json" | "astro")
+            ) {
+                warnings.push(format!("Syntax checks skipped: {error}"));
+            } else {
+                return Err(error);
+            }
+        }
+    }
     let mut conflicts = Vec::new();
     let mut errors = Vec::new();
     let mut applied_files = Vec::with_capacity(file_groups.len());

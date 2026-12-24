@@ -1,0 +1,369 @@
+[
+  {
+    "id": "cpp",
+    "extensions": [
+      "cpp",
+      "cc",
+      "cxx",
+      "hpp",
+      "hh",
+      "hxx"
+    ],
+    "symbol": "tree_sitter_cpp",
+    "repo": "tree-sitter/tree-sitter-cpp",
+    "revision": "e5cea0ec884c5c3d2d1e41a741a66ce13da4d945",
+    "directory": "",
+    "node": "function_definition",
+    "sample": "int example() { return 1; }\n",
+    "kind": "function",
+    "name_path": []
+  },
+  {
+    "id": "csharp",
+    "extensions": [
+      "cs"
+    ],
+    "symbol": "tree_sitter_c_sharp",
+    "repo": "tree-sitter/tree-sitter-c-sharp",
+    "revision": "b5eb5742f6a7e9438bee22ce8026d6b927be2cd7",
+    "directory": "",
+    "node": "class_declaration",
+    "sample": "class example {}\n",
+    "kind": "class",
+    "name_path": []
+  },
+  {
+    "id": "kotlin",
+    "extensions": [
+      "kt",
+      "kts"
+    ],
+    "symbol": "tree_sitter_kotlin",
+    "repo": "fwcd/tree-sitter-kotlin",
+    "revision": "c4ddea359a7ff4d92360b2efcd6cfce5dc25afe6",
+    "directory": "",
+    "node": "function_declaration",
+    "sample": "fun example() = 1\n",
+    "kind": "function",
+    "name_path": [
+      0
+    ]
+  },
+  {
+    "id": "swift",
+    "extensions": [
+      "swift"
+    ],
+    "symbol": "tree_sitter_swift",
+    "repo": "alex-pinkus/tree-sitter-swift",
+    "revision": "82bb3a533e0801fd2bbaa11dc49676e10bf41948",
+    "directory": "",
+    "node": "function_declaration",
+    "sample": "func example() {}\n",
+    "kind": "function",
+    "name_path": []
+  },
+  {
+    "id": "fish",
+    "extensions": [
+      "fish"
+    ],
+    "symbol": "tree_sitter_fish",
+    "repo": "ram02z/tree-sitter-fish",
+    "revision": "70640c0696abde32622afc43291a385681afbd32",
+    "directory": "",
+    "node": "function_definition",
+    "sample": "function example\n echo hi\nend\n",
+    "kind": "function",
+    "name_path": []
+  },
+  {
+    "id": "html",
+    "extensions": [
+      "html",
+      "htm"
+    ],
+    "symbol": "tree_sitter_html",
+    "repo": "tree-sitter/tree-sitter-html",
+    "revision": "cbb91a0ff3621245e890d1c50cc811bffb77a26b",
+    "directory": "",
+    "node": "element",
+    "sample": "<example></example>\n",
+    "kind": "element",
+    "name_path": [
+      0,
+      0
+    ]
+  },
+  {
+    "id": "css",
+    "extensions": [
+      "css"
+    ],
+    "symbol": "tree_sitter_css",
+    "repo": "tree-sitter/tree-sitter-css",
+    "revision": "6e327db434fec0ee90f006697782e43ec855adf5",
+    "directory": "",
+    "node": "rule_set",
+    "sample": ".example { color: red; }\n",
+    "kind": "rule",
+    "name_path": [
+      0
+    ]
+  },
+  {
+    "id": "json",
+    "extensions": [
+      "json"
+    ],
+    "symbol": "tree_sitter_json",
+    "repo": "tree-sitter/tree-sitter-json",
+    "revision": "46aa487b3ade14b7b05ef92507fdaa3915a662a3",
+    "directory": "",
+    "node": "pair",
+    "sample": "{\"example\": 1}\n",
+    "kind": "key",
+    "name_path": [
+      0
+    ]
+  },
+  {
+    "id": "yaml",
+    "extensions": [
+      "yaml",
+      "yml"
+    ],
+    "symbol": "tree_sitter_yaml",
+    "repo": "tree-sitter-grammars/tree-sitter-yaml",
+    "revision": "1805917414a9a8ba2473717fd69447277a175fae",
+    "directory": "",
+    "node": "block_mapping_pair",
+    "sample": "example: 1\n",
+    "kind": "key",
+    "name_path": [
+      0
+    ]
+  },
+  {
+    "id": "toml",
+    "extensions": [
+      "toml"
+    ],
+    "symbol": "tree_sitter_toml",
+    "repo": "tree-sitter-grammars/tree-sitter-toml",
+    "revision": "64b56832c2cffe41758f28e05c756a3a98d16f41",
+    "directory": "",
+    "node": "pair",
+    "sample": "example = 1\n",
+    "kind": "key",
+    "name_path": [
+      0
+    ]
+  },
+  {
+    "id": "markdown",
+    "extensions": [
+      "md",
+      "markdown"
+    ],
+    "symbol": "tree_sitter_markdown",
+    "repo": "MDeiml/tree-sitter-markdown",
+    "revision": "413285231ce8fa8b11e7074bbe265b48aa7277f9",
+    "directory": "tree-sitter-markdown",
+    "node": "atx_heading",
+    "sample": "# example\n",
+    "kind": "heading",
+    "name_path": [
+      1
+    ]
+  },
+  {
+    "id": "sql",
+    "extensions": [
+      "sql"
+    ],
+    "symbol": "tree_sitter_sql",
+    "repo": "derekstride/tree-sitter-sql",
+    "revision": "b9d109588d5b5ed986c857464830c2f0bef53f18",
+    "directory": "",
+    "node": "create_table",
+    "sample": "CREATE TABLE example (id INT);\n",
+    "kind": "table",
+    "name_path": [
+      2
+    ]
+  },
+  {
+    "id": "xml",
+    "extensions": [
+      "xml"
+    ],
+    "symbol": "tree_sitter_xml",
+    "repo": "tree-sitter-grammars/tree-sitter-xml",
+    "revision": "0d9a8099c963ed53e183425c1b47fa2622c8eaf7",
+    "directory": "xml",
+    "node": "element",
+    "sample": "<example></example>\n",
+    "kind": "element",
+    "name_path": [
+      0,
+      0
+    ]
+  },
+  {
+    "id": "scala",
+    "extensions": [
+      "scala"
+    ],
+    "symbol": "tree_sitter_scala",
+    "repo": "tree-sitter/tree-sitter-scala",
+    "revision": "c1189954df854977c3a52003ca8a247c5f4729ba",
+    "directory": "",
+    "node": "class_definition",
+    "sample": "class example {}\n",
+    "kind": "class",
+    "name_path": []
+  },
+  {
+    "id": "groovy",
+    "extensions": [
+      "groovy",
+      "gradle"
+    ],
+    "symbol": "tree_sitter_groovy",
+    "repo": "murtaza64/tree-sitter-groovy",
+    "revision": "86911590a8e46d71301c66468e5620d9faa5b6af",
+    "directory": "",
+    "node": "class_definition",
+    "sample": "class example {}\n",
+    "kind": "class",
+    "name_path": []
+  },
+  {
+    "id": "clojure",
+    "extensions": [
+      "clj",
+      "cljs",
+      "cljc"
+    ],
+    "symbol": "tree_sitter_clojure",
+    "repo": "sogaiu/tree-sitter-clojure",
+    "revision": "f4236d4da8aa92bc105d9c118746474c608e6af7",
+    "directory": "",
+    "node": "list_lit",
+    "sample": "(defn example [] 1)\n",
+    "kind": "function",
+    "name_path": [
+      1
+    ]
+  },
+  {
+    "id": "dart",
+    "extensions": [
+      "dart"
+    ],
+    "symbol": "tree_sitter_dart",
+    "repo": "UserNobody14/tree-sitter-dart",
+    "revision": "80e23c07b64494f7e21090bb3450223ef0b192f4",
+    "directory": "",
+    "node": "class_definition",
+    "sample": "class example {}\n",
+    "kind": "class",
+    "name_path": []
+  },
+  {
+    "id": "lua",
+    "extensions": [
+      "lua"
+    ],
+    "symbol": "tree_sitter_lua",
+    "repo": "MunifTanjim/tree-sitter-lua",
+    "revision": "db16e76558122e834ee214c8dc755b4a3edc82a9",
+    "directory": "",
+    "node": "function_declaration",
+    "sample": "function example() end\n",
+    "kind": "function",
+    "name_path": []
+  },
+  {
+    "id": "zig",
+    "extensions": [
+      "zig"
+    ],
+    "symbol": "tree_sitter_zig",
+    "repo": "tree-sitter-grammars/tree-sitter-zig",
+    "revision": "b670c8df85a1568f498aa5c8cae42f51a90473c0",
+    "directory": "",
+    "node": "function_declaration",
+    "sample": "fn example() void {}\n",
+    "kind": "function",
+    "name_path": []
+  },
+  {
+    "id": "astro",
+    "extensions": [
+      "astro"
+    ],
+    "symbol": "tree_sitter_astro",
+    "repo": "virchau13/tree-sitter-astro",
+    "revision": "0ad33e32ae9726e151d16ca20ba3e507ff65e01f",
+    "directory": "",
+    "node": "element",
+    "sample": "<example></example>\n",
+    "kind": "element",
+    "name_path": [
+      0,
+      0
+    ]
+  },
+  {
+    "id": "vue",
+    "extensions": [
+      "vue"
+    ],
+    "symbol": "tree_sitter_vue",
+    "repo": "tree-sitter-grammars/tree-sitter-vue",
+    "revision": "22bdfa6c9fc0f5ffa44c6e938ec46869ac8a99ff",
+    "directory": "",
+    "node": "element",
+    "sample": "<template><example></example></template>\n",
+    "kind": "element",
+    "name_path": [
+      0,
+      0
+    ]
+  },
+  {
+    "id": "scss",
+    "extensions": [
+      "scss"
+    ],
+    "symbol": "tree_sitter_scss",
+    "repo": "serenadeai/tree-sitter-scss",
+    "revision": "c478c6868648eff49eb04a4df90d703dc45b312a",
+    "directory": "",
+    "node": "rule_set",
+    "sample": ".example { color: red; }\n",
+    "kind": "rule",
+    "name_path": [
+      0
+    ]
+  },
+  {
+    "id": "graphql",
+    "extensions": [
+      "graphql",
+      "gql"
+    ],
+    "symbol": "tree_sitter_graphql",
+    "repo": "bkegley/tree-sitter-graphql",
+    "revision": "5e66e961eee421786bdda8495ed1db045e06b5fe",
+    "directory": "",
+    "node": "object_type_definition",
+    "sample": "type example { id: ID }\n",
+    "kind": "type",
+    "name_path": [
+      0
+    ]
+  }
+]

@@ -114,6 +114,7 @@ pub(crate) fn map_text_with_provider(
     if !root.exists() {
         return Err(format!("path does not exist: {}", root.display()));
     }
+    crate::lang::require(root)?;
     let max_per_file = if root.is_file() { 0 } else { max_per_file };
 
     // The index is treated as a per-file symbol cache: the tree is walked
@@ -131,6 +132,9 @@ pub(crate) fn map_text_with_provider(
             .map(MapEntry::Disk)
             .collect(),
     };
+    if entries.iter().all(|entry| entry.language().is_none()) {
+        crate::lang::missing_scope(root)?;
+    }
     prioritize(&mut entries);
 
     let mut out = Vec::new();

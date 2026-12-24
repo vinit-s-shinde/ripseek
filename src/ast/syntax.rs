@@ -18,9 +18,17 @@ pub enum LanguageId {
     Ruby,
     Php,
     JavaScript,
+    Pack(&'static crate::lang::Loaded),
 }
 
 impl LanguageId {
+    pub(crate) fn pack_digest(self) -> Option<&'static str> {
+        match self {
+            Self::Pack(pack) => Some(&pack.digest),
+            _ => None,
+        }
+    }
+
     /// Resolve a supported language from a file path's extension.
     pub fn from_path(path: &Path) -> Option<Self> {
         let ext = path.extension()?.to_str()?.to_ascii_lowercase();
@@ -36,13 +44,14 @@ impl LanguageId {
             "sh" | "bash" => Some(Self::Bash),
             "rb" | "rake" | "gemspec" => Some(Self::Ruby),
             "php" | "phtml" => Some(Self::Php),
-            _ => None,
+            _ => crate::lang::resolve(path).ok().flatten().map(Self::Pack),
         }
     }
 
     /// Human-readable language name used in map output.
     pub fn name(self) -> &'static str {
         match self {
+            Self::Pack(pack) => &pack.spec.id,
             Self::Rust => "rust",
             Self::Java => "java",
             Self::Python => "python",
@@ -59,6 +68,7 @@ impl LanguageId {
 
     pub fn ts_language(self) -> Language {
         match self {
+            Self::Pack(pack) => pack.language.clone(),
             Self::Rust => tree_sitter_rust::LANGUAGE.into(),
             Self::Java => tree_sitter_java::LANGUAGE.into(),
             Self::Python => tree_sitter_python::LANGUAGE.into(),
@@ -209,7 +219,119 @@ pub fn extract_declarations_with_parser(
     let Some(tree) = language.parse_with_parser(parser, source) else {
         return Vec::new();
     };
-    extract_declarations_from_tree(&tree, source)
+    match language {
+        LanguageId::Pack(pack) => pack_declarations(&tree, source, pack.spec),
+        _ => extract_declarations_from_tree(&tree, source),
+    }
+}
+
+/// Pack rules are scoped to a single grammar. For example, a JSON pair
+/// must never turn a JavaScript object literal into a declaration.
+pub(crate) fn pack_declarations(
+    tree: &Tree,
+    source: &str,
+    spec: &'static crate::lang::Spec,
+) -> Vec<ExtractedDeclaration> {
+    let mut out = Vec::new();
+    let mut stack = vec![tree.root_node()];
+    while let Some(node) = stack.pop() {
+        let mut cursor = node.walk();
+        let offset = stack.len();
+        stack.extend(node.named_children(&mut cursor));
+        stack[offset..].reverse();
+        let kind = if node.kind() == spec.node {
+            if node.kind() == "list_lit"
+                && !node.named_child(0).is_some_and(|n| {
+                    matches!(node_text(n, source), "defn" | "defn-" | "def" | "defmacro")
+                })
+            {
+                continue;
+            }
+            spec.kind.as_str()
+        } else {
+            match node.kind() {
+                "import_header" | "import_clause" | "using_directive" | "import_declaration"
+                | "import_statement" | "preproc_include" | "import_or_export" => "import",
+                "class_specifier" | "class_definition" | "class_declaration"
+                | "object_declaration" => "class",
+                "function_definition"
+                | "function_declaration"
+                | "function_signature"
+                | "function_item" => "function",
+                "method_declaration" | "method_definition" | "constructor_declaration" => "method",
+                "interface_declaration" => "interface",
+                "enum_declaration" => "enum",
+                "struct_specifier" | "struct_declaration" => "struct",
+                "trait_definition" => "trait",
+                "table" if spec.id == "toml" => "table",
+                _ => continue,
+            }
+        };
+        let mut declaration = make_symbol(node, source, kind);
+        if node.kind() == spec.node && !spec.name_path.is_empty() {
+            let Some(name) = spec
+                .name_path
+                .iter()
+                .try_fold(node, |n, &i| n.named_child(i))
+            else {
+                continue;
+            };
+            let name = node_text(name, source)
+                .trim()
+                .trim_matches('"')
+                .trim_start_matches('.');
+            declaration.symbol.name = Some(name.to_owned());
+        }
+        if kind != "import" && declaration.symbol.name.is_none() {
+            let mut cursor = node.walk();
+            declaration.symbol.name = node
+                .named_children(&mut cursor)
+                .find(|n| {
+                    matches!(
+                        n.kind(),
+                        "identifier"
+                            | "simple_identifier"
+                            | "type_identifier"
+                            | "bare_key"
+                            | "name"
+                    )
+                })
+                .map(|n| node_text(n, source).to_string());
+            if declaration.symbol.name.is_none() {
+                continue;
+            }
+        }
+        let mut cursor = node.walk();
+        let body = node.named_children(&mut cursor).find(|child| {
+            matches!(
+                child.kind(),
+                "function_body"
+                    | "class_body"
+                    | "block"
+                    | "fields_definition"
+                    | "column_definitions"
+            )
+        });
+        let end = match kind {
+            "key" | "rule" | "element" => node.named_child(0).map(|n| n.end_byte()),
+            _ => body.map(|n| n.start_byte()),
+        };
+        if let Some(end) = end {
+            declaration.symbol.signature.text =
+                normalize_signature(&source[node.start_byte()..end]);
+            declaration.symbol.signature.end_byte = end;
+            if let Some(body) = body {
+                declaration.body_range = Some((body.start_byte(), body.end_byte()))
+            }
+        }
+        if node.end_position().column == 0
+            && declaration.symbol.span.end > declaration.symbol.span.start
+        {
+            declaration.symbol.span.end -= 1;
+        }
+        out.push(declaration);
+    }
+    out
 }
 
 /// Extract declarations with body byte ranges from an existing syntax tree.

@@ -64,6 +64,7 @@ impl RipseekServer {
     where
         F: FnOnce() -> Result<String, String> + Send + 'static,
     {
+        crate::lang::begin_request();
         match self.bridge.run(work).await? {
             Ok(output) => Ok(CallToolResult::success(vec![ContentBlock::text(output)])),
             Err(message) => Ok(CallToolResult::error(vec![ContentBlock::text(
@@ -173,6 +174,7 @@ impl RipseekServer {
         if let Some(raw) = params.path.as_deref() {
             if let Ok(resolved) = workspace.resolve(raw) {
                 if Path::new(&resolved).is_file() {
+                    crate::lang::begin_request();
                     let result = sym_impl(&workspace, &self.cache, params);
                     return Ok(Self::inline_result(result));
                 }

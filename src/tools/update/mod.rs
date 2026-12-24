@@ -1,6 +1,6 @@
 //! Explicit updater for standalone GitHub release binaries.
 mod install;
-mod transport;
+pub(crate) mod transport;
 
 use crate::cli::UpdateArgs;
 use semver::Version;
@@ -101,8 +101,9 @@ fn current_executable() -> Result<PathBuf, String> {
 pub(crate) fn run(args: UpdateArgs) -> Result<i32, String> {
     let current = Version::parse(env!("CARGO_PKG_VERSION")).map_err(|_| "invalid build version")?;
     let transport = transport::Transport::new();
-    let release: Release = serde_json::from_slice(&transport.metadata(LATEST, 1024 * 1024)?)
-        .map_err(|err| format!("invalid GitHub release response: {err}"))?;
+    let release: Release =
+        serde_json::from_slice(&transport.metadata(LATEST, 1024 * 1024, false)?)
+            .map_err(|err| format!("invalid GitHub release response: {err}"))?;
     let latest = release.version()?;
     let comparison = current.cmp_precedence(&latest);
     println!("Installed: v{current}. Latest GitHub release: v{latest}.");
