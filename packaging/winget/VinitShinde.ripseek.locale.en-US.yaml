@@ -1,7 +1,7 @@
 # yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.6.0.schema.json
 
 PackageIdentifier: VinitShinde.ripseek
-PackageVersion: 1.2.2
+PackageVersion: 1.3.0
 PackageLocale: en-US
 Publisher: Vinit Shinde
 PublisherUrl: https://github.com/vinit-s-shinde
@@ -12,7 +12,7 @@ License: Apache-2.0
 LicenseUrl: https://github.com/vinit-s-shinde/ripseek/blob/master/LICENSE
 Copyright: Copyright (c) Vinit Shinde
 ShortDescription: Blazing-fast file, symbol, and Tree-sitter AST search & structural editing CLI for developers and AI agents.
-Description: ripseek is an ignore-aware CLI searcher and 5-in-1 coding toolkit with search, Tree-sitter map, batch read, validated atomic edit, and condensed error output for developers and AI agents.
+Description: ripseek is a local-first, ignore-aware Rust CLI and coding toolkit with Tree-sitter map/sym, a call-graph index, impact, pack, batch read, atomic edit/undo, condensed errors, optional grammar packs, and MCP support for developers and AI agents.
 Moniker: ripseek
 Tags:
   - cli
@@ -20,6 +20,6 @@ Tags:
   - tree-sitter
   - ast
   - ai-agents
-ReleaseNotesUrl: https://github.com/vinit-s-shinde/ripseek/releases/tag/v1.2.2
+ReleaseNotesUrl: https://github.com/vinit-s-shinde/ripseek/releases/tag/v1.3.0
 ManifestType: defaultLocale
 ManifestVersion: 1.6.0
