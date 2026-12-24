@@ -1,0 +1,70 @@
+name: Weekly AI Scout
+
+on:
+  schedule:
+    - cron: '23 4 * * 1' # Monday, 09:53 IST
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Open issues for validated findings (off for a dry run)
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  issues: read
+
+concurrency:
+  group: ripseek-weekly-scout-${{ github.repository }}
+  cancel-in-progress: false
+
+jobs:
+  scout:
+    if: ${{ !github.event.repository.private && github.ref_name == github.event.repository.default_branch }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Check Gemini configuration
+        id: gate
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: |
+          if [[ -n "$GEMINI_API_KEY" ]]; then
+            echo 'eligible=true' >> "$GITHUB_OUTPUT"
+          else
+            echo 'Weekly scout skipped: GEMINI_API_KEY is not configured.'
+          fi
+      - uses: dtolnay/rust-toolchain@stable
+        if: steps.gate.outputs.eligible == 'true'
+      - uses: Swatinem/rust-cache@v2.9.3
+        if: steps.gate.outputs.eligible == 'true'
+        with:
+          shared-key: ripseek-ai-inspection
+      - name: Build ripseek and its workspace index
+        if: steps.gate.outputs.eligible == 'true'
+        run: |
+          cargo build --release --bin ripseek
+          ./target/release/ripseek index .
+      - name: Scout with ripseek MCP and Gemini Helium
+        id: scout
+        if: steps.gate.outputs.eligible == 'true'
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/scripts/ripseek_agent.py scout --plan "$RUNNER_TEMP/ripseek-scout.json"
+      - name: Mint an issue-only token for triage-compatible publishing
+        id: publisher
+        if: steps.scout.outputs.candidates != '' && steps.scout.outputs.candidates != '0' && (github.event_name == 'schedule' || inputs.publish)
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ secrets.APP_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          permission-issues: write
+      - name: Recheck for duplicates and publish issues
+        if: steps.publisher.outputs.token != ''
+        env:
+          GH_TOKEN: ${{ steps.publisher.outputs.token }}
+        run: python3 .github/scripts/ripseek_agent.py publish --plan "$RUNNER_TEMP/ripseek-scout.json"

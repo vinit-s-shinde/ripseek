@@ -1,0 +1,61 @@
+name: AI PR Review
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+concurrency:
+  group: ripseek-ai-pr-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  review:
+    if: >-
+      ${{ !github.event.repository.private && !github.event.pull_request.draft &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.user.login != 'dependabot[bot]' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check Gemini configuration
+        id: gate
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: |
+          if [[ -n "$GEMINI_API_KEY" ]]; then
+            echo 'eligible=true' >> "$GITHUB_OUTPUT"
+          else
+            echo 'AI review skipped: GEMINI_API_KEY is not configured.'
+          fi
+      - name: Checkout the trusted PR base
+        if: steps.gate.outputs.eligible == 'true'
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        if: steps.gate.outputs.eligible == 'true'
+      - uses: Swatinem/rust-cache@v2.9.3
+        if: steps.gate.outputs.eligible == 'true'
+        with:
+          shared-key: ripseek-ai-inspection
+          save-if: 'false'
+      - name: Build the base ripseek and workspace index
+        if: steps.gate.outputs.eligible == 'true'
+        run: |
+          if [[ ! -f .github/scripts/ripseek_agent.py ]]; then
+            echo 'AI review skipped: the PR base does not contain the reviewer yet.'
+            exit 0
+          fi
+          cargo build --release --bin ripseek
+          ./target/release/ripseek index .
+      - name: Review the GitHub diff using ripseek MCP
+        if: steps.gate.outputs.eligible == 'true' && hashFiles('.github/scripts/ripseek_agent.py') != ''
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/scripts/ripseek_agent.py review

@@ -36,13 +36,13 @@ jobs:
       upload-artifacts: false
 
   scripts:
-    name: Release scripts & metadata
+    name: Automation scripts & metadata
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
 
-      - name: Run release script tests
+      - name: Run automation script tests
         run: python3 -m unittest discover -s scripts/tests -v
 
       - name: Validate version metadata
