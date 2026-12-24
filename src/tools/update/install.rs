@@ -571,7 +571,7 @@ mod tests {
             &hash(&body)
         )
         .is_err());
-        assert_eq!(fs::read(path).unwrap(), b"previous executable");
+        assert_eq!(fs::read(&path).unwrap(), b"previous executable");
         assert!(!dir.path().join(".ripseek-update").exists());
     }
 
@@ -601,7 +601,7 @@ mod tests {
         let staged = Stage::new(&path, Target::Linux);
         fs::set_permissions(dir.path(), original_permissions).unwrap();
         assert!(staged.is_err());
-        assert_eq!(fs::read(path).unwrap(), b"previous executable");
+        assert_eq!(fs::read(&path).unwrap(), b"previous executable");
         assert!(!dir.path().join(".ripseek-update").exists());
     }
 
