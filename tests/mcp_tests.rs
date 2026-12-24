@@ -739,3 +739,55 @@ fn index_backed_tools_reuse_warm_cache_and_map_per_file_cap() {
     let stderr = client.close();
     assert!(stderr.is_empty(), "MCP server wrote stderr: {stderr}");
 }
+
+#[path = "common/builtin_grammars.rs"]
+mod builtin_grammars;
+
+#[test]
+fn new_grammars_are_available_through_mcp_before_and_after_indexing() {
+    for &(path, _, source, name, _, _) in builtin_grammars::FIXTURES {
+        let dir = TestDir::new();
+        dir.write(path, source);
+        let mut client = McpClient::spawn_default(dir.path());
+        client.handshake();
+        for (tool, args) in [
+            ("map", json!({"path": path})),
+            ("sym", json!({"name": name, "path": path})),
+            (
+                "search",
+                json!({"pattern": "helper", "paths": [path], "shape": true}),
+            ),
+            ("pack", json!({"query": name})),
+        ] {
+            let disk = assert_tool_ok(&client.call_tool(tool, args.clone()), path);
+            assert!(disk.contains(name), "{path} {tool}: {disk}");
+        }
+        assert_tool_ok(&client.call_tool("index", json!({})), path);
+        for (tool, args) in [
+            ("map", json!({"path": path})),
+            ("sym", json!({"name": name, "path": path})),
+            (
+                "search",
+                json!({"pattern": "helper", "paths": [path], "shape": true}),
+            ),
+            ("impact", json!({"symbol": "helper"})),
+            ("pack", json!({"query": name})),
+        ] {
+            let indexed = assert_tool_ok(&client.call_tool(tool, args), path);
+            assert!(indexed.contains(name), "{path} {tool}: {indexed}");
+        }
+        let edit = client.call_tool(
+            "edit",
+            json!({"operations": [{
+                "file": path, "search": source, "replace": format!("{source}\n)\n"),
+            }]}),
+        );
+        assert!(
+            assert_tool_ok(&edit, path)
+                .to_lowercase()
+                .contains("syntax"),
+            "{path}: {edit}"
+        );
+        client.close();
+    }
+}

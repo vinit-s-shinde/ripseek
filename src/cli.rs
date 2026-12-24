@@ -184,7 +184,7 @@ pub struct Cli {
 /// AI-agent toolkit subcommands.
 #[derive(Subcommand, Debug)]
 pub enum Commands {
-    /// Outline code structure with tree-sitter
+    /// Outline code structure with tree-sitter across ten built-in languages
     Map(MapArgs),
     /// Read one or more files or line ranges in a single run
     Read(ReadArgs),

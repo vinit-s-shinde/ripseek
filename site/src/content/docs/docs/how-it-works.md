@@ -92,7 +92,7 @@ A flat search (`ripseek [OPTIONS] [PATTERN] [PATH]`) runs through these stages:
 
 ## `tree-sitter` AST parsing
 
-`syntax.rs` owns a shared registry of six grammar variants:
+`syntax.rs` owns a shared registry of eleven grammar variants:
 
 | Variant | Extensions (case-insensitive) | JSON `language` |
 | --- | --- | --- |
@@ -102,6 +102,11 @@ A flat search (`ripseek [OPTIONS] [PATTERN] [PATH]`) runs through these stages:
 | TypeScript | `.ts`, `.mts`, `.cts` | `typescript` |
 | TSX | `.tsx` | `tsx` |
 | JavaScript | `.js`, `.jsx`, `.mjs`, `.cjs` | `javascript` |
+| Go | `.go` | `go` |
+| C | `.c`, `.h` | `c` |
+| Bash | `.sh`, `.bash` | `bash` |
+| Ruby | `.rb`, `.rake`, `.gemspec` | `ruby` |
+| PHP | `.php`, `.phtml` | `php` |
 
 ### `map` traversal and limits
 
@@ -109,7 +114,7 @@ A flat search (`ripseek [OPTIONS] [PATTERN] [PATH]`) runs through these stages:
 
 - **Ignore handling:** `.gitignore`, `.ignore`, global git excludes, parent ignore files, and hidden-file filtering are enabled with `require_git(false)`, so it works outside git repositories too.
 - **Hard skips:** directories named `.git`, `target`, `node_modules`, `build`, or `.gradle` are always skipped (case-insensitively, at any depth except the walk root), even if a custom ignore file would include them.
-- **File classification:** the six source families above are parsed. `.toml`, `.json`, `.md`, and `.astro` are recognized as text/config files and reported with `supported: false` and a line count. Every other extension is omitted.
+- **File classification:** the ten source language families above are parsed. `.toml`, `.json`, `.md`, and `.astro` are recognized as text/config files and reported with `supported: false` and a line count. Every other extension is omitted.
 - **Size and text checks:** `--max-filesize` (default `2M`) is checked against metadata before reading and rechecked while reading at most `limit + 1` bytes, so files that grow during the read are rejected. Files containing a NUL byte or invalid UTF-8 are skipped.
 - **Symbol extraction:** the parser walks the syntax tree collecting the first matching declaration kinds. Function/method names are captured when the grammar exposes a `name` field; signatures collapse runs of whitespace to one line and strip trailing `{`, `;`, and `:` characters. For declarations with a `body` field, the signature spans from the declaration start to the body start, so function bodies are removed. Java records map to `class`. JS/TS `export` wrappers keep the `export` prefix and their `line` points at the `export` statement; `export ... from "..."` re-exports count as imports.
 - **Files smaller than the cap but with no symbols** still appear as supported files with `(0 symbols)` / `"supported": true`.

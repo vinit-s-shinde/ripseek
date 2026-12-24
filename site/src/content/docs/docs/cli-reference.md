@@ -122,7 +122,7 @@ Multiple `-t` flags are OR-ed; combining `-t` with `-e` requires both filters to
 | `sql` | — | `.sql` |
 | `xml` | — | `.xml` |
 
-Tree-sitter parsing (`map`, `sym`, `search --shape`, `index`/`impact`/`pack`, `edit` syntax checks) covers six grammar variants: Rust, Java, Python, TypeScript, TSX, and JavaScript. See [Supported Languages & Symbol Maps](/docs/languages/).
+Tree-sitter parsing (`map`, `sym`, `search --shape`, `index`/`impact`/`pack`, `edit` syntax checks) covers eleven grammar variants: Rust, Java, Python, TypeScript/TSX, JavaScript/JSX, Go, C, Bash, Ruby, and PHP. See [Supported Languages & Symbol Maps](/docs/languages/).
 
 ## Exit-code matrix
 

@@ -116,7 +116,7 @@ IDEs and their project indexes are usually absent in CI runners, containers, and
 
 ## Honest limitations
 
-- **`map` and `.ripseek/index.bin` are syntax-level, not a compiler or LSP.** Tree-sitter extracts declarations, imports, and heuristic call edges for Rust, Java, Python, TypeScript/TSX, and JavaScript. `index`, `impact`, and `pack` provide fast blast-radius and relevance scoring without starting an IDE, but they do not perform full compiler type inference or resolve dynamic runtime dispatch.
+- **`map` and `.ripseek/index.bin` are syntax-level, not a compiler or LSP.** Tree-sitter extracts declarations, imports, and heuristic call edges for Rust, Java, Python, TypeScript/TSX, JavaScript/JSX, Go, C, Bash, Ruby, and PHP. `index`, `impact`, and `pack` provide fast blast-radius and relevance scoring without starting an IDE, but they do not perform full compiler type inference or resolve dynamic runtime dispatch.
 - **`ripseek edit` is a literal, uniqueness-enforced replacement workflow.** It provides automatic undo checkpoints and optional hooks, not regex or semantic refactoring. Use IDE refactorings when a change requires type-awareness.
 - **`ripseek err` is heuristic.** It recognizes common compiler/runtime anchors and filters common build/download noise; unusual tool output falls back to cleaned filtered output. `--warnings` retains warning blocks.
 - **Raw-search performance:** `ripgrep` remains the benchmark for general-purpose search and has a broader feature surface; `ripseek` focuses on compact agent output, budgets, call-graph packing, and the surrounding coding loop. Benchmark claims on this site compare `ripseek` to OS built-ins on a defined corpus, not to `ripgrep` or IDEs.

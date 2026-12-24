@@ -11,6 +11,7 @@ pub const INSTRUCTIONS: &str = concat!(
     "- Use `search` to locate code, `read` to inspect files and line ranges, `map` for a tree-sitter outline ",
     "(use `max_per_file` to keep large files from crowding out the rest), ",
     "and `sym` to fetch a single symbol definition (with close-name hints on indexed misses).\n",
+    "- Built-in AST languages: Rust, Java, Python, TypeScript/TSX, JavaScript/JSX, Go, C, Bash, Ruby, and PHP. C headers (.h) use the C grammar.\n",
     "- Use `edit` for validated atomic search/replace batches; it saves an undo checkpoint before writing. ",
     "Inspect changes with `diff` and `blame`, and restore with `undo` if needed. When a valid index is present, ",
     "`edit` also emits a non-blocking warning when a change touches a public API symbol with callers.\n",

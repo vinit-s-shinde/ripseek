@@ -194,7 +194,7 @@ ripseek map src --max-lines 120
 ripseek map . --json --max-filesize 2M
 ```
 
-Read imports, classes, traits, structs, enums, and signatures without loading function bodies into context. Files sort by symbol count, then recency. `map` covers Rust, Java, Python, TypeScript/TSX, and JavaScript/JSX; `.toml`, `.json`, `.md`, and `.astro` appear with `supported: false` and only a line count.
+Read imports, classes, traits, structs, enums, and signatures without loading function bodies into context. Files sort by symbol count, then recency. `map` covers Rust, Java, Python, TypeScript/TSX, JavaScript/JSX, Go, C, Bash, Ruby, and PHP; `.toml`, `.json`, `.md`, and `.astro` appear with `supported: false` and only a line count.
 
 ### 2. Search with a budget
 
@@ -438,7 +438,7 @@ Important rules for agent wrappers:
 - **`--sort` is deterministic but single-threaded.** Use it for snapshots/diffs; omit it for throughput.
 - **Cap concurrency on shared machines.** `-j 4` limits worker threads while builds or tests run.
 - **Scope hidden/ignored overrides.** `--hidden --no-ignore` can surface secrets and dependency trees; use only when the task requires it.
-- **`map`, `sym`, and index coverage.** Six grammar variants are parsed (Rust, Java, Python, TypeScript, TSX, JavaScript); binary/unknown files are skipped and `.toml`/`.json`/`.md`/`.astro` show only line counts in `map`. Hard-skipped directories (`.git`, `target`, `node_modules`, `build`, `.gradle`, and `.ripseek` for indexing) are excluded.
+- **`map`, `sym`, and index coverage.** Eleven grammar variants are parsed (Rust, Java, Python, TypeScript/TSX, JavaScript/JSX, Go, C, Bash, Ruby, and PHP); binary/unknown files are skipped and `.toml`/`.json`/`.md`/`.astro` show only line counts in `map`. Hard-skipped directories (`.git`, `target`, `node_modules`, `build`, `.gradle`, and `.ripseek` for indexing) are excluded.
 - **`edit`, checkpoints, and hooks.** Search text must be unique; the whitespace-normalized fallback runs only after an exact miss and can span line breaks. Changed files inside the workspace are checkpointed under `.ripseek/undo/<batch-id>/` before writing, and `.ripseek/hooks.json` pre/post hooks run unless `--no-hooks` is set.
 - **`read` semantics.** Ranges are inclusive and 1-indexed (`-` or `..`), and whole-file targets also accept `--skip`/`--limit` or `--lines`. `END` past EOF is clamped with a warning; `START` past EOF emits nothing with a warning. `--session <ID>` and `--delta` track read hashes/ranges in `.ripseek/sessions/` and emit unchanged stubs when nothing changed. Missing/invalid files set exit code `2` while valid targets still print.
 - **`err` semantics.** The child's stdin is null, so interactive commands that wait for input will not work. Filtering is heuristic: recognized anchors get two lines of context; output without recognized anchors falls back to cleaned filtered lines. Use `--warnings` to keep warning blocks, and preserve the returned exit code.

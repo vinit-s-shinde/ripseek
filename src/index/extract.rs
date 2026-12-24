@@ -205,7 +205,7 @@ fn record_name(node: Node<'_>, source: &str, symbol_index: usize, symbols: &mut 
 }
 
 fn is_identifier_kind(kind: &str) -> bool {
-    IDENTIFIER_KINDS.contains(&kind)
+    IDENTIFIER_KINDS.contains(&kind) || matches!(kind, "command_name" | "name" | "constant")
 }
 
 fn fallback_name(kind: &str, signature: &str) -> String {

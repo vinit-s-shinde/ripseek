@@ -46,6 +46,7 @@ const INSTRUCTION_LINES: &[&str] = &[
     "",
     "### Subcommands",
     "",
+    "- Built-in AST languages: Rust, Java, Python, TypeScript/TSX, JavaScript/JSX, Go, C, Bash, Ruby, and PHP. C headers (`.h`) use the C grammar.",
     "- Structure map (tree-sitter, no function bodies): `ripseek map <path> --max-lines 120 [--max-per-file N]` (0 = unlimited; alias `--max-symbols-per-file`; keeps one large file from crowding out the rest)",
     "- Batch read files/ranges (1-indexed inclusive): `ripseek read src/main.rs:1-40 Cargo.toml`",
     "- Read a line window (never fall back to `Get-Content <file> | Select-Object -Skip <N> -First <N>`): `ripseek read <file> --skip <N> --limit <N>` (aliases `--offset`/`--first`), `ripseek read <file> --lines <START-END>` (also `START..END`), or `ripseek read <file>:<START>-<END>`. Output includes line numbers and a `-- lines X-Y of TOTAL --` footer.",
