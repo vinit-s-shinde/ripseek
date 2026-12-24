@@ -10,6 +10,23 @@ export interface ReleaseItem {
 
 export const releasesData: ReleaseItem[] = [
 	{
+		slug: 'v1-3-0',
+		version: 'v1.3.0',
+		date: '2026-12-24',
+		title: 'ripseek v1.3.0 — Native Grammar Packs, 10 Built-In Languages, Secure Self-Update, LOC Reports & AI Automation',
+		description:
+			'Adds 23 verified optional tree-sitter grammar packs, expands built-in parsing to ten language families (11 grammar variants), adds secure standalone binary self-updates, repository LOC reports and snapshots, and AI issue-scout and PR-review automations built on ripseek MCP.',
+		highlights: [
+			'Optional native grammar packs (ripseek lang): 23 pinned parsers with verified catalogs, offline add, user-scoped caches, and lazy loading',
+			'Ten built-in language families / eleven tree-sitter variants: Go, C, Bash, Ruby, and PHP join Rust, Java, Python, TypeScript, and JavaScript',
+			'ripseek update: standalone self-update from GitHub Releases with archive size and SHA-256 verification plus staged replacement and recovery',
+			'Repository LOC reports (index --loc, -c --loc) with opt-in .ripseek/loc-v1.json snapshots and MCP index params',
+			'Weekly AI issue scout and advisory PR review workflows using the warm ripseek MCP server through a restricted bridge',
+			'Mobile website fixes, refined benchmark tabs, and refreshed release automation and dependencies',
+		],
+		content: `## What's New in v1.3.0\n\n- **Optional Native Grammar Packs (ripseek lang)**: Install 23 pinned tree-sitter grammar packs on demand from the official grammars-v1 release catalog: cpp, csharp, kotlin, swift, fish, html, css, json, yaml, toml, markdown, sql, xml, scala, groovy, clojure, dart, lua, zig, astro, vue, scss, and graphql. ripseek lang list reports built-ins and packs offline; install and update use HTTPS to fetch the official catalog and verify catalog identity/target, size, SHA-256, ABI, minimum ripseek version, and a sample parse before loading. Offline installation uses ripseek lang add with a trusted local catalog. Packs live in a user-scoped cache (RIPSEEK_GRAMMAR_DIR override), load lazily for AST tools, and refresh on each MCP request.\n- **Ten Built-In Language Families**: Go, C, Bash, Ruby, and PHP join Rust, Java, Python, TypeScript/TSX, and JavaScript/JSX in the built-in tree-sitter registry (eleven grammar variants), so map, sym, search --shape, index/impact/pack, and edit syntax checks work with no downloads. Normal search, read, diff, blame, report, and err remain local-first and offline by default.\n- **Secure Standalone Self-Update**: ripseek update checks the latest stable GitHub Release over HTTPS; --check reports versions without downloading and --force permits a same-version reinstall. The updater downloads the matching platform archive, checks its size and SHA-256 digest when GitHub provides one, validates the extracted executable, stages it beside the running binary, and replaces it with an atomic Unix rename or a Windows backup/recovery helper. It never downgrades, and update is CLI-only.\n- **Repository LOC Reports & Snapshots**: ripseek index --loc and ripseek -c PATTERN --loc report files, code, blank, and total physical lines by extension. --loc-refresh saves .ripseek/loc-v1.json and --loc-cached reads that snapshot with a live-scan fallback; ordinary index builds leave it untouched. The MCP index tool exposes loc, loc_cached, and loc_refresh parameters while keeping the tool count at 13.\n- **AI Issue Scout & PR Review Automation**: Two repository workflows run the built ripseek MCP server through a restricted search/read/map/sym/impact bridge with Gemini Helium xhigh. The weekly scout publishes 0-4 duplicate-checked issues on Mondays at 04:23 UTC, and PR review posts one advisory comment updated on later reviews; both skip forks, Dependabot, and drafts, bound tool calls and model requests, and keep publication tokens separate. See .github/AI_AUTOMATION.md for setup.\n- **Site, CI, and Maintenance**: Fixed mobile download and release navigation, refined benchmark platform tabs and installers, documented MCP setup in the README, refreshed dependency and CI baselines, and modularized release validation scripts.\n`,
+	},
+	{
 		slug: 'v1-2-2',
 		version: 'v1.2.2',
 		date: '2026-12-23',

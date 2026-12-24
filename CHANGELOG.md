@@ -3,6 +3,27 @@
 All notable changes to ripseek are documented here. Releases are generated from
 Conventional Commits.
 
+## v1.3.0
+
+### Features
+
+- Add optional verified native grammar packs with `ripseek lang` (`list`, `install`, `add`, `update`, `remove`, `info`) for 23 pinned parsers, with trusted-catalog verification, user-scoped caches, lazy loading, per-request MCP refresh, and a four-target `grammars-v1` build/smoke workflow.
+- Add Go, C, Bash, Ruby, and PHP as built-in tree-sitter languages, bringing built-in coverage to ten language families and eleven grammar variants.
+- Add `ripseek update` for standalone binaries with `--check`/`--force`, archive size and SHA-256 checks, target validation, staged replacement/recovery, and no downgrades.
+- Add repository LOC reports and snapshots with `index --loc`, `-c PATTERN --loc`, `--loc-cached`, `--loc-refresh`, `.ripseek/loc-v1.json`, and `loc`/`loc_cached`/`loc_refresh` parameters on the MCP `index` tool.
+- Add weekly AI issue scout and advisory PR review workflows that use the warm ripseek MCP server through a restricted five-tool bridge with Gemini Helium.
+
+### Fixes and performance
+
+- Reuse grammar lookups across files and refresh user grammar packs on each MCP request.
+- Fix mobile download and release navigation, benchmark platform tabs, and installer details on the website.
+- Refresh dependency and CI baselines, and confine updater/grammar transport and `unsafe` usage to reviewed allowlists.
+
+### Documentation and maintenance
+
+- Document optional grammar packs, offline trusted catalogs, self-update recovery, LOC snapshots, and AI automation setup.
+- Refresh README MCP documentation and update release automation scripts and tests for validation, packaging, site links, and release prep.
+
 ## v1.2.2
 
 ### Features
