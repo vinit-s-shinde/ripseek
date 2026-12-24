@@ -1,21 +1,23 @@
 ---
 title: update
-description: Check for a new ripseek release or securely replace a standalone binary with a verified official release.
+description: Check for a new ripseek release or install a standalone binary from GitHub Releases.
 ---
 
 ```sh
 ripseek update --check  # Compare installed and latest stable versions
-ripseek update          # Install a newer verified release
+ripseek update          # Install a newer release
 ripseek update --force  # Also allow a same-version reinstall
 ```
 
-The check reports GitHub's stable release metadata and writes no files. Installing requires a published signed asset for Windows x86-64, Apple Silicon macOS, or Linux x86-64 GNU, as well as a build containing the official release key. `--force` still requires all checks and cannot downgrade or override package ownership. If a build or release predates signing, use your original installation method.
+The updater checks the latest stable release on GitHub with no setup. Use `--check` to report the installed and latest versions without downloading an archive. `--force` allows reinstalling the same version. The updater never downgrades.
+
+The release workflow publishes archives for x86-64 Windows, Apple Silicon macOS, and x86-64 GNU/Linux. Installation requires an archive for the running build's target.
 
 ## Upgrade by installation method
 
 | Installation | Upgrade |
 | --- | --- |
-| Standalone official binary or install script | `ripseek update` when the release includes a signed asset for your platform |
+| Standalone official binary or install script | `ripseek update` when the release includes an archive for your platform |
 | Scoop | `scoop update ripseek` |
 | WinGet | `winget upgrade --id VinitShinde.ripseek --exact` |
 | Homebrew | `brew upgrade ripseek` |
@@ -25,7 +27,7 @@ The check reports GitHub's stable release metadata and writes no files. Installi
 
 ## Verification and recovery
 
-The updater connects to the official GitHub release endpoints over HTTPS. It verifies the detached Ed25519 signature using the build's embedded key, then checks the asset name, platform, size, executable header, and SHA-256 before switching the installed file. Windows also uses Authenticode. macOS checks Developer ID and Apple notarization, which can require a connection to Apple's trust services. Only after verification does the updater run `--version` in the staging directory to confirm the binary starts and reports the expected version.
+The updater downloads the matching archive from official GitHub release endpoints over HTTPS. It checks the archive size and verifies SHA-256 when GitHub provides a digest. It extracts only the expected executable and checks its platform and architecture before replacing the installed file.
 
 The updater stages beside the running executable and flushes the download before replacing it. On Unix the switch uses an atomic rename. On Windows it moves the old executable to a backup, installs the verified file, and restores the old file if the second move fails. A helper cleans up a successful Windows backup after the updater exits.
 

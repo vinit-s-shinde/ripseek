@@ -16,8 +16,6 @@ on:
         required: false
       GH_PAT:
         required: false
-      RIPSEEK_UPDATE_PRIVATE_KEY:
-        required: false
 
 permissions:
   contents: read
@@ -69,27 +67,6 @@ jobs:
         env:
           OUTPUT: RELEASE_NOTES.md
 
-      - name: Sign final update assets manifest
-        id: update-manifest
-        shell: bash
-        env:
-          RELEASE_TAG: ${{ inputs.tag }}
-          RIPSEEK_UPDATE_PUBLIC_KEY: ${{ vars.RIPSEEK_UPDATE_PUBLIC_KEY }}
-          RIPSEEK_UPDATE_PRIVATE_KEY: ${{ secrets.RIPSEEK_UPDATE_PRIVATE_KEY }}
-        run: |
-          set -euo pipefail
-          if [[ -z "$RIPSEEK_UPDATE_PUBLIC_KEY" && -z "$RIPSEEK_UPDATE_PRIVATE_KEY" ]]; then
-            echo '::notice::Update signing is not configured. Publishing the existing installer assets only.'
-            exit 0
-          fi
-          python3 scripts/sign_update_manifest.py --tag "$RELEASE_TAG" --dist dist --artifacts artifacts
-          {
-            echo 'files<<END_UPDATE_ASSETS'
-            echo 'dist/ripseek-update-v1.json'
-            echo 'dist/ripseek-update-v1.sig'
-            echo 'END_UPDATE_ASSETS'
-          } >> "$GITHUB_OUTPUT"
-
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v3
         with:
@@ -102,7 +79,6 @@ jobs:
             dist/ripseek-windows-x86_64.zip
             dist/ripseek-aarch64-apple-darwin.tar.gz
             dist/ripseek-x86_64-unknown-linux-gnu.tar.gz
-            ${{ steps.update-manifest.outputs.files }}
           body_path: RELEASE_NOTES.md
           fail_on_unmatched_files: true
 

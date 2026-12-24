@@ -159,9 +159,9 @@ ripseek update
 ripseek update --force
 ```
 
-`--check` compares versions using GitHub release metadata. `update` installs a newer verified standalone binary. `--force` also allows a same-version reinstall. Installation requires an embedded Ed25519 release key, a signed manifest, the matching SHA-256, and platform verification. Package-managed copies use their original package manager. Restart running MCP servers after replacing the binary. All other CLI commands run offline.
+`ripseek update` installs the latest stable GitHub release for your platform with no setup. `--check` reports whether a newer release is available without downloading an archive. `--force` also allows a same-version reinstall. GitHub's SHA-256 digest is checked when provided.
 
-See the [update guide](https://ripseek.netlify.app/docs/commands/update/) for package-manager commands and recovery, or the [maintainer signing guide](.github/UPDATE_SIGNING.md) for release setup.
+Use `brew upgrade ripseek`, `scoop update ripseek`, or `cargo install ripseek --force` for installations managed by those tools. Restart running MCP servers after updating. See the [update guide](https://ripseek.netlify.app/docs/commands/update/) for supported release targets and recovery.
 
 ### Build from source
 
