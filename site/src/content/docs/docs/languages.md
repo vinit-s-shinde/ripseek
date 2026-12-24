@@ -1,12 +1,12 @@
 ---
 title: Supported Languages & Symbol Maps
-description: All 22 ripseek language presets, the eleven tree-sitter grammar variants behind map, sym, search --shape, index/impact/pack, and edit checks, symbol kinds, extraction rules, supported text/config files, and what gets skipped.
+description: All 22 ripseek language presets, the eleven built-in tree-sitter grammar variants behind map, sym, search --shape, index/impact/test/pack, and edit checks, 23 optional grammar packs, symbol kinds, extraction rules, supported text/config files, and what gets skipped.
 ---
 
 `ripseek` has two language-aware systems that serve different purposes:
 
 1. **Search presets (`-t, --type`)** filter candidate files by extension so searches stay fast and focused. There are **22 canonical presets** with aliases.
-2. **Tree-sitter parsing (`map`, `sym`, `search --shape`, `index`/`impact`/`pack`, and `edit` syntax checks)** understands eleven grammar variants across ten language families: Rust, Java, Python, TypeScript/TSX, JavaScript/JSX, Go, C, Bash, Ruby, and PHP. `map` turns those parse trees into structural outlines, `sym` extracts exact definitions, `--shape` annotates enclosing symbols, and `index` extracts symbol/import/call nodes into `.ripseek/index.bin`.
+2. **Tree-sitter parsing (`map`, `sym`, `search --shape`, `index`/`impact`/`test`/`pack`, and `edit` syntax checks)** understands eleven built-in grammar variants across ten language families: Rust, Java, Python, TypeScript/TSX, JavaScript/JSX, Go, C, Bash, Ruby, and PHP, plus 23 optional pinned grammar packs. `map` turns those parse trees into structural outlines, `sym` extracts exact definitions, `--shape` annotates enclosing symbols, and `index` extracts symbol/import/call nodes into `.ripseek/index.bin`.
 
 Presets are extension-based (not content or shebang sniffing). For deeper type-aware navigation (such as full trait resolution or dynamic dispatch), pair `ripseek` with your language server or compiler.
 
@@ -54,7 +54,7 @@ The ten built-in languages include Bash (`.sh`, `.bash`) and TypeScript with TSX
 
 These are structural outlines. The smoke suite checks one declaration per grammar. Embedded languages in Vue or Astro and framework-specific semantics have limited coverage. Normal search, read, diff, blame, and report work without any packs.
 
-An explicit AST request for a missing parser returns a command such as `ripseek lang install cpp`. MCP returns a tool error. Install from a trusted terminal and retry in the same server. Mixed directory scans keep working on available languages. Text edits to Markdown, JSON, TOML and Astro can proceed with a warning when syntax checking is unavailable. Run `ripseek index` after changing packs to refresh the graph.
+An explicit AST request for a missing parser returns a command such as `ripseek lang install cpp`. MCP returns a tool error. Install from a trusted terminal and retry in the same server. Mixed directory scans keep working on available languages. Text edits to Markdown, JSON, TOML, and Astro can proceed with a warning when syntax checking is unavailable. Run `ripseek index` after installing, updating, or removing packs to refresh the graph: `index.meta` records each file's parser-pack digest, so cached files whose parser changed are re-extracted instead of reusing stale spans.
 
 ### Offline installation and trust
 
@@ -140,13 +140,13 @@ ripseek -a -t cpp "int main" .
 | Ruby | `.rb`, `.rake`, `.gemspec` | `tree-sitter-ruby` | `ruby` |
 | PHP | `.php`, `.phtml` | `tree-sitter-php` | `php` |
 
-Files with these extensions are parsed in parallel, one reused parser per worker. A supported file with no declarations is still reported with `supported: true` and an empty `symbols` array (text output: `(0 symbols)`).
+Files with these extensions are parsed in parallel, one reused parser per worker. Installed optional packs (23 available) add their registered extensions through lazy-loaded native parsers; see [Optional grammar packs](#optional-grammar-packs). A supported file with no declarations is still reported with `supported: true` and an empty `symbols` array (text output: `(0 symbols)`).
 
-Existing binary indexes use the same format. Run `ripseek index` to discover newly supported source files and reuse existing file stubs.
+Existing binary indexes use the same format. Run `ripseek index` to discover newly supported source files, re-extract files whose recorded grammar-pack digest changed, and reuse existing file stubs for unchanged files.
 
 ### Recognized text/config files
 
-`map` also reports `.toml`, `.json`, `.md`, and `.astro` files as recognized text/config files with `"supported": false`, an empty `symbols` array, and a line count. They are not parsed by tree-sitter. Any other extension is omitted from the map entirely.
+When no installed optional grammar pack handles the extension, `map` also reports `.toml`, `.json`, `.md`, and `.astro` files as recognized text/config files with `"supported": false`, an empty `symbols` array, and a line count. They are not parsed by tree-sitter until the corresponding pack (`toml`, `json`, `markdown`, `astro`) is installed. Any other extension without a matching pack is omitted from the map entirely.
 
 ## Symbol kinds and extraction rules
 

@@ -54,27 +54,27 @@ const platformLabel = windowsEnvironment?.label ?? 'Windows';
 			</Fragment>
 		</IntroPoint>
 
-		<IntroPoint title="AST-aware across 5 languages">
+		<IntroPoint title="AST-aware across 10 language families">
 			<GemIcon slot="icon" icon="ri/eye-line" gradient="blue-purple" />
 			<Fragment slot="description">
-				Built-in <code>tree-sitter</code> grammars for ten languages, including Rust, Java, Python, TypeScript, and
-				JavaScript power <code>map</code> symbol outlines and catch syntax errors immediately after
-				<code>edit</code>.
+				Built-in <code>tree-sitter</code> grammars for ten language families (11 variants) — Rust, Java, Python,
+				TypeScript/TSX, JavaScript/JSX, Go, C, Bash, Ruby, and PHP — plus 23 optional verified grammar packs via
+				<code>ripseek lang install</code> power <code>map</code>, <code>sym</code>, <code>index</code>, and post-<code>edit</code> syntax checks.
 			</Fragment>
 		</IntroPoint>
 
 		<IntroPoint title="Local-first and offline by default">
 			<GemIcon slot="icon" icon="ri/shield-fill" gradient="blue-green" />
 			<Fragment slot="description">
-				Only explicit language-pack installs, pack updates, and self-updates use the network.
-                Project code is never uploaded.
+				Only explicit <code>ripseek lang install</code>/<code>lang update</code> and <code>ripseek update</code>
+				use the network. Project code is never uploaded.
             </Fragment>
 		</IntroPoint>
 
 		<IntroPoint title="Cross-platform &amp; verified" gradient="bg-orange-yellow-gradient">
 			<GemIcon slot="icon" icon="ri/check-line" gradient="orange-yellow" />
 			<Fragment slot="description">
-				Prebuilt binaries for Windows, macOS, and Linux, 290+ automated unit &amp; integration
+				Prebuilt binaries for Windows, macOS, and Linux, 370+ automated unit &amp; integration
 				tests (including MCP stdio suites), a 3-OS benchmark workflow, and weekly <code>cargo audit</code>
 				security scans.
 			</Fragment>

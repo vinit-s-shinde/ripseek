@@ -9,7 +9,7 @@ import { Tabs, TabItem } from '@astrojs/starlight/components';
 
 `ripseek map [PATH]` produces a parallel, ignore-aware structural outline using tree-sitter. `ripseek sym <NAME> [PATH]` extracts a single symbol definition by exact name.
 
-**`map` purpose:** Survey codebase structure — imports, classes, interfaces, structs, enums, traits, `impl` blocks, and function/method signatures — without loading function bodies into context.
+**`map` purpose:** Survey codebase structure — imports, classes, interfaces, structs, enums, traits, `impl` blocks, and function/method signatures — without loading function bodies into context. Works across the ten built-in language families / eleven grammar variants and any installed optional grammar packs (23 available via `ripseek lang`).
 
 **`sym` purpose:** Fetch one exact symbol's signature and body (or signature only) across supported tree-sitter languages.
 
@@ -163,7 +163,7 @@ ripseek sym search src --json --signature-only
 | `end_line` | number | 1-indexed inclusive line span end. |
 | `body` | string (optional) | Full symbol body; omitted when `--signature-only` is passed. |
 
-## Six tree-sitter grammar variants
+## Eleven built-in tree-sitter grammar variants
 
 | Variant | Extensions (case-insensitive) | Tree-sitter crate | JSON `language` |
 | --- | --- | --- | --- |
@@ -179,8 +179,7 @@ ripseek sym search src --json --signature-only
 | Ruby | `.rb`, `.rake`, `.gemspec` | `tree-sitter-ruby` | `ruby` |
 | PHP | `.php`, `.phtml` | `tree-sitter-php` | `php` |
 
-
-Files with these extensions are parsed in parallel, one reused parser per worker. A supported file with no declarations is still reported with `supported: true` and an empty `symbols` array.
+Files with these built-in extensions are parsed in parallel, one reused parser per worker. Installed optional grammar packs (see [Optional grammar packs](/docs/languages/#optional-grammar-packs)) extend the same pipeline to 23 additional languages and formats; files whose parser is not installed are reported as unsupported or omitted without failing the walk. A supported file with no declarations is still reported with `supported: true` and an empty `symbols` array.
 
 ### Symbol kinds and extraction rules
 

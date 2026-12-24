@@ -3,12 +3,12 @@ title: Overview & Quick Start
 description: Install ripseek with Scoop, Homebrew, GitHub Releases, install scripts, or Cargo, add it to your PATH, and use the search and coding toolkit — including the warm MCP server — on Windows, macOS, and Linux.
 ---
 
-**ripseek** is a multi-core Rust CLI and coding toolkit for developers and AI coding agents: fast `search` plus `index`, `impact`, `pack`, `map`, `sym`, `read`, `edit`, `undo`, `memory`, `err`, `report`, `diff`, `blame`, `setup`, and a warm native MCP server (`serve --mcp`). It combines parallel ignore-aware traversal, SIMD-backed literal matching, and automatic memory-mapped scanning with compact, agent-first output.
+**ripseek** is a multi-core Rust CLI and coding toolkit for developers and AI coding agents: fast `search` plus `index`, `impact`, `test`, `pack`, `map`, `sym`, `read`, `edit`, `undo`, `memory`, `err`, `report`, `diff`, `blame`, `lang`, `update`, `setup`, and a warm native MCP server (`serve --mcp`). It combines parallel ignore-aware traversal, SIMD-backed literal matching, and automatic memory-mapped scanning with compact, agent-first output.
 
 - **Startup:** 9.28 ms warm startup on the measured Windows machine (vs 418.75 ms for `pwsh` and 1,440.64 ms for Windows PowerShell 5.1).
 - **Memory:** 4.84 MB peak working set at startup, 6.4–23.6 MB during search, and 5.07 MB for batch `read` on the measured Windows run.
 - **Speed:** 133.07 ms full literal count search across 1,931 files / 66.7 MB — 19.2× faster than `findstr` and 441.8× faster than PowerShell `Select-String`. Batch `read` of 12 targets takes 10.23 ms vs 569.10 ms for PowerShell.
-- **Zero required configuration:** works out of the box from flags and files on disk; optional workspace features (`index.bin`, `hooks.json`, `facts.json`, `sessions/`, `undo/`) live explicitly under `.ripseek/`.
+- **Zero required configuration:** works out of the box from flags and files on disk; optional workspace features (`index.bin`, `loc-v1.json`, `hooks.json`, `facts.json`, `sessions/`, `undo/`) live explicitly under `.ripseek/`. Built-in tree-sitter support covers ten language families (11 variants), and 23 pinned optional grammar packs install through `ripseek lang`.
 - **Three-OS benchmark workflow:** Windows is measured locally; macOS and Linux rows are pending the manual `windows-latest` / `macos-latest` / `ubuntu-latest` GitHub Actions workflow, which auto-commits merged results.
 
 See [Benchmarks](/benchmarks/) for the full tables, methodology, and clearly labeled historical 100k-file results.
@@ -29,9 +29,9 @@ scoop install https://raw.githubusercontent.com/vinit-s-shinde/ripseek/master/pa
 brew install vinit-s-shinde/tap/ripseek
 ```
 
-### Windows: prebuilt release (v1.0.1)
+### Windows: prebuilt release
 
-Download the Windows binary from the [v1.0.1 GitHub Release](https://github.com/vinit-s-shinde/ripseek/releases/tag/v1.0.1), or run the one-line installer `irm https://raw.githubusercontent.com/vinit-s-shinde/ripseek/master/install.ps1 | iex` (see [Installation & Platform Setup](/docs/installation/)):
+Download the Windows binary from the [latest GitHub Release](https://github.com/vinit-s-shinde/ripseek/releases/latest), or run the one-line installer `irm https://raw.githubusercontent.com/vinit-s-shinde/ripseek/master/install.ps1 | iex` (see [Installation & Platform Setup](/docs/installation/)):
 
 1. Download `ripseek.exe` from the release assets.
 2. Move it to a directory on your `PATH`, for example `C:\Users\<you>\.cargo\bin` or a custom `C:\tools\ripseek` folder.
@@ -45,9 +45,9 @@ if ($userPath -notlike '*C:\tools\ripseek*') {
 }
 ```
 
-### macOS: prebuilt binary (v1.0.1)
+### macOS: prebuilt binary
 
-Download the macOS binary from the [v1.0.1 GitHub Release](https://github.com/vinit-s-shinde/ripseek/releases/tag/v1.0.1), make it executable, and place it on your `PATH` (or use `curl -fsSL https://raw.githubusercontent.com/vinit-s-shinde/ripseek/master/install.sh | sh`):
+Download the macOS binary from the [latest GitHub Release](https://github.com/vinit-s-shinde/ripseek/releases/latest), make it executable, and place it on your `PATH` (or use `curl -fsSL https://raw.githubusercontent.com/vinit-s-shinde/ripseek/master/install.sh | sh`):
 
 ```bash
 chmod +x ./ripseek
@@ -57,7 +57,7 @@ ripseek --version
 
 ### Linux
 
-Install with the one-line script or the prebuilt `ripseek-linux` asset from the [v1.0.1 GitHub Release](https://github.com/vinit-s-shinde/ripseek/releases/tag/v1.0.1):
+Install with the one-line script or the prebuilt `ripseek-linux` asset from the [latest GitHub Release](https://github.com/vinit-s-shinde/ripseek/releases/latest):
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/vinit-s-shinde/ripseek/master/install.sh | sh
@@ -117,6 +117,7 @@ ripseek --help
 ```bash
 ripseek index --help
 ripseek impact --help
+ripseek test --help
 ripseek pack --help
 ripseek map --help
 ripseek sym --help
@@ -128,9 +129,13 @@ ripseek diff --help
 ripseek blame --help
 ripseek err --help
 ripseek report --help
+ripseek lang --help
+ripseek update --help
 ripseek setup --help
 ripseek serve --help
 ```
+
+Prebuilt release archives are published for Windows x86_64, macOS Apple Silicon, and Linux x86_64. Standalone binaries can self-update explicitly with `ripseek update` (CLI-only; never automatic), and optional native grammar packs for 23 additional languages install with `ripseek lang install <name>` or offline `ripseek lang add <file> --catalog <path>`.
 
 ## Quick start
 
@@ -156,7 +161,7 @@ ripseek -a -F 'foo.bar(' .
 ### Map, read, edit, and filter errors
 
 ```powershell
-# 1. Structural outline with tree-sitter (Rust, Java, Python, TypeScript/TSX, JavaScript/JSX, Go, C, Bash, Ruby, and PHP)
+# 1. Structural outline with tree-sitter (10 built-in language families / 11 variants; 23 optional packs via `ripseek lang`)
 ripseek map src --max-lines 120
 
 # 2. Read multiple files and inclusive 1-indexed line ranges in one call
@@ -281,13 +286,16 @@ ripseek err --warnings -- npm test
 
 `err` combines stdout and stderr, strips ANSI escape sequences, removes progress bars and download/build noise, removes repetitive warning blocks unless `--warnings` is passed, recognizes actionable anchors (`error[E...]`, `ERROR`, `TS####`, `Exception`, and `file:line:col`), groups each with two lines of context, deduplicates output, and prints to stdout. The wrapped command's exit code is preserved (on Unix, signals map to `128 + signal`). Spawn failures exit with code `2`.
 
-### 6. Beyond the basics — index, impact, pack, sym, undo, and MCP
+### 6. Beyond the basics — index, impact, test, pack, sym, undo, LOC, update, lang, and MCP
 
-- Build the local zero-copy CSR index and query blast radius or token-budgeted context: `ripseek index .`, `ripseek impact <SYMBOL>`, `ripseek pack --query "<text>" --max-tokens 3000`.
+- Build the local zero-copy CSR index and query blast radius, changed-impact linked tests, or token-budgeted context: `ripseek index .`, `ripseek impact <SYMBOL>`, `ripseek impact --changed --staged --json`, `ripseek test --dry-run`, `ripseek pack --query "<text>" --max-tokens 3000`.
+- Count repository lines and optionally cache a snapshot: `ripseek index . --loc`, `ripseek index . --loc --loc-refresh`, or `ripseek -c PATTERN . --loc`.
 - Extract exact symbol definitions directly: `ripseek sym <NAME> src [--signature-only]`.
 - Group/collapse noisy search matches: `ripseek -a --shape --dedup "needle" src tests`.
 - Roll back or gate edits: `ripseek undo --list`, `ripseek undo --dry-run`, or configure `.ripseek/hooks.json`.
 - Record scoped repo rules and compact git context: `ripseek memory add "<glob>" "<fact>"`, `ripseek diff --staged`, `ripseek blame src/lib.rs:1-40`.
+- Check for or install a verified standalone update: `ripseek update --check` / `ripseek update`.
+- Manage optional verified grammar packs: `ripseek lang list --available`, `ripseek lang install cpp`, `ripseek lang add <file> --catalog <path>`.
 - Run the persistent warm MCP `stdio` server for AI clients: `ripseek serve --mcp --root .`.
 
 ## Platform shell notes
@@ -320,8 +328,9 @@ Notes:
 | `ripseek edit (--stdin \| --patch-file <PATH>)` | Uniqueness-checked, atomic batch edits with checkpoints, hooks, diffs, and syntax warnings. |
 | `ripseek undo` | List, preview, or restore automatic edit checkpoints. |
 | `ripseek err [--warnings] -- <COMMAND>...` | Wraps build/test commands and condenses errors with context. |
-| `ripseek index` / `impact` / `pack` | Incremental call-graph index, blast-radius analysis, and token-budgeted context packing. |
+| `ripseek index` / `impact` / `test` / `pack` | Incremental call-graph index (including `--loc` reports/snapshots), blast-radius and changed-impact analysis, linked-test selection and execution, and token-budgeted context packing. |
 | `ripseek sym` / `diff` / `blame` / `report` | Exact symbol extraction, compact git context, and redacted bug-report drafts. |
+| `ripseek lang` / `update` | Optional verified grammar-pack management (23 packs) and explicit standalone self-update (`--check`/`--force`). |
 | `ripseek memory` / `setup` | Scoped repository facts and safe AI-agent instruction setup. |
 | `ripseek serve --mcp [--root PATH]` | Warm native MCP `stdio` server exposing 13 typed, workspace-confined tools. |
 

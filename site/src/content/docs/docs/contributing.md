@@ -45,11 +45,13 @@ When changing the documentation site under `site/`, also run `npm run build` in 
 | --- | --- |
 | `src/main.rs` | Thin entrypoint: parse arguments, call `ripseek::execute`, exit with its code, map errors to stderr plus exit `2` |
 | `src/lib.rs` | Public API and orchestration: dispatch (including `serve`/MCP), shared `SearchRequest`/`search_text`, matcher construction, thread/queue/stop setup, rendering and stats |
-| `src/cli.rs` | Clap flags, subcommands (`map`, `read`, `edit`, `err`, `index`, `impact`, `pack`, `undo`, `memory`, `report`, `sym`, `diff`, `blame`, `setup`, `serve`), size/thread/depth/token/diffusion parsers, language presets |
+| `src/cli.rs` | Clap flags, subcommands (`map`, `read`, `edit`, `err`, `index`, `impact`, `test`, `pack`, `undo`, `memory`, `report`, `sym`, `diff`, `blame`, `setup`, `serve`, `update`, `lang`), size/thread/depth/token/diffusion/LOC parsers, language presets |
 | `src/search/` | Ignore-aware traversal, byte matcher, mmap/buffered scanner, output renderers, greedy token budgets, symbol shaping, near-duplicate collapsing |
-| `src/ast/` | Shared tree-sitter grammar registry, syntax errors, parallel structural `map` and exact `sym` extraction |
-| `src/index/` | `rkyv` index build/schema/CSR extraction, validated mmap store, `hk-relax` diffusion, `impact` reports, and token-budgeted `pack` |
-| `src/tools/` | `read` sessions, atomic `edit` with checkpoints and hooks, `undo`, `memory`, `setup`, `err`, `report`, git `diff`/`blame`, and SHA-256 helpers |
+| `src/ast/` | Shared tree-sitter grammar registry for built-in parsers, syntax errors, parallel structural `map` and exact `sym` extraction |
+| `src/lang.rs` | User-scoped optional native grammar packs: offline catalog inspection, trusted local `add`, HTTPS `install`/`update` verification, lazy loading, per-request lookup refresh |
+| `src/index/` | `rkyv` index build/schema/CSR extraction, validated mmap store, `hk-relax` diffusion, `impact`/`--changed` reports, `test` target selection, and token-budgeted `pack` (with zero-index disk fallback) |
+| `src/loc.rs` | Ignore-aware physical line counts by extension, live scans, and opt-in `.ripseek/loc-v1.json` snapshots |
+| `src/tools/` | `read` sessions, atomic `edit` with checkpoints and hooks, `undo`, `memory`, `setup`, `err`, `report`, git `diff`/`blame`, `test` execution, standalone `update` orchestration/replacement, and SHA-256 helpers |
 | `src/mcp/` | `serve --mcp` endpoint: `RipseekServer` tool handlers, Tokio-to-rayon CPU bridge, warm validated index cache, workspace path confinement, typed parameters, and embedded instructions |
 | `tests/` | Integration suites using shared helpers in `tests/common/mod.rs` (including `mcp_tests.rs` for stdio JSON-RPC) |
 | `benches/benchmark.py` | Cross-platform mixed-corpus harness (`run` and `merge`) |
@@ -71,7 +73,7 @@ For deeper internal details, see [How It Works](/docs/how-it-works/).
 
 ## Tests
 
-The suite has **180+ unit tests** and **140+ integration tests** across the binary suites (`search_tests`, `agent_tests`, `map_tests`, `index_tests`, `index_reuse_tests`, `impact_tests`, `pack_tests`, `read_tests`, `edit_tests`, `undo_tests`, `hooks_tests`, `memory_tests`, `err_tests`, `setup_tests`, `report_tests`, `sym_tests`, `git_tests`, and `mcp_tests`).
+The suite has **180+ unit tests** and **140+ integration tests** across the binary suites (`search_tests`, `agent_tests`, `map_tests`, `builtin_grammars_tests`, `index_tests`, `index_reuse_tests`, `impact_tests`, `pack_tests`, `loc_tests`, `read_tests`, `edit_tests`, `undo_tests`, `hooks_tests`, `memory_tests`, `err_tests`, `setup_tests`, `report_tests`, `sym_tests`, `git_tests`, and `mcp_tests`).
 
 ```bash
 # Everything
@@ -195,9 +197,9 @@ If a page documents release facts, update `site/src/data/releases.ts` rather tha
 
 - **Stay warning-free:** `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings` are required. Do not silence lints broadly; fix the cause.
 - **Keep the hot path byte-oriented:** compile regexes as `regex::bytes`, use `memchr`/`memmem` for literals, reuse per-worker scratch buffers, avoid per-line `String` allocations in count/list modes, and preserve per-file atomic output.
-- **Respect output contracts:** stdout carries only data (lines, paths, diffs, JSONL). Diagnostics, warnings, stats, and edit syntax warnings go to stderr. Preserve exit-code semantics: completed searches exit `0` even with zero matches; validation/runtime errors exit `2`; `err` returns the child's status. MCP handlers capture diagnostics into tool output instead of writing process stdout/stderr, which carry JSON-RPC.
-- **No configuration, network, or background state:** keep `ripseek` deterministic and offline. New dependencies must be justified for size, build cost, and security; banned network/HTTP crates are enforced in CI, and `tokio`/`rmcp` are limited to the local `stdio` MCP transport under `src/mcp/`.
-- **Security-sensitive code:** `Command::new` belongs only in `src/index/impact.rs`, `src/tools/err.rs`, `src/tools/git.rs`, and `src/tools/hooks.rs`; avoid adding `unsafe`, `include_bytes!`, or network APIs. The existing `unsafe` allowlist (memory mapping, reviewed `rkyv::access_unchecked` in `src/index/store.rs`, and the outline regex literal) is checked by `security.yml`; changing it requires explicit security review. Never add a root `build.rs`.
+- **Respect output contracts:** stdout carries only data (lines, paths, diffs, JSONL). Diagnostics, warnings, stats, and edit syntax warnings go to stderr. Preserve exit-code semantics: completed searches exit `0` even with zero matches; validation/runtime errors exit `2`; `err` and executed `test` return the child's status. MCP handlers capture diagnostics into tool output instead of writing process stdout/stderr, which carry JSON-RPC.
+- **No configuration or background state; opt-in network only:** keep normal commands deterministic and offline. Only explicit `update`, `lang install`, and `lang update` may use HTTPS through the shared transport in `src/tools/update/transport.rs`. New dependencies must be justified for size, build cost, and security; banned network/HTTP crates are enforced in CI, and `tokio`/`rmcp` are limited to the local `stdio` MCP transport under `src/mcp/`.
+- **Security-sensitive code:** `Command::new` belongs only in `src/index/impact.rs`, `src/tools/err.rs`, `src/tools/git.rs`, and `src/tools/hooks.rs`, plus the allowlisted `powershell.exe` cleanup call in `src/tools/update/install/windows.rs`. The existing `unsafe` allowlist (memory mapping, reviewed `rkyv::access_unchecked` in `src/index/store.rs`, the outline regex literal, optional grammar dynamic loading/JIT symbol call, and Windows path helpers) is checked by `security.yml`; changing it requires explicit security review. Never add a root `build.rs` or use `include_bytes!`.
 - **Cross-platform correctness:** handle Windows paths, CRLF/LF line endings, case-insensitive directory skips where documented, and OS-specific `err` exit codes. Update docs examples for PowerShell, `cmd.exe`, and POSIX shells where relevant.
 - **Preserve bounded behavior:** `--max-results`, `--max-count`, `--max-tokens`, `--max-filesize`, map read caps, and the edit diff fallback protect memory and agent context. Features should not introduce unbounded buffering without a documented reason.
 - **Library and CLI parity:** the crate exposes `ripseek::execute`, `ripseek::run`, and public modules; keep `execute` returning the process exit code (needed for `err`) while `run` maps non-zero statuses to errors.
@@ -213,7 +215,7 @@ If a page documents release facts, update `site/src/data/releases.ts` rather tha
 - [ ] Release build and mixed-corpus benchmark re-run if performance behavior or benchmark tooling changed; `BENCHMARKS.md`/site JSON regenerated only via `benchmark.py merge` (or `benchmark.yml`, optionally with `baseline_ref` for fanout comparisons).
 - [ ] Docs updated: CLI Reference for new/changed flags, relevant guides, sidebars in `site/astro.config.mjs`, and `README.md` where needed.
 - [ ] `npm run build` and `python scripts/check_site_links.py --dist site/dist` pass when site/content/data changed (verify links, anchors, and no U+FFFD replacement characters).
-- [ ] Security reviewed: no new network/config/build-script code, no unapproved `unsafe` or child-process sites, new crates pass `cargo audit`.
+- [ ] Security reviewed: no unapproved network/config/build-script code, `unsafe`, or child-process sites; new crates pass `cargo audit`.
 - [ ] Cross-platform impact considered and noted in the PR description.
 - [ ] No generated/ignored artifacts (`target/`, `site/dist/`, `site/node_modules/`, `bench-results/`, `__pycache__/`) committed.
 

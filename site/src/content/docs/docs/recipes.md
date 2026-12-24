@@ -10,7 +10,7 @@ Conventions used throughout:
 - **`-F` means fixed string.** Use it for identifiers and punctuation-heavy text such as `unwrap()` or `foo.bar(`.
 - **Smart-case is automatic.** Lowercase patterns are case-insensitive; an uppercase letter makes the search case-sensitive unless you pass `-i` or `-s`.
 - **Multiple `PATHS...` per search.** Pass multiple files or directories in one command (for example `ripseek -a -F "needle" src tests`).
-- **`--` protects literal words.** Use it before a pattern that looks like a subcommand (`index`, `impact`, `pack`, `map`, `read`, `edit`, `undo`, `memory`, `err`, `setup`, `report`, `sym`, `diff`, `blame`, `serve`, or aliases `graph`, `deps`, `budget`, `feedback`) or starts with `-`.
+- **`--` protects literal words.** Use it before a pattern that looks like a subcommand (`index`, `impact`, `test`, `pack`, `map`, `read`, `edit`, `undo`, `memory`, `err`, `setup`, `lang`, `update`, `report`, `sym`, `diff`, `blame`, `serve`, or aliases `graph`, `deps`, `budget`, `feedback`) or starts with `-`.
 
 ## Onboard to an unfamiliar repository
 
@@ -31,7 +31,7 @@ ripseek -a -l -F --max-tokens 2000 "entry_point" src tests
 ripseek read src/main.rs:1-80 src/config.rs:1-60
 ```
 
-The map shows imports, types, and signatures for Rust, Java, Python, TypeScript/TSX, JavaScript/JSX, Go, C, Bash, Ruby, and PHP. Supported config files (`.toml`, `.json`, `.md`, `.astro`) show only their path and line count.
+The map shows imports, types, and signatures for Rust, Java, Python, TypeScript/TSX, JavaScript/JSX, Go, C, Bash, Ruby, and PHP (eleven compiled-in grammar variants across ten language families). Supported config files (`.toml`, `.json`, `.md`, `.astro`) show only their path and line count until the matching optional grammar pack is installed with `ripseek lang install` (23 packs available).
 
 ## Trace a symbol, its usages, and its blast radius
 

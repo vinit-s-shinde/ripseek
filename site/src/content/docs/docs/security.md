@@ -9,7 +9,7 @@ description: Why ripseek is safe to put in agent loops and CI — offline by def
 
 | Area | Guarantee | How it is enforced |
 | --- | --- | --- |
-| Network | Offline by default | Only explicit `lang install`, `lang update`, and `update` use HTTP/TLS. Project code is never uploaded. The static scan confines that transport to the updater and keeps MCP on local `stdio`. |
+| Network | Offline by default | Only explicit `lang install`, `lang update`, and `update` use HTTP/TLS. Project code is never uploaded. The static scan confines HTTP/TLS to `src/tools/update/transport.rs` (shared by `lang` and the updater) and keeps MCP on local `stdio`. |
 | Configuration | Zero required config, no env modes or profiles | Behavior is determined by CLI flags and files on disk; optional opt-in `.ripseek/hooks.json`, `facts.json`, `sessions/`, `undo/`, and `index.bin` live explicitly in the repo |
 | Telemetry & caches | No telemetry or background daemon | No network telemetry or persistent daemon; native packs use a user cache. The in-memory validated index mapping inside a running `serve --mcp` process, discarded on exit; `.ripseek/index.bin` is only built by explicit `index` |
 | Read-only commands | `search`, `map`, and read-only helpers never modify target files | Files are opened for reading only; content search and `map` skip binary/invalid files where required |
@@ -17,14 +17,14 @@ description: Why ripseek is safe to put in agent loops and CI — offline by def
 | MCP server | Single-root `stdio`, confined paths, no stdout/stderr pollution | `--root` is canonicalized; tool paths are normalized and checked via the filesystem (including symlink/nearest-ancestor escapes); expected misses are MCP tool errors; handlers capture warnings/facts/stats |
 | Child processes | Only allowlisted sites spawn processes | Linked tests, explicit `err` commands, local git reads, opt-in edit hooks, and fixed platform helpers for updates. |
 | Build scripts | No `build.rs` | Enforced by the repository security scan |
-| `unsafe` code | Minimal, reviewed allowlist | Memory maps, validated `rkyv` access, and Windows updater calls to verify Authenticode, move files, and locate the system cleanup helper. |
+| `unsafe` code | Minimal, reviewed allowlist | Memory maps, validated `rkyv` access, `libloading` grammar-pack loading in `src/lang.rs`, and Windows updater calls to move files and locate the system cleanup helper. |
 | Diagnostics | stdout is data; diagnostics go to stderr (or captured in MCP tool output) | Errors, warnings, `--stats`, and `edit` syntax warnings never mix into stdout; MCP handlers return them as tool text |
 
 ## Offline, zero required config, and deterministic
 
 - **Zero required config or hidden state.** There is no global `.ripseekrc` or environment-driven mode switch; behavior is determined by CLI flags and files on disk. Optional workspace features live explicitly under `.ripseek/` (`index.bin`, `hooks.json`, `facts.json`, `sessions/`, `undo/`) and are only created or loaded when used. The MCP warm index cache is in-memory per server process and is not persisted.
 - **No telemetry or background update checks.** Normal commands run offline. Explicit language-pack installation, pack updates, and self-updates connect to official GitHub Releases.
-- **Isolated dependencies.** `ureq` and Rustls are restricted to the updater. `tokio` is used only for local `stdio` MCP and is statically restricted to `src/mcp/`. `rmcp` uses only `base64`, `macros`, `server`, and `transport-io`.
+- **Isolated dependencies.** `ureq` and Rustls are restricted to `src/tools/update/transport.rs`, shared only by the updater and explicit grammar-pack installs/updates. `tokio` is used only for local `stdio` MCP and is statically restricted to `src/mcp/`. `rmcp` uses only `base64`, `macros`, `server`, and `transport-io`.
 
 This makes `ripseek` easy to audit and safe to drop into containers, air-gapped CI runners, and agent sandboxes where outbound network access is unavailable.
 
@@ -44,7 +44,7 @@ The updater trusts the official GitHub repository and HTTPS. It checks the archi
 - **`err`**, **`diff`**, and **`blame`** launch child processes: `err` runs the explicit command after `--`, while `diff`/`blame` run the local `git` CLI read-only. The `err` child can write build outputs or anything else your user account can write; treat commands passed to `err` as normal command execution and review them before granting an agent permission to run them.
 - **`edit`** validates every edit in the batch before writing target files; it also writes undo checkpoints under `.ripseek/undo/` and runs opt-in `.ripseek/hooks.json` commands unless `--no-hooks` is passed. **`undo`** restores checkpointed target files after validating paths, sizes, and hashes.
 - **`index`** writes `.ripseek/index.bin`; `--stats` and `--check` are read-only. **`memory add`** writes `.ripseek/facts.json`; `memory list`/`check` are read-only. **`setup`** only updates agent instruction files and never creates missing agent directories.
-- **`serve --mcp`** serves 13 tools over `stdio` for one canonical workspace root. It does not expose `err` or `setup`; every tool path is confined to `--root` (including symlink/nearest-ancestor checks), `edit` honors `.ripseek/hooks.json` unless `no_hooks` is set, and handlers never write diagnostics to process stdout/stderr. The server runs with the same user privileges as the MCP host that launches it and keeps a lazy validated `.ripseek/index.bin` mapping warm in memory; it never builds the index implicitly.
+- **`serve --mcp`** serves 13 tools over `stdio` for one canonical workspace root. `err`, `setup`, `test`, `lang`, and `update` are CLI-only; every tool path is confined to `--root` (including symlink/nearest-ancestor checks), `edit` honors `.ripseek/hooks.json` unless `no_hooks` is set, and handlers never write diagnostics to process stdout/stderr. The server runs with the same user privileges as the MCP host that launches it and keeps a lazy validated `.ripseek/index.bin` mapping warm in memory; it never builds the index, downloads grammar packs, or uses the network implicitly.
 
 ## `err` child-process contract
 
@@ -111,11 +111,11 @@ Workflows under `.github/workflows/` guard the repository:
 The static scan checks for:
 
 - No root `build.rs` (arbitrary compile-time execution).
-- HTTP/TLS usage is limited to the updater transport. Unrelated network crates and raw socket APIs are rejected by the scan.
+- HTTP/TLS usage is limited to `src/tools/update/transport.rs`, shared only by the updater and explicit grammar-pack install/update downloads. Unrelated network crates and raw socket APIs are rejected by the scan.
 - `tokio` usage is restricted to `src/mcp/` (the scan rejects `tokio::`/`use tokio` outside that module); `rmcp` features are minimal (`base64`, `macros`, `server`, `transport-io`).
 - No Trojan Source bidirectional control characters and no accidental hardcoded secret patterns.
-- `include_bytes!` is prohibited in source. Process launches are allowlisted for linked tests, `err`, local git, hooks, and the fixed system updater helpers.
-- The reviewed `unsafe` allowlist covers memory maps, validated archived index access, and the Windows updater's specific platform calls. The scanner also exempts the word `unsafe` in the generated outline regex literal and comments.
+- `include_bytes!` is prohibited in source. `Command::new` is allowlisted only for local `git` reads (`src/tools/git.rs` and changed-impact diffing in `src/index/impact.rs`), `err`, edit hooks, and the fixed `powershell.exe` cleanup helper in the Windows updater.
+- The reviewed `unsafe` allowlist covers memory maps, validated archived index access, `libloading`/`Language::from_raw` loading of installed grammar packs in `src/lang.rs`, and the Windows updater's `MoveFileExW`/`GetSystemDirectoryW` calls. The scanner also exempts the word `unsafe` in the generated outline regex literal and comments.
 
 ## Hardening checklist for agents and CI
 

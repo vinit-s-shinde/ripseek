@@ -266,10 +266,10 @@ When `--shape` or `--dedup` is set, `match` records also gain `group`, optional 
 | One exact symbol definition | `sym <NAME>` | Exact symbol span; see <a href="/docs/commands/map/">map & sym</a>. |
 | Line-leading definition candidates only | `search --outline` | Regex filter on definition lines; no body or enclosing-symbol framing. |
 | Blast radius / linked tests for a symbol | `impact <SYMBOL>` | Requires `.ripseek/index.bin`; see <a href="/docs/commands/">index, impact & pack</a>. |
-| Densest context slice under a token budget | `pack --query` | Heat Kernel + QUBO packing; see <a href="/docs/commands/">index, impact & pack</a>. |
+| Densest context slice under a token budget | `pack --query` | Uses a fresh index when present, otherwise disk AST/path scoring; see <a href="/docs/commands/">index, impact & pack</a>. |
 
 
-`search` and `--outline`/`--shape`/`--dedup` are exposed over MCP as the `search` tool. `err` and `setup` are CLI-only and not exposed over MCP.
+`search` and `--outline`/`--shape`/`--dedup` are exposed over MCP as the `search` tool. `err`, `setup`, `test`, `lang`, and `update` are CLI-only and not exposed over MCP, and the MCP `impact` tool is symbol-only (`impact --changed` is CLI-only).
 
 ## Related pages
 

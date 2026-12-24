@@ -1,6 +1,6 @@
 ---
 title: serve --mcp
-description: Run ripseek as a warm native MCP stdio server — 13 typed tools, newline-delimited JSON-RPC via rmcp, workspace confinement, and lazy warm index cache.
+description: Run ripseek as a warm native MCP stdio server — 13 typed tools, newline-delimited JSON-RPC via rmcp, workspace confinement, LOC snapshot parameters, per-request grammar-pack refresh, and lazy warm index cache.
 ---
 
 # `ripseek serve --mcp`
@@ -32,11 +32,12 @@ Spawning `ripseek` as a CLI process per tool call pays startup, index-load, and 
 - **Single workspace:** one server instance per repository; use an absolute `--root` when the MCP host may launch from another directory.
 - **Pre-warmed pool & inline fast paths:** the `rayon` CPU bridge is pre-warmed in the background during startup, and tiny calls (`memory`, `report`, single-file `sym`, and warm cached `impact`) execute inline without waiting on the pool.
 - **Runtime split:** `tokio` is used only inside `src/mcp/` for protocol I/O; heavier CPU-bound work (search, directory map/sym, `hk-relax` diffusion, `pack`, `index`) runs on a dedicated `rayon` pool via a `tokio::sync::oneshot` bridge so async executor threads never block.
+- **Optional grammar packs:** built-in parsers cover ten language families / eleven grammar variants; installed optional packs (23 available) are loaded lazily from the user-scoped cache. The server refreshes grammar lookups on every request and **never downloads or installs packs** (run `ripseek lang install <name>` or offline `ripseek lang add <file> --catalog <path>` from a terminal first).
 - **Official MCP Registry:** published as `io.github.vinit-s-shinde/ripseek` (`server.json` in repo root).
 
 ## The 13 MCP tools
 
-The server advertises 13 typed tools. `err` and `setup` are **CLI-only** and not exposed over MCP.
+The server advertises 13 typed tools. `err`, `setup`, `test`, `lang`, and `update` are **CLI-only** and not exposed over MCP, and the MCP `impact` tool resolves a single symbol only (`impact --changed`/`--staged` are CLI-only).
 
 | Tool | Key parameters | Annotations |
 | --- | --- | --- |
@@ -58,7 +59,9 @@ The server advertises 13 typed tools. `err` and `setup` are **CLI-only** and not
 
 ## Warm lazy index cache & invalidation
 
-The first `impact` or `pack` call lazily loads and validates `.ripseek/index.bin` once and caches the read-only mapping (checked against file length and modification time). `sym`, `map`, `search --shape`, and `edit` also reuse that warm cache automatically when fresh (silently falling back to disk otherwise). The server **never builds the index implicitly**: a missing index returns a tool error with the `ripseek index` hint on `impact`/`pack`, and a corrupt index returns a rebuild hint. Call the `index` tool first to build or refresh it. `index` builds invalidate the warm cache before and after rebuilding.
+The first `impact` or `pack` call lazily loads and validates `.ripseek/index.bin` once and caches the read-only mapping (checked against file length and modification time). `sym`, `map`, `search --shape`, and `edit` also reuse that warm cache automatically when fresh (silently falling back to disk otherwise). The server **never builds the index implicitly**: a missing or corrupt index returns a tool error with the `ripseek index`/`--rebuild` hint on `impact` (and read-only `index --stats`/`--check`), while `pack` uses a fresh index when available and otherwise falls back to disk AST/path scoring without creating one. Call the `index` tool first for graph-backed impact and packing. `index` builds invalidate the warm cache before and after rebuilding. The same `index` tool accepts `loc`/`loc_cached`/`loc_refresh` for repository LOC reports and snapshots.
+
+Optional grammar lookups are refreshed per request so a pack installed into the user-scoped cache is picked up without restarting the server for packs not yet loaded; already-loaded native modules remain loaded for the process lifetime (restart to unload or replace an updated/removed pack). MCP tool requests themselves make no network calls and never download or install packs; only an explicit CLI `ripseek update`, `ripseek lang install`, or `ripseek lang update` uses the network (`lang add` is offline with a trusted catalog).
 
 ## Repository line counts with `index`
 
@@ -76,7 +79,7 @@ Startup canonicalizes `--root` and requires a directory. Tool paths that are emp
 
 ## Tool-level vs protocol errors
 
-- **Tool-level errors** (`isError: true`) — invalid arguments, missing files, unknown/ambiguous symbols, missing or corrupt indexes, `sym` misses, aborted edits — are returned as normal tool results so the model can self-correct and retry.
+- **Tool-level errors** (`isError: true`) — invalid arguments, missing files, unknown/ambiguous symbols, missing or corrupt indexes where required (`impact`, `index --stats`/`--check`), invalid LOC/snapshot options, `sym` misses, aborted edits — are returned as normal tool results so the model can self-correct and retry. A missing or corrupt index is not an error for `pack` (disk fallback) or read-only reuse tools (`sym`, `map`, `search --shape`, `edit`).
 - **Protocol errors** — reserved for transport/server failures. Tool handlers never write to process stdout or stderr; warnings, facts, and stats are captured in the tool result.
 
 ## Embedded instructions & bug-reporting rule
@@ -100,6 +103,8 @@ The `initialize` response embeds the tool workflow and the exact safe bug-report
 | One-off shell command | `ripseek <subcommand>` CLI | Simpler for sporadic use; see the command pages. |
 | Configure agent instructions | `setup` | CLI-only; see <a href="/docs/commands/memory-setup-report/">memory, setup & report</a>. |
 | Condense a build command's errors | `err -- <command>` | CLI-only; see <a href="/docs/commands/err-and-git/">err, diff & blame</a>. |
+| Run tests linked to current changes | `test [--dry-run]` | CLI-only; see <a href="/docs/commands/">index, impact & pack</a>. |
+| Manage grammar packs or self-update | `lang ...` / `update` | CLI-only; only explicit install/update operations use HTTPS; see <a href="/docs/languages/#optional-grammar-packs">languages</a> and <a href="/docs/commands/update/">update</a>. |
 
 
 ## Related pages
@@ -111,5 +116,8 @@ The `initialize` response embeds the tool workflow and the exact safe bug-report
 - [index, impact & pack](/docs/commands/) — the `index`, `impact`, and `pack` MCP tools
 - [err, diff & blame](/docs/commands/err-and-git/) — `diff`/`blame` MCP tools; `err` CLI-only
 - [memory, setup & report](/docs/commands/memory-setup-report/) — `memory`/`report` MCP tools; `setup` CLI-only
+- [index, impact & pack](/docs/commands/) — `index`, `impact`, and `pack` MCP tools; `test` CLI-only
+- [Supported Languages](/docs/languages/) — built-in grammars, 23 optional packs, `lang` CLI
+- [update](/docs/commands/update/) — explicit standalone self-update (CLI-only)
 - [Workspace State (.ripseek/)](/docs/workspace-state/) — `.ripseek/index.bin` warm cache
 - [AI Agent Integration](/docs/ai-agents/) — copy-paste agent instruction snippets

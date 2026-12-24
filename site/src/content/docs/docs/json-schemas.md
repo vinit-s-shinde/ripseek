@@ -1,9 +1,9 @@
 ---
 title: JSON Output & Tooling Schemas
-description: Exact JSON and JSONL schemas for search, map, read, sym, blame, index, impact, pack, memory, report, edit, stats, .ripseek state files, and exit codes.
+description: Exact JSON and JSONL schemas for search, map, read, sym, blame, index, impact, impact --changed, test, pack, memory, report, edit, stats, .ripseek state files, and exit codes.
 ---
 
-`ripseek` emits newline-delimited JSON (JSONL) or single-line JSON when `--json` is passed across `search`, `map`, `read`, `sym`, `blame`, `index`, `impact`, `pack`, `memory`, and `report`, consumes JSON for `edit` and `.ripseek/` config files, and prints condensed text for `diff`, `undo`, and `err`. The stdout contract is consistent: **one standalone JSON object per stdout line**, no surrounding array, no summary footer, and diagnostics on stderr.
+`ripseek` emits newline-delimited JSON (JSONL) or single-line JSON when `--json` is passed across `search`, `map`, `read`, `sym`, `blame`, `index`, `impact` (including `impact --changed`), `test`, `pack`, `memory`, and `report`, consumes JSON for `edit` and `.ripseek/` config files, and prints condensed text for `diff`, `undo`, `err`, `lang`, and `update`. The stdout contract is consistent: **one standalone JSON object per stdout line**, no surrounding array, no summary footer, and diagnostics on stderr.
 
 Rules that apply across all commands:
 
@@ -11,7 +11,7 @@ Rules that apply across all commands:
 - **JSONL is not an array.** Parse line by line; blank lines are not emitted by `--json`.
 - **Field order is not part of the contract.** Parse by key and ignore unknown fields added in future releases.
 - **Paths use the platform's display spelling** (`src/main.rs` on Unix, `src\main.rs` on Windows) unless a command strips a leading `./` or range suffix as noted below.
-- **Exit codes:** `0` means the command completed (including a search with zero matches); `2` means a validation, argument, target, conflict, or fatal I/O error; `err` returns the wrapped command's exit code. See [Exit codes](#exit-codes).
+- **Exit codes:** `0` means the command completed (including a search with zero matches); `2` means a validation, argument, target, conflict, or fatal I/O error; `err` returns the wrapped command's exit code, and `test` without `--dry-run` returns the first failing selected test command's exit code. See [Exit codes](#exit-codes).
 
 ## Search JSONL (`ripseek --json`)
 
@@ -49,7 +49,7 @@ Each stdout line is one file object; `--max-lines` caps the number of **file obj
 | --- | --- | --- |
 | `type` | `"file"` | Record type. |
 | `path` | string | Path with a leading `./` stripped. |
-| `language` | string | `rust`, `java`, `python`, `typescript`, `tsx`, `javascript`, or a text/config language: `toml`, `json`, `markdown`, `astro`. |
+| `language` | string | Built-in language name: `rust`, `java`, `python`, `typescript`, `tsx`, `go`, `c`, `bash`, `ruby`, `php`, or `javascript`; an installed optional pack ID; or a text/config language: `toml`, `json`, `markdown`, `astro`. |
 | `line_count` | number | Number of lines in the decoded file. |
 | `supported` | boolean | `true` when parsed by tree-sitter; `false` for recognized text/config files with an empty `symbols` array. |
 | `symbols` | array | Objects with `kind` (string), `line` (1-based number), optional `name` (string), and `signature` (string). |
@@ -124,6 +124,31 @@ Single JSON object:
 | `contracts` | Array of `{kind: "public_api" \| "type_declaration" \| "import", name: string \| null, path, line, signature}`. |
 | `diffusion` | `{time, epsilon, iterations, visited, truncated}` |
 | `counts` | `{direct_callers, transitive_callers, callees, transitive_callees, linked_tests, contracts}` |
+
+## Changed-impact JSON (`ripseek impact --changed --json`)
+
+Single JSON object:
+
+| Field | Description |
+| --- | --- |
+| `type` | `"impact_changed"` |
+| `changed_files` | Array of `{path, ranges: [{side, start_line, end_line}]}` from the git diff. |
+| `symbols` | Array of touched indexed symbols `{id, name, kind, path, line, end_line, signature, public}`. |
+| `callers` | Array of impact nodes `{id, name, kind, path, line, end_line, distance, score}`. |
+| `public_api_contracts` | Array of `{kind, name, path, line, signature}`. |
+| `linked_tests` | Array of `{path, symbols: [{name, kind, line, distance, direct}]}` grouped by path. |
+
+## Test selection JSON (`ripseek test --json`)
+
+Single JSON object:
+
+| Field | Description |
+| --- | --- |
+| `type` | `"test"` |
+| `dry_run` | Boolean matching `--dry-run`. |
+| `targets` | Array of `{path, command, exit_code?, output?}`. Dry-run targets contain only `path` and `command`; executed targets add `exit_code` and compacted `output`. |
+| `exit_code` | `0` for successful selection/dry-run or no linked targets; otherwise the first failing selected command's exit code. |
+| `message` | Present only when no linked Rust test targets exist (`"no linked Rust test targets found"`). |
 
 ## Pack JSON (`ripseek pack --query ... --json`)
 
@@ -213,6 +238,8 @@ On success, changed files print a compact unified diff to stdout; unchanged file
 ## Workspace state & config files (`.ripseek/`)
 
 - **`.ripseek/index.bin`:** 64-byte binary header (`RIPIDX\0\0` magic, schema version `1`, flags `0`, payload length, reserved `0`, SHA-256 checksum) followed by a zero-copy `rkyv`-archived symbol and CSR call-graph payload mapped via `memmap2`.
+- **`.ripseek/index.stamp` / `.ripseek/index.meta`:** best-effort sidecars that skip re-hashing unchanged index payloads and enable metadata-first freshness checks; `index.meta` records per-file size/mtime/hash metadata and optional grammar-pack digests so cached files are re-extracted when a pack changes.
+- **`.ripseek/loc-v1.json`:** JSON object mapping lowercase extensions (plus `(no extension)`) to `{ "files": number, "code": number, "blank": number, "total": number }` from the last explicit LOC refresh.
 - **`.ripseek/hooks.json`:** `{ "rollback_on_fail": false, "max_output_chars": 2000, "pre": [...], "post": [...] }` where each hook object is `{ "name"?: string, "command": string | string[], "strict"?: true }`. `max_output_chars` allows `1..=1,000,000`.
 - **`.ripseek/facts.json`:** `{ "version": 1, "facts": [{ "glob": string, "fact": string }] }`.
 - **`.ripseek/sessions/<ID>.json`:** Pretty JSON `{ "version": 1, "session": "<ID>", "files": { "<key>": { "hash": "<sha256>", "full": bool, "ranges": [[start, end]] } } }`.
@@ -226,9 +253,9 @@ On success, changed files print a compact unified diff to stdout; unchanged file
 
 | Code | Meaning |
 | --- | --- |
-| `0` | Command succeeded (`search` including zero matches; `map`; `read` with optional warnings; empty/no-op or applied `edit`; `sym` including zero matches; `diff`/`blame`; `index` build/stats/`--check` fresh; `impact`; `pack` including too-small budget; `undo`; `memory`; `report`; `setup`; `err` wrapping `0`). |
-| `2` | CLI parsing/validation error, invalid regex/glob/type/size/threads, missing/corrupt index (`index`, `impact`, `pack`), unknown/ambiguous symbol, `read` target or malformed session error, `edit` conflict or strict hook failure, `diff`/`blame` missing `git`/non-repo, `undo`/`memory` tamper or schema error, `serve` startup failure, or `err` spawn failure. |
-| Child code | `err` returns the wrapped command's exit code as reported by the OS (Windows: full process exit code; Unix: signal termination maps to `128 + signal`) |
+| `0` | Command succeeded (`search` including zero matches; `map`; `read` with optional warnings; empty/no-op or applied `edit`; `sym` including zero matches; `diff`/`blame`; `index` build/stats/`--check` fresh/`--loc`; `impact` including `--changed`; `pack` including zero-index fallback and too-small budget; `test --dry-run` or no linked targets; `lang`; `update` including `--check`; `undo`; `memory`; `report`; `setup`; `err` wrapping `0`). |
+| `2` | CLI parsing/validation error, invalid regex/glob/type/size/threads, missing/corrupt index where required (`index --stats`/`--check`, `impact`, `test`; `pack` falls back to disk), missing root, unknown/ambiguous symbol, empty/invalid query or token budget, `read` target or malformed session error, `edit` conflict or strict hook failure, `diff`/`blame` missing `git`/non-repo, `undo`/`memory` tamper or schema error, `lang`/`update` verification or network failure, `test` selection or spawn failure, `serve` startup failure, or `err` spawn failure. |
+| Child code | `err` returns the wrapped command's exit code as reported by the OS (Windows: full process exit code; Unix: signal termination maps to `128 + signal`); `test` without `--dry-run` returns the first failing selected test command's exit code. |
 
 Unlike `grep`, zero matches does **not** exit `1`. Scripts and agents should parse stdout (or JSONL) and reserve exit `2` for “the command could not complete as requested.”
 

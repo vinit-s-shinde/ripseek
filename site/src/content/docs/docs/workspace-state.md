@@ -1,6 +1,6 @@
 ---
 title: Workspace State (.ripseek/)
-description: Every file under `.ripseek/` — index.bin, hooks.json, facts.json, sessions/, undo/ — with exact schema summaries, a recommended `.gitignore` split (commit for the team vs ignore locally), and cleanup/reset guidance.
+description: Every file under `.ripseek/` — index.bin, index.meta, loc-v1.json, hooks.json, facts.json, sessions/, undo/ — with exact schema summaries, a recommended `.gitignore` split (commit for the team vs ignore locally), and cleanup/reset guidance.
 ---
 
 # Workspace State (`.ripseek/`)
@@ -11,9 +11,9 @@ Optional repo-local state and configuration lives explicitly under `.ripseek/`. 
 
 | File / directory | Created by | Purpose |
 | --- | --- | --- |
-| `.ripseek/index.bin` | `index` | Zero-copy `rkyv` + `memmap2` CSR call-graph index (used by `impact`/`pack` and reused automatically by `sym`/`map`/`search --shape`/`edit` when fresh). |
-| `.ripseek/index.stamp` / `.ripseek/index.meta` | `index` | Best-effort sidecars that skip re-hashing unchanged index payloads and enable metadata-first freshness checks. |
-| `.ripseek/loc-v1.json` | `index --loc --loc-refresh` or the MCP `index` LOC refresh | Per-extension line counts from the last explicit refresh, read by `--loc-cached` or `loc_cached`. |
+| `.ripseek/index.bin` | `index` | Zero-copy `rkyv` + `memmap2` CSR call-graph index (required by `impact`/`test`; used by `pack` when fresh with disk fallback, and reused automatically by `sym`/`map`/`search --shape`/`edit` when fresh). |
+| `.ripseek/index.stamp` / `.ripseek/index.meta` | `index` | Best-effort sidecars that skip re-hashing unchanged index payloads and enable metadata-first freshness checks; `index.meta` also records per-file grammar-pack digests so cached files are re-extracted after pack changes. |
+| `.ripseek/loc-v1.json` | `index --loc --loc-refresh` or the MCP `index` LOC refresh | Per-extension line counts from the last explicit refresh, read by `--loc-cached` or `loc_cached` with live-scan fallback. |
 | `.ripseek/hooks.json` | you (hand-edited) | Opt-in pre/post edit quality hooks. |
 | `.ripseek/facts.json` | `memory add` | Scoped repository facts auto-attached to matching `read`/`edit` paths. |
 | `.ripseek/sessions/<ID>.json` | `read --session` / `--delta` | Read-hash and range coverage tracks for unchanged-stub deduplication. |
@@ -23,9 +23,24 @@ Optional repo-local state and configuration lives explicitly under `.ripseek/`. 
 
 - **64-byte header:** magic `RIPIDX\0\0`, schema version `1`, flags `0`, payload length, reserved `0`, SHA-256 checksum.
 - **Payload:** zero-copy `rkyv`-archived symbol and CSR call-graph data, mapped via `memmap2` so the OS page cache handles paging outside heap RSS.
-- **Incremental builds:** unchanged files are reused by SHA-256 content hash; only changed files are re-parsed.
+- **Incremental builds:** unchanged files are reused by SHA-256 content hash and metadata; `index.meta` records per-file grammar-pack digests so installing, updating, or removing an optional pack re-extracts affected files instead of reusing stale spans.
+- **Consumers:** `impact`, `impact --changed`, and `test` require a valid index; `pack` uses a fresh validated index when available and otherwise falls back to Tree-sitter/file-path scoring from disk without creating one; `sym`, `map`, `search --shape`, and `edit` reuse it best-effort and silently fall back to disk.
 - **Hard-skipped directories:** `.git`, `target`, `node_modules`, `build`, `.gradle`, and `.ripseek` itself.
 - `index --stats` / `--check` load read-only; they exit `2` on stale/missing/corrupt instead of overwriting. Run `index` (or `index --rebuild`) to build or repair.
+
+### `.ripseek/loc-v1.json`
+
+A JSON object mapping lowercase extensions (plus `(no extension)`) to physical line counts from the last explicit LOC refresh:
+
+```json
+{
+  "rs": { "files": 12, "code": 3456, "blank": 456, "total": 3912 },
+  "(no extension)": { "files": 1, "code": 10, "blank": 2, "total": 12 }
+}
+```
+
+- Written only by `index --loc --loc-refresh` or MCP `index` with `loc_refresh`; ordinary `index` builds do not refresh it.
+- `--loc-cached` / MCP `loc_cached` validates and reads the snapshot; when it is missing or invalid, the command falls back to a live scan with a warning and does not rewrite the file.
 
 ### `.ripseek/hooks.json`
 
@@ -144,6 +159,7 @@ If you prefer zero `.ripseek/` files in version control, add the whole directory
 | --- | --- |
 | Rebuild the index from scratch | `ripseek index --rebuild` |
 | Check index freshness (CI gate) | `ripseek index --check` (exit `0` fresh, `2` otherwise) |
+| Refresh or drop the LOC snapshot | `ripseek index --loc --loc-refresh` to refresh; delete `.ripseek/loc-v1.json` to reset |
 | Remove all undo checkpoints | Delete `.ripseek/undo/` (checkpoints are also removed individually as they are restored) |
 | Drop session tracking | Delete `.ripseek/sessions/` |
 | Disable hooks for one edit | `ripseek edit --no-hooks ...` |

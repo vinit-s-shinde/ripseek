@@ -7,13 +7,15 @@ import { Tabs, TabItem } from '@astrojs/starlight/components';
 
 # `ripseek index`, `ripseek impact`, & `ripseek pack`
 
-`ripseek index [PATH]` builds and inspects a zero-copy `rkyv` + `memmap2` CSR call-graph index at `.ripseek/index.bin`. `ripseek impact <SYMBOL>` (aliases `graph`, `deps`) analyzes blast radius over the warm index. `ripseek pack --query <TEXT>` (alias `budget`) selects the densest relevant context slice under a hard token budget.
+`ripseek index [PATH]` builds and inspects a zero-copy `rkyv` + `memmap2` CSR call-graph index at `.ripseek/index.bin`. `ripseek impact <SYMBOL>` (aliases `graph`, `deps`) analyzes blast radius over the warm index, while `ripseek impact --changed [--staged]` aggregates impact for symbols intersecting the current git diff. `ripseek test` selects and runs Rust tests linked to changed symbols. `ripseek pack --query <TEXT>` (alias `budget`) selects the densest relevant context slice under a hard token budget, using a fresh valid index when available and otherwise falling back to Tree-sitter/file-path scoring from disk without creating an index.
 
 **`index` purpose:** Build or inspect the workspace symbol/import/call-graph index with incremental SHA-256 reuse.
 
-**`impact` purpose:** Surface direct/transitive callers and callees, linked tests, and API/type/import contracts for a symbol using local Heat Kernel (`hk-relax`) diffusion.
+**`impact` purpose:** Surface direct/transitive callers and callees, linked tests, and API/type/import contracts for a symbol using local Heat Kernel (`hk-relax`) diffusion, or aggregate them across changed files with `--changed`.
 
-**`pack` purpose:** Pack the highest-value, non-redundant code snippets for a query within `--max-tokens` using lexical seeding, Heat Kernel diffusion, boilerplate/clone filtering, and QUBO + greedy/2-opt selection.
+**`test` purpose:** Select linked Rust test targets for the current changes and optionally run them through Cargo with `--dry-run`, `--staged`, and `--json`.
+
+**`pack` purpose:** Pack the highest-value, non-redundant code snippets for a query within `--max-tokens` using lexical scoring plus (when a fresh index exists) Heat Kernel diffusion and QUBO + greedy/2-opt selection; without a valid index it scores Tree-sitter symbols and file paths directly from disk.
 
 **Aliases:** `impact` → `graph`, `deps`; `pack` → `budget`.
 
@@ -96,10 +98,10 @@ ripseek index --stats --json
 
 - **64-byte header:** magic `RIPIDX\0\0`, schema version `1`, flags `0`, payload length, reserved `0`, SHA-256 checksum.
 - **Payload:** zero-copy `rkyv`-archived symbol and CSR (Compressed Sparse Row) call-graph data, mapped via `memmap2` so the OS page cache handles paging outside heap RSS.
-- **Sidecars (`index.stamp` / `index.meta`):** best-effort JSON sidecars let `ripseek` skip re-hashing unchanged index payloads and run metadata-first freshness checks before reading bytes from disk.
+- **Sidecars (`index.stamp` / `index.meta`):** best-effort JSON sidecars let `ripseek` skip re-hashing unchanged index payloads and run metadata-first freshness checks before reading bytes from disk; `index.meta` also records per-file grammar-pack digests so cached files are re-extracted after a pack changes.
 - **Bounded edge fanout:** symbols with `<= 32` definitions (`MAX_CROSS_FILE_FANOUT = 32`) link across all matching files; high-fanout generic names link only **same-file** and **imported-file** definitions to prevent `O(N²)` edge/size/RAM blow-ups on large repos.
-- **Parallel incremental builds:** file extraction runs in parallel on `rayon` with per-worker tree-sitter parsers and TTY-only progress output; unchanged files are reused by SHA-256 content hash.
-- **Automatic read-only reuse:** when a fresh `.ripseek/index.bin` exists, `sym`, `map`, `search --shape`, and `edit` (non-blocking public-API caller warnings) reuse it automatically — including via the shared warm MCP cache — and silently fall back to disk when missing, stale, or corrupt. Nothing is ever indexed implicitly.
+- **Parallel incremental builds:** file extraction runs in parallel on `rayon` with per-worker tree-sitter parsers and TTY-only progress output; unchanged files are reused by SHA-256 content hash and recorded pack digests.
+- **Automatic read-only reuse:** when a fresh `.ripseek/index.bin` exists, `sym`, `map`, `search --shape`, and `edit` (non-blocking public-API caller warnings) reuse it automatically — including via the shared warm MCP cache — and silently fall back to disk when missing, stale, or corrupt. `pack` also uses a fresh index but falls back to disk scoring instead of reporting an error. Nothing is ever indexed implicitly.
 - **Hard-skipped directories:** `.git`, `target`, `node_modules`, `build`, `.gradle`, and `.ripseek`.
 
 ## `ripseek impact <SYMBOL> [PATH]` (aliases `graph`, `deps`)
@@ -161,6 +163,35 @@ ripseek impact validate_token --json
 - `hk-relax` runtime is bounded by diffusion time `t` and tolerance `epsilon` rather than total repo size `N`, keeping results tightly focused around the target symbol without leaking score into generic utility hubs (`log`, `Error`, `String`).
 - `--file` disambiguates symbols with the same name defined in multiple files.
 
+### Changed-files impact
+
+```
+ripseek impact --changed [PATH] [--staged] [--depth N] [--time T] [--epsilon EPS] [--json]
+```
+
+Instead of a named symbol, `--changed` reads `git diff` (unstaged by default; `--staged` reads the index) and analyzes every indexed symbol whose definition line range intersects a changed hunk. The report aggregates changed files and line ranges, touched symbols, impacted callers, public API/type/import contracts, and linked tests. `--json` emits a `type: "impact_changed"` record; human output prints matching sections. It requires a valid `.ripseek/index.bin` and an active git repository, exiting `2` otherwise. `impact --changed`/`--staged` is CLI-only; the MCP `impact` tool resolves a single symbol.
+
+## `ripseek test [--dry-run] [--staged] [--json]`
+
+### Syntax
+
+```
+ripseek test [--dry-run] [--staged] [--json]
+```
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `--dry-run` | off | Print the selected targets and commands without running them. |
+| `--staged` | off | Analyze the staged git diff instead of the unstaged diff. |
+| `--json` | off | Emit one `type: "test"` JSON record. |
+
+### Behavior
+
+- Runs the same changed-impact selection as `impact --changed`, then maps linked Rust test files to Cargo commands: files under a `tests/` path become `cargo test --test <stem>`, and other linked test symbols become `cargo test <name>`. Non-Rust linked tests are skipped.
+- Targets are deduplicated and sorted deterministically. `--dry-run` prints the plan (JSON includes `path` and `command` per target and `exit_code: 0`) without spawning anything.
+- Without `--dry-run`, targets run sequentially through the shared command wrapper. Execution stops at the first non-zero exit, prints compacted output, and returns that exit code (JSON records each target's `path`, `command`, `exit_code`, and captured `output`). Running tests executes project code and may write Cargo build artifacts.
+- With no linked Rust test targets, prints `test: no linked Rust test targets found` and exits `0`. Missing/corrupt indexes, git errors, or spawn failures exit `2`. `test` is CLI-only and not exposed over MCP.
+
 ## `ripseek pack --query <TEXT> [PATH]` (alias `budget`)
 
 ### Syntax
@@ -172,7 +203,7 @@ ripseek pack --query <TEXT> [PATH] [--max-tokens N] [--json]
 | Flag | Default | Aliases | Description |
 | --- | --- | --- | --- |
 | `--query <TEXT>` | required | — | Natural-language or symbol query describing the context slice to pack. |
-| `[PATH]` | `.` | — | Workspace root containing `.ripseek/index.bin`. |
+| `[PATH]` | `.` | — | Workspace root; uses `.ripseek/index.bin` when fresh and falls back to disk scanning otherwise. |
 | `--max-tokens <N>` | `4000` | — | Hard output token budget (must be `>= 1`). |
 | `--json` | off | — | Emit a single structured JSON record. |
 
@@ -206,67 +237,59 @@ ripseek pack --query "auth middleware" --max-tokens 512 --json
 
 ### Behavior
 
-- Selects the highest-value, non-redundant code snippets within `--max-tokens` over `.ripseek/index.bin` using lexical seeding, Heat Kernel diffusion, boilerplate/clone filtering, and QUBO + greedy/2-opt optimization.
-- Keeps full bodies for hot targets, signatures for callers, and drops boilerplate/duplicates.
-- Requires an existing index (exits `2` if missing/corrupt). Invalid `--depth`, `--time`, or `--epsilon` values, or an empty/stopword-only query, exit `2`.
+- Selects the highest-value, non-redundant code snippets within `--max-tokens`. When `.ripseek/index.bin` is fresh and valid, it uses lexical seeding, graph expansion, Heat Kernel diffusion, and QUBO + greedy/2-opt optimization over the indexed graph. When the index is missing, stale, or corrupt, it falls back to scanning the workspace directly with Tree-sitter symbol extraction and file-path keyword scoring without creating an index.
+- Keeps full bodies for hot targets and signatures for other candidates, and drops generated/boilerplate code and near-duplicates using the same density/clone heuristics; the strict rendered token cap is enforced on both paths.
+- An existing index is optional. Invalid `--max-tokens` values, an empty or stopword-only query, or a missing root exit `2`; a missing/corrupt index does not cause an error because `pack` falls back to disk scoring. A budget too small for even the rendered envelope yields empty output and exits `0`.
 
 ## Architecture flow diagram
 
 ```
-index                                        impact / pack                           MCP (serve --mcp)
-─────                                        ────────                                ─────────────────
-ripseek index .                              ripseek impact <SYMBOL>                 ripseek serve --mcp
-      │                                          │                                       │
-      ▼                                          ▼                                       ▼
-scan files                                  load .ripseek/index.bin                    warm lazy cache
-  │  (skip .git, target,                        (mmap, validated once)                       │
-   node_modules, build,                         │                                       │
-    .gradle, .ripseek)                          hk-relax diffusion                         first impact/pack
-      │           (SHA-256 reuse of               --depth/--time/--epsilon                    loads + validates
-       unchanged files)                         --file disambiguation                       index.bin once;
-                                                  │                                       caches read-only mapping
-      ▼                                          ▼                                       (checked vs length+mtime)
-build .ripseek/index.bin                    impact report:                              subsequent calls reuse
-  │   (rkyv + memmap2,                        direct/transitive callers &                the warm mapping;
-   64-byte RIPIDX\0\0 header +                callees, linked tests,                      invalidated around index
-    SHA-256 + CSR call graph)                 API/type contracts                          builds
-      │                                          │                                       │
-      └──────────────────────────────────────────┴───────────────────────────────────────┘
-                                                  │
-                              pack --query --max-tokens
-                                                  │
-                              lexical seed → hk-relax → QUBO/greedy/2-opt
-                                                  │
-                              snippets (full bodies + signatures)
-                                                  │
-                              boilerplate/clone dropped
-                                                  │
-                              within strict --max-tokens
+index                                  impact / test                                  pack
+─────                                  ───────────────                                ────
+ripseek index .                        ripseek impact <SYMBOL> [--json]               ripseek pack --query <TEXT> --max-tokens N
+      │                                ripseek impact --changed [--staged]                   │
+      │                                ripseek test [--dry-run] [--staged]                   ▼
+      ▼                                        │                                  is .ripseek/index.bin fresh + valid?
+scan files                                     ▼                                   ├─ yes: mmap index → lexical seed →
+  │  (skip .git, target,                load + validate                                   hk-relax → QUBO/greedy/2-opt
+  │   node_modules, build,              .ripseek/index.bin                           └─ no: disk Tree-sitter symbols +
+  │   .gradle, .ripseek;                (explicit valid index required;                     path keyword scoring
+  │   incremental SHA-256 reuse)         git diff for --changed/test)                            │
+      ▼                                        │                                            ▼
+build .ripseek/index.bin                        ▼                             snippets (full/signature) within strict
+  (rkyv + memmap2, CSR graph)          impact report / linked test commands    --max-tokens; boilerplate/clones dropped;
+      │                                (test runs Cargo unless --dry-run)     never writes .ripseek/index.bin
+      │
+      └── LOC separately: index --loc / -c PATTERN --loc scan live; --loc-refresh writes .ripseek/loc-v1.json
 ```
+
+**MCP (`serve --mcp`) architecture.** One warm lazy validated index cache per workspace backs `impact`, `pack`, `sym`, `map`, `search --shape`, and `edit`. `impact` requires a valid index and returns the `ripseek index` / `--rebuild` hint when it is missing or corrupt; `pack` uses a fresh index when available and otherwise falls back to disk scoring without creating one; reuse tools (`sym`, `map`, `search --shape`, `edit`) fall back to disk parsing. `index` builds invalidate the cache before and after rebuilding, and `index` also exposes `loc`/`loc_cached`/`loc_refresh` for LOC reports and snapshots. The server never auto-builds the index and never downloads/installs optional grammar packs; grammar lookups refresh per request. `test`, `err`, `setup`, `lang`, and `update` are CLI-only.
 
 ## Honesty note: syntax-level, not a compiler or LSP
 
-`map`, `sym`, `search --shape`, and `index`/`impact`/`pack` are **syntax-level** (tree-sitter) analyses. They extract declarations, imports, and heuristic call edges for Rust, Java, Python, TypeScript/TSX, JavaScript/JSX, Go, C, Bash, Ruby, and PHP. They do **not** perform full compiler type inference, resolve dynamic runtime dispatch, or replace a language server. Use your IDE or compiler for type-aware refactors (rename, extract method, find implementations).
+`map`, `sym`, `search --shape`, `index`/`impact`/`test`/`pack`, and `edit` syntax checks are **syntax-level** (tree-sitter) analyses. They extract declarations, imports, and heuristic call edges for Rust, Java, Python, TypeScript/TSX, JavaScript/JSX, Go, C, Bash, Ruby, and PHP (plus installed optional grammar packs). They do **not** perform full compiler type inference, resolve dynamic runtime dispatch, or replace a language server. Use your IDE or compiler for type-aware refactors (rename, extract method, find implementations).
 
 ## Warnings, error cases & exit codes
 
-- Exit `0`: index/build/stats/`--check fresh` succeeded; `impact`/`pack` completed (including a too-small token budget for `pack`).
-- Exit `2`: missing/corrupt index (`index --stats`/`--check`, `impact`, `pack`), unknown/ambiguous symbol (`impact`), invalid `--depth`/`--time`/`--epsilon` (`impact`), empty/stopword-only query or `--max-tokens 0` (`pack`), invalid size/threads values.
-- `index --stats` and `--check` load read-only and exit `2` instead of overwriting; run a default build to repair a stale/corrupt index.
+- Exit `0`: index build/stats/`--check fresh`/`--loc` succeeded; `impact` (symbol or `--changed`) completed; `test --dry-run`, empty test selection, or passing targets; `pack` completed, including zero-index disk fallback and a too-small token budget.
+- Exit `2`: missing/corrupt index where required (`index --stats`/`--check`, `impact`, `test`) or git failure (`impact --changed`, `test`); unknown/ambiguous symbol (`impact`); invalid `--depth`/`--time`/`--epsilon` (`impact`) or `--loc-*` (`index`); empty/stopword-only query, `--max-tokens 0`, or missing/invalid root (`pack`); invalid size/threads values; or spawn failure (`test`). A missing/corrupt index is not an exit-`2` condition for `pack`, which falls back to disk scoring.
+- `test` returns the first failing selected Cargo target's exit code; `index --stats` and `--check` load read-only and exit `2` instead of overwriting; run a default build to repair a stale/corrupt index.
 
 ## When to use this vs...
 
 | Task | Use | Why |
 | --- | --- | --- |
-| Build/refresh the call-graph index | `index` | Incremental SHA-256 reuse; required before impact/pack. |
+| Build/refresh the call-graph index | `index` | Incremental SHA-256 reuse; required by `impact`/`test`, optional for `pack` (fresh index used when present). |
 | Report repository line counts | `index --loc` | Live counts by extension with opt-in snapshot reuse. |
 | Assess blast radius before editing a symbol | `impact <SYMBOL>` | Callers, callees, linked tests, contracts. |
-| Densest context slice under a token budget | `pack --query` | QUBO/greedy/2-opt selection; full bodies + signatures. |
+| Review impact of the current diff | `impact --changed` | Aggregated touched symbols, callers, contracts, linked tests over git diff. |
+| Run tests linked to current changes | `test [--dry-run]` | Selects Rust targets from changed impact and runs them through Cargo. |
+| Densest context slice under a token budget | `pack --query` | Fresh-index Heat Kernel/QUBO selection, or disk Tree-sitter/path fallback; strict token cap. |
 | Structure outline without bodies | `map` | Tree-sitter outline; see <a href="/docs/commands/map/">map & sym</a>. |
 | Find which files reference a token | `search` | Content/file-name search; see <a href="/docs/commands/search/">search</a>. |
 
 
-`index`, `impact`, and `pack` are exposed over MCP as the `index`, `impact`, and `pack` tools. `err` and `setup` are CLI-only and not exposed over MCP.
+`index`, `impact`, and `pack` are exposed over MCP as the `index`, `impact`, and `pack` tools. The MCP `impact` tool is symbol-only (`impact --changed` is CLI-only), and `test`, `err`, `setup`, `lang`, and `update` are CLI-only and not exposed over MCP. The MCP server never auto-builds the index or downloads grammar packs: `impact` requires a prior `index` build, while `pack` uses a fresh index when present and falls back to disk scoring without creating one.
 
 ## Related pages
 

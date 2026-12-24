@@ -39,9 +39,9 @@ const tools = [
 			'  9 | pub enum LanguageId',
 			' 20 | pub fn from_path(path: &Path) -> Option<Self>',
 		],
-		tags: ['map + sym', '6 tree-sitter grammars'],
+		tags: ['map + sym', '10 built-in languages', '23 optional packs'],
 		description:
-			'`map` strips function bodies to reveal codebase structure across Rust, Java, Python, TypeScript/TSX, JavaScript/JSX, Go, C, Bash, Ruby, and PHP, while `sym` fetches exact symbol spans. Supports `--max-lines`, `--json`, and language presets.',
+			'`map` strips function bodies to reveal codebase structure across ten built-in language families (11 variants: Rust, Java, Python, TypeScript/TSX, JavaScript/JSX, Go, C, Bash, Ruby, PHP) and 23 optional verified grammar packs via `ripseek lang install`, while `sym` fetches exact symbol spans. Supports `--max-lines`, `--max-per-file`, `--json`, and language presets.',
 		layout: 'default' as const,
 	},
 	{
@@ -53,9 +53,9 @@ const tools = [
 			'src/index/hk.rs:1-84 function hk_relax [full] rel=0.941',
 			'src/tools/pack.rs:42-96 function pack_context [signature]',
 		],
-		tags: ['rkyv + mmap', 'hk-relax', 'QUBO budget'],
+		tags: ['rkyv + mmap', 'hk-relax', 'changed impact', 'linked tests', 'QUBO budget'],
 		description:
-			'Builds a zero-copy `.ripseek/index.bin` CSR call graph incrementally by SHA-256, powers Heat Kernel blast-radius `impact` (`--depth`/`--time`/`--epsilon`/`--file`), and selects optimal snippets with `pack --query --max-tokens`.',
+			'Builds a zero-copy `.ripseek/index.bin` CSR call graph incrementally by SHA-256, powers Heat Kernel blast-radius `impact` (`--changed`/`--staged`, `--depth`/`--time`/`--epsilon`/`--file`), linked-test selection via `test`, and optimal snippets with `pack --query --max-tokens`.',
 		layout: 'default' as const,
 	},
 	{
@@ -103,16 +103,17 @@ const tools = [
 	{
 		title: 'Workspace State (.ripseek/)',
 		href: `${base}docs/workspace-state/`,
-		command: '$ ls .ripseek/  # index.bin · hooks.json · facts.json · sessions/ · undo/',
+		command: '$ ls .ripseek/  # index.bin · loc-v1.json · hooks.json · facts.json · sessions/ · undo/',
 		preview: [
 			'.ripseek/index.bin   (rkyv + mmap call graph)',
+			'.ripseek/loc-v1.json   (explicit LOC snapshot)',
 			'.ripseek/hooks.json   (pre/post edit gates)',
 			'.ripseek/facts.json   (scoped read hints)',
 			'.ripseek/undo/   (atomic edit checkpoints)',
 		],
-		tags: ['index.bin', 'hooks.json', 'undo/', '.gitignore'],
+		tags: ['index.bin', 'loc-v1.json', 'hooks.json', 'undo/', '.gitignore'],
 		description:
-			'Persistent workspace state: `index.bin` call graph, `hooks.json` edit gates, `facts.json` scoped hints, `undo/` checkpoints, and `sessions/` logs. `.gitignore`-aware with cleanup guidance.',
+			'Persistent workspace state: `index.bin` call graph, optional `loc-v1.json` line-count snapshot, `hooks.json` edit gates, `facts.json` scoped hints, `undo/` checkpoints, and `sessions/` logs. `.gitignore`-aware with cleanup guidance.',
 		layout: 'default' as const,
 	},
 	{
@@ -122,11 +123,12 @@ const tools = [
 		preview: [
 			'stdio JSON-RPC (rmcp) · 13 typed tools ready',
 			'index cache: lazy mmap validated once per root',
+			'LOC snapshots + per-request grammar refresh',
 			'errors: tool-level self-correction + path confinement',
 		],
-		tags: ['13 MCP tools', 'rmcp stdio', 'zero CLI startup'],
+		tags: ['13 MCP tools', 'rmcp stdio', 'LOC + grammars', 'zero CLI startup'],
 		description:
-			'Keep `ripseek` resident across an entire AI session over `stdio` JSON-RPC with canonical root confinement, rayon CPU offloading, and a lazy warm `.ripseek/index.bin` cache. Exposes index/impact/pack/map/read/search/edit tools.',
+			'Keep `ripseek` resident across an entire AI session over `stdio` JSON-RPC with canonical root confinement, rayon CPU offloading, and a lazy warm `.ripseek/index.bin` cache. Exposes search/map/sym/index/impact/pack/read/edit/memory/report tools, including LOC reports and grammar-pack refresh without downloads.',
 		layout: 'wide' as const,
 	},
 ];

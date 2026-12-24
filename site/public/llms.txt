@@ -1,41 +1,51 @@
 # ripseek
 
-> ripseek is a multi-core Rust CLI for instant code search and a 5-in-1 AI coding toolkit: agent-first search, tree-sitter structure maps, batch line reading, validated atomic edits, and deduplicated error condensing. Canonical website: https://ripseek.netlify.app/
+> ripseek is a multi-core Rust CLI searcher and coding toolkit for developers and AI agents: fast ignore-aware search, tree-sitter structure maps and symbols, an incremental call-graph index with blast-radius and changed-impact analysis, linked-test selection, token-budgeted context packing, repository LOC reports, delta batch reads, validated atomic edits with undo checkpoints and hooks, condensed build errors, git context, redacted bug-report drafts, optional verified grammar packs, explicit standalone self-updates, and a warm native MCP stdio server. Canonical website: https://ripseek.netlify.app/
 
 ## Overview
 
 - **Category:** Developer tool / code search CLI / AI coding agent toolkit
 - **Language:** Rust (2021 edition)
 - **License:** Apache-2.0
-- **Version:** v1.0.1
+- **Version:** v1.3.0
 - **Repository:** https://github.com/vinit-s-shinde/ripseek
 - **Platforms:** Windows, macOS, Linux
-- **Design:** One binary, no config files, predictable output.
+- **Design:** One native binary, local-first and offline by default, zero required config files, predictable compact output and JSONL records.
+- **Network policy:** Only explicit `ripseek update`, `ripseek lang install`, and `ripseek lang update` contact the network (HTTPS to official GitHub Releases endpoints). Search, indexing, AST tools, MCP, `lang list`/`info`/`remove`, and offline `lang add` work without network access, telemetry, or background daemons.
 
 ## Core Capabilities
 
-- **Agent-first search (`ripseek -a`):** Multi-core `.gitignore`-aware traversal, `memchr` SIMD literal matching, automatic `memmap2` zero-copy scanning above 64 KiB, smart-case by default, `--max-tokens` budget, and match-centered truncation of minified lines.
-- **Structure map (`ripseek map`):** Parallel tree-sitter outlines for Rust, Java, Python, TypeScript, and JavaScript — imports, classes, structs, traits, and signatures with function bodies stripped.
-- **Batch reader (`ripseek read`):** Read multiple files and 1-indexed line ranges (`file.rs:1-40 Cargo.toml`) in one call, with `--json` output.
-- **Atomic edits (`ripseek edit`):** JSON search-and-replace with strict uniqueness guards, temp-file + atomic rename writes, unified diffs, and tree-sitter syntax checks.
-- **Error condenser (`ripseek err --`):** Wraps build/test commands, strips ANSI/noise, and prints deduplicated actionable errors with 2 lines of context.
-- **Agent auto-setup (`ripseek setup`):** Safely configures installed AI coding agents (`~/.claude`, `~/.config/opencode`, `~/.gemini`, `~/.codex`) or `./AGENTS.md` with idempotent marker blocks.
+- **Agent-first search (`ripseek -a`):** Multi-path `.gitignore`-aware traversal, `memchr` SIMD literal matching, automatic `memmap2` zero-copy scanning above 64 KiB, smart-case by default, `--shape`/`--dedup`, `--outline`, `--max-tokens` budget, and match-centered truncation of minified lines.
+- **Structure map & symbols (`ripseek map`, `ripseek sym`):** Parallel tree-sitter outlines and exact symbol extraction for ten built-in language families / eleven variants — Rust, Java, Python, TypeScript/TSX, JavaScript/JSX, Go, C, Bash, Ruby, and PHP — plus 23 optional verified grammar packs. Imports, classes, structs, traits, and signatures with function bodies stripped; `--max-lines`, `--max-filesize`, `--max-per-file`, `--json`.
+- **Optional grammar packs (`ripseek lang`):** 23 pinned native parser packs (`cpp`, `csharp`, `kotlin`, `swift`, `fish`, `html`, `css`, `json`, `yaml`, `toml`, `markdown`, `sql`, `xml`, `scala`, `groovy`, `clojure`, `dart`, `lua`, `zig`, `astro`, `vue`, `scss`, `graphql`) in a user-scoped cache. `list`/`info`/`remove` are offline; `install`/`update` fetch the official `grammars-v1` catalog over HTTPS and verify identity, target, size, SHA-256, ABI, minimum version, and a sample parse; `add` loads a trusted local pack/catalog offline.
+- **Incremental call-graph index (`ripseek index`):** Validated zero-copy `rkyv`/`mmap` `.ripseek/index.bin` with SHA-256 header, safe validation, incremental per-file reuse, bounded fanout CSR caller/callee graph, and best-effort `index.stamp`/`index.meta` sidecars.
+- **Blast radius & changed impact (`ripseek impact`):** Heat Kernel `hk-relax` diffusion, direct/transitive callers and callees, linked tests, public API/type/import contracts, and aggregate `--changed [--staged]` git-diff impact analysis.
+- **Linked test selection (`ripseek test`):** Selects Rust test targets linked to changed symbols (`cargo test --test <stem>` or `cargo test <name>`), supports `--dry-run`, `--staged`, `--json`, and runs targets sequentially with exit-code passthrough.
+- **Context packing (`ripseek pack`):** Deterministic QUBO/2-opt selection over lexical, shaped-span, clone, graph, and diffusion signals under a strict `--max-tokens` output budget, with zero-index fallback.
+- **LOC reports (`ripseek index --loc`, `ripseek -c PATTERN --loc`):** Parallel physical line counts by extension (files, code, blank, total). Only an explicit `--loc-refresh` (or MCP `loc_refresh`) writes `.ripseek/loc-v1.json`; `--loc-cached` reads it and falls back to a live scan with a warning when missing or invalid.
+- **Batch & delta reads (`ripseek read`):** Multiple files, 1-indexed inclusive ranges, `--skip`/`--limit`, `--json`, and optional `--session`/`--delta` `@<hash>` stubs with scoped `.ripseek/facts.json` hints.
+- **Atomic edits, hooks & undo (`ripseek edit`, `ripseek undo`):** JSON batch search-and-replace with strict uniqueness guards, whitespace fallback, all-or-nothing validation, tree-sitter syntax warnings, staged atomic writes, unified diffs, automatic `.ripseek/undo/` checkpoints, and opt-in `.ripseek/hooks.json` pre/post hooks with rollback support.
+- **Error condenser, git context & memory (`ripseek err`, `diff`, `blame`, `memory`, `report`, `setup`):** Condensed command output with ANSI/noise stripping and error grouping; compact read-only git diff/blame; scoped repository facts; redacted bug-report drafts printed to stdout only; safe idempotent AI-agent instruction setup.
+- **Warm native MCP server (`ripseek serve --mcp`):** 13 typed tools over newline-delimited JSON-RPC `stdio` (`rmcp`) with canonical `--root` path confinement, pre-warmed rayon CPU pool, shared validated index cache, `index` LOC parameters, per-request grammar-pack refresh (never downloads/installs packs or auto-builds the index), and tool-level vs protocol error separation.
 
-## Measured Performance
+## Measured Performance (Windows mixed-heavy-v1 corpus)
 
-- Warm startup: ~5–15 ms (vs 1,537 ms Windows PowerShell 5.1)
-- Memory usage: ~3–10 MB RAM (vs ~46–50 MB idle PowerShell)
-- Windows 100k-file agent search (`-a -F`): 11.82 ms — 3,827× faster than `findstr`; full count (`-c -F`) 3,028.32 ms — 14.9× faster
-- macOS 100k-file agent search (`-a -F`): 10.94 ms — 1,307× faster than `grep -rnF`; regex count is 4.5× faster than `grep -rnE`
+- Corpus: 1,931 files / 66.7 MB — 601 source files with 1,374,113 lines, 204 config files, 1,101 ignored dependency files, 4 × 5 MB generated/minified files, 20 binary blobs, max depth 25.
+- Warm startup (`--version`): 9.28 ms, 4.84 MB — pwsh 418.75 ms (45.1× slower), Windows PowerShell 5.1 1,440.64 ms (155.2× slower).
+- Full literal count (`-c -F`): 133.07 ms, 23.62 MB — `findstr` 2,553.41 ms (19.2× slower), pwsh `Select-String` 58,789.44 ms (441.8× slower).
+- Batch read (12 targets): 10.23 ms — pwsh `Get-Content` 569.10 ms (55.6× slower).
+- macOS and Linux mixed-corpus rows are pending the manual 3-OS GitHub Actions benchmark workflow. Historical 100,000-file v1.0.0 results use a different corpus and are clearly labeled as non-comparable in BENCHMARKS.md and on the benchmarks page.
 
 ## Key URLs
 
-- [Home](https://ripseek.netlify.app/): Overview, stats, and the 5-in-1 toolkit.
-- [Documentation](https://ripseek.netlify.app/docs/): Quick start, architecture, CLI reference, and AI agent integration.
-- [How It Works](https://ripseek.netlify.app/docs/how-it-works/): Parallel `ignore` traversal, `memchr` + `memmap2`, tree-sitter, atomic rename edits.
-- [CLI Reference](https://ripseek.netlify.app/docs/cli-reference/): Every flag, subcommand, output format, and exit code.
-- [AI Agent Integration](https://ripseek.netlify.app/docs/ai-agents/): Copy-paste `AGENTS.md` / `GEMINI.md` / `CLAUDE.md` snippet.
-- [Benchmarks](https://ripseek.netlify.app/benchmarks/): Full Windows and macOS 100k-file benchmark tables plus local startup/RAM comparison.
-- [v1.0.1 Release](https://github.com/vinit-s-shinde/ripseek/releases/tag/v1.0.1)
+- [Home](https://ripseek.netlify.app/): Overview, stats, and the full toolkit plus MCP server.
+- [Documentation](https://ripseek.netlify.app/docs/): Quick start, installation, CLI reference, language coverage, and AI agent integration.
+- [How It Works](https://ripseek.netlify.app/docs/how-it-works/): Parallel `ignore` traversal, `memchr` + `memmap2`, tree-sitter, incremental index, atomic edits.
+- [CLI Reference](https://ripseek.netlify.app/docs/cli-reference/): Every subcommand, flag, output format, and exit code.
+- [Supported Languages](https://ripseek.netlify.app/docs/languages/): Built-in grammars and optional grammar packs.
+- [AI Agent Integration](https://ripseek.netlify.app/docs/ai-agents/): Copy-paste `AGENTS.md` / `GEMINI.md` / `CLAUDE.md` snippet and MCP setup.
+- [Benchmarks](https://ripseek.netlify.app/benchmarks/): Measured mixed-corpus tables, pending rows, methodology, and historical 100k data.
+- [v1.3.0 Release](https://github.com/vinit-s-shinde/ripseek/releases/tag/v1.3.0)
+- [Changelog](https://github.com/vinit-s-shinde/ripseek/blob/master/CHANGELOG.md)
 - [GitHub](https://github.com/vinit-s-shinde/ripseek)
 - [AI Instructions](https://ripseek.netlify.app/.well-known/ai-instructions.txt)

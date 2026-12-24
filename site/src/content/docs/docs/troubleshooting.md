@@ -1,6 +1,6 @@
 ---
 title: Troubleshooting & FAQ
-description: Fix ripseek install, build, search, map, read, edit, err, index, impact, pack, MCP, and benchmark issues with symptom-driven answers.
+description: Fix ripseek install, build, search, map, read, edit, err, index, impact, test, pack, LOC, lang, update, MCP, and benchmark issues with symptom-driven answers.
 ---
 
 Most `ripseek` surprises come from one of four things: an ignored or hidden file that was skipped on purpose, an agent-mode default cap, a shell quoting/path quirk, or an exit-code convention that differs from `grep`. Use this page to diagnose by symptom.
@@ -51,7 +51,7 @@ If you expected matches, check:
 
 ### `ripseek` says a subcommand cannot be used with search flags
 
-`map`, `read`, `edit`, `undo`, `err`, `index`, `impact`, `pack`, `memory`, `report`, `sym`, `diff`, `blame`, `setup`, and `serve` are subcommands (along with their aliases) and cannot be combined with flat search flags. To search for the literal word `map` (or another subcommand name), use `--`:
+`map`, `read`, `edit`, `undo`, `err`, `index`, `impact`, `test`, `pack`, `memory`, `report`, `sym`, `diff`, `blame`, `setup`, `lang`, `update`, and `serve` are subcommands (along with their aliases) and cannot be combined with flat search flags. To search for the literal word `map` (or another subcommand name), use `--`:
 
 ```bash
 ripseek -a -- "map" .
@@ -100,15 +100,15 @@ ripseek --json --stats -F "needle" . > matches.jsonl 2> stats.txt
 
 `map` only reports files it recognizes:
 
-- **Parsed code:** `.rs`, `.java`, `.py`, `.pyi`, `.ts`, `.mts`, `.cts`, `.tsx`, `.js`, `.jsx`, `.mjs`, `.cjs`.
-- **Text/config (path + line count only):** `.toml`, `.json`, `.md`, `.astro`.
+- **Parsed code:** `.rs`, `.java`, `.py`, `.pyi`, `.ts`, `.mts`, `.cts`, `.tsx`, `.js`, `.jsx`, `.mjs`, `.cjs`, `.go`, `.c`, `.h`, `.sh`, `.bash`, `.rb`, `.rake`, `.gemspec`, `.php`, `.phtml`, plus the extensions of any installed optional grammar packs (23 are available via `ripseek lang`; run `ripseek lang list --available`).
+- **Text/config (path + line count only):** `.toml`, `.json`, `.md`, `.astro` when no installed optional pack parses them.
 - **Omitted:** every other extension, binary files (NUL bytes), invalid UTF-8 files, and files larger than `--max-filesize` (default `2M`).
 
 Hidden entries and ignored paths follow `ignore` defaults, and `.git`, `target`, `node_modules`, `build`, and `.gradle` directories below the walk root are always skipped.
 
 ### A file appears with `supported: false`
 
-It is a recognized text/config file (`.toml`, `.json`, `.md`, `.astro`). `map` reports its `line_count` and an empty `symbols` array, but does not parse it with tree-sitter. `supported: true` files with no declarations also have an empty `symbols` array.
+It is a recognized text/config file (`.toml`, `.json`, `.md`, `.astro`) with no installed optional grammar pack for that extension. `map` reports its `line_count` and an empty `symbols` array, but does not parse it with tree-sitter; after installing the matching pack (`ripseek lang install <name>` or offline `lang add`), it is parsed as `supported: true`. `supported: true` files with no declarations also have an empty `symbols` array.
 
 ### The map has fewer symbols than expected
 
@@ -201,29 +201,50 @@ Also ensure the command is placed after `--`. Running `ripseek err` with no comm
 
 `err` returns the wrapped command's exit code as reported by the OS. On Unix, signal termination maps to `128 + signal`. Spawn failures, wait failures, and an empty command exit `2`.
 
-## `index`, `impact`, and `pack` issues
+## `index`, `impact`, `test`, `pack`, LOC, and grammar-pack issues
 
 ### `index not found: ... (run 'ripseek index' to build it)`
 
-`impact` and `pack` only read `.ripseek/index.bin` and never build it implicitly. Run `ripseek index [PATH]` first. The MCP server behaves the same way: call the `index` tool once, then retry `impact`/`pack`. The warm index is reloaded automatically when the file's length or modification time changes.
+`impact`, `impact --changed`, `test`, and read-only `index --stats`/`--check` require an existing valid `.ripseek/index.bin` and never build it implicitly. Run `ripseek index [PATH]` (or `ripseek index --rebuild` to repair) first. The MCP server follows the same rules: call the `index` tool first, then retry `impact` (the MCP `impact` tool resolves a symbol only; `impact --changed` is CLI-only). `pack` is the exception: when the index is missing or corrupt, it falls back to scoring Tree-sitter symbols and file paths directly from disk without creating `.ripseek/index.bin`; run `index` first when you want graph-aware packing. The warm index is reloaded automatically when the file's length or modification time changes, and the server never auto-builds it.
 
 ### `index` is corrupt, truncated, or reports an unsupported schema
 
-A normal `ripseek index [PATH]` build (or `ripseek index --rebuild`) recovers from a corrupt, truncated, checksum-mismatched, or old-schema index by falling back to a full rebuild. `--stats` and `--check` load the existing index read-only, so they exit `2` instead of overwriting it; run a default build to repair it. See the [CLI Reference](/docs/cli-reference/) for `index` options.
+A normal `ripseek index [PATH]` build (or `ripseek index --rebuild`) recovers from a corrupt, truncated, checksum-mismatched, or old-schema index by falling back to a full rebuild. `--stats` and `--check` load the existing index read-only, so they exit `2` instead of overwriting it; run a default build to repair it. While an index is invalid, `pack` uses disk scoring and AST reuse tools (`sym`, `map`, `search --shape`, `edit`) fall back to disk parsing. See the [CLI Reference](/docs/cli-reference/) for `index` options.
 
-### `impact` or `pack` reports an unknown or ambiguous symbol/query
+### `impact`, `test`, or `pack` reports an unknown, ambiguous, or invalid symbol/query/option
 
-`impact <SYMBOL>` resolves declarations by name; qualify or narrow the lookup when the same name exists in multiple files (`--file` is available for ambiguous names). `pack --query` requires a non-empty query and `--max-tokens` must be positive. Invalid `--depth`, `--time`, or `--epsilon` values exit `2`.
+`impact <SYMBOL>` resolves declarations by name; qualify or narrow the lookup when the same name exists in multiple files (`--file` is available for ambiguous names). `impact --changed` and `test` additionally require an active git repository and read the unstaged diff unless `--staged` is passed; a missing `git` or non-repository exits `2`. `pack --query` requires a non-empty query and `--max-tokens` must be positive; a missing or corrupt index is not an error because `pack` falls back to disk scoring. Invalid `--depth`, `--time`, or `--epsilon` values exit `2`. `test` with no linked Rust test targets prints `test: no linked Rust test targets found` and exits `0`; `--dry-run` prints targets and commands without spawning Cargo, while normal execution stops at the first failing target and returns its exit code.
 
 ### `--check` exits `2` when the index is fresh
 
 `--check` is designed as a CI gate: it exits `0` for `fresh` and `2` for `stale`, `missing`, or `corrupt` without writing anything, and reports counts either way. Run `ripseek index [PATH]` to update a stale index.
 
+### A grammar pack is missing, fails verification, or is not picked up
+
+- `ripseek lang list --available` and `ripseek lang list --installed` work offline and show the 23 pinned packs and which are present; `ripseek lang info <LANG>` reports details offline.
+- An explicit AST request for a pack-only extension without its pack returns an install hint such as `ripseek lang install cpp`; MCP returns a tool error. Install from a terminal and retry the request or server.
+- `lang install` and `lang update` use HTTPS to the official `grammars-v1` release and verify catalog identity, target, size, SHA-256, ABI, minimum `ripseek` version, and a sample parse; failures exit `2`. For air-gapped setup, download the library and `ripseek-lang-catalog.json` and run `ripseek lang add <file> --catalog <path>`; an untrusted or mismatched catalog/pack fails verification. `lang add`, `list`, `info`, and `remove` make no network calls.
+- Packs live in the user-scoped cache (`RIPSEEK_GRAMMAR_DIR` override), which must stay outside repositories and on an executable filesystem on Linux. Loaded modules remain loaded for the process lifetime: running a CLI command again picks up changes, an MCP server refreshes lookups per request for packs not yet loaded but must be restarted to unload/replace an already loaded module, and Windows may keep a loaded DLL locked until processes exit. A manually downloaded macOS library blocked by browser quarantine can be released with `xattr -d com.apple.quarantine /path/to/verified.dylib` after verifying its checksum.
+
+### LOC reports look stale or `--loc-cached` warns
+
+`index --loc` and flat `ripseek -c PATTERN --loc` always scan live files; the flat form ignores the pattern and honors search file filters. Both skip NUL-containing files and `.git`/`.ripseek` and group physical lines by lowercased extension plus `(no extension)`. `--loc-cached` (or MCP `loc_cached`) reads `.ripseek/loc-v1.json`, which is written only by an explicit `--loc-refresh` (or MCP `loc_refresh`); ordinary index builds do not refresh it. A missing or invalid snapshot triggers a live-scan fallback with a diagnostic warning and does not rewrite the file. Run `ripseek index . --loc --loc-refresh` to update the snapshot.
+
+### `ripseek update` refuses, reports no archive, or fails verification
+
+`update` is explicit, CLI-only, and standalone-only:
+
+- It refuses package-manager/system installs (Scoop, Homebrew, WinGet, Cargo, managed system paths) and prints the matching upgrade command; use that manager instead.
+- Only Windows x86_64, macOS Apple Silicon, and Linux x86_64 standalone archives are published; other recognized targets report that no standalone archive exists.
+- `--check` only compares the installed version with the latest stable GitHub Release metadata and never downloads. `--force` permits reinstalling the same version; downgrades are refused.
+- Verification checks archive metadata size/content-length plus GitHub's SHA-256 digest when supplied (a warning is emitted when absent), then validates target/architecture and the extracted executable format. Verification or network failures exit `2` without replacing the binary. There are no separately signed update manifests or Authenticode checks.
+- Close other running `ripseek` processes before replacing on Windows (a deferred `powershell.exe` helper finishes cleanup), and restart MCP servers afterward so they run the new executable. Replacement is staged beside the executable in `.ripseek-update` and retains recovery information if replacement fails.
+
 ## MCP server troubleshooting
 
 ### MCP tools say the index is missing or stale
 
-The server never auto-builds `.ripseek/index.bin`. Call the `index` tool (or run `ripseek index --root <PATH>` in the workspace), then retry `impact` or `pack`. A normal `index` build invalidates and reloads the warm cache.
+The server never auto-builds `.ripseek/index.bin`. Call the `index` tool (or run `ripseek index --root <PATH>` in the workspace), then retry `impact`. `pack` falls back to disk scoring when no fresh index exists, while `sym`/`map`/`search --shape`/`edit` fall back to disk parsing. Grammar lookups refresh per request after a terminal `ripseek lang install`/`lang add`, but the server never downloads or installs packs. A normal `index` build invalidates and reloads the warm cache.
 
 ### A tool path is rejected as outside the workspace
 
@@ -241,19 +262,19 @@ MCP handlers never write diagnostics to process stdout or stderr because that ch
 
 ### Does any command edit files implicitly?
 
-No. Flat search, `edit` validation failures, `err`, `map`, `sym`, `report`, `diff`, `blame`, `impact`, and `pack` never modify source files. `edit` is the only command that writes source files, and only after validating the entire batch; `undo` restores checkpointed files. Explicit state-writing helpers may write under `.ripseek/`: `read --session`/`--delta` (sessions), `memory add` (facts), `edit` (undo checkpoints), and `index` (`.ripseek/index.bin`). `setup` only updates agent instruction files. (`err` runs the command you explicitly pass after `--`; that child command may write build outputs.)
+No. Flat search, `edit` validation failures, `err`, `map`, `sym`, `report`, `diff`, `blame`, `impact` (including `--changed`), `pack`, and `test --dry-run` never modify source files. `edit` is the only command that writes source files, and only after validating the entire batch; `undo` restores checkpointed files. Explicit state-writing helpers write only to their documented locations: `.ripseek/` state (`read --session`/`--delta` sessions, `memory add` facts, `edit` undo checkpoints, `index` for `.ripseek/index.bin` plus best-effort `index.stamp`/`index.meta`, and `index --loc --loc-refresh` for `.ripseek/loc-v1.json`), agent instruction files (`setup`), or the user-scoped grammar cache (`lang install`/`add`/`update`/`remove`). `test` without `--dry-run` runs Cargo and may write build artifacts; `update` replaces the running standalone executable through a staged `.ripseek-update` directory. (`err` runs the command you explicitly pass after `--`; that child command may write files.)
 
 ### Does `ripseek` make network calls or require config files?
 
-Normal commands run offline. The explicit [update command](/docs/commands/update/) checks GitHub release metadata and can install a verified release. There is no required global config, telemetry, or background polling. See [Security & Trust Model](/docs/security/).
+Normal commands are offline by default. Only explicit `ripseek update`, `ripseek lang install`, and `ripseek lang update` use HTTPS (through the shared transport module); `lang list`/`info`/`remove` and offline `lang add` stay local. There is no required global config, telemetry, or background polling; optional packs live in a user-scoped grammar cache and opt-in repo state lives under `.ripseek/`. See [Security & Trust Model](/docs/security/).
 
 ### How do I get machine-readable output?
 
-Use `--json` for `search`, `map`, `sym`, `read`, `blame`, `index`, `impact`, `pack`, `memory`, and `report`. `edit` emits unified diff text and takes JSON input; `err`, `diff`, and `undo` emit compact text. Field-by-field schemas and exit codes are in [JSON Output & Tooling Schemas](/docs/json-schemas/).
+Use `--json` for `search`, `map`, `sym`, `read`, `blame`, `index`, `impact` (including `impact --changed`), `test`, `pack`, `memory`, and `report`. `edit` emits unified diff text and takes JSON input; `err`, `diff`, `undo`, `lang`, and `update` emit text. Field-by-field schemas and exit codes are in [JSON Output & Tooling Schemas](/docs/json-schemas/).
 
 ### Why is exit code `2` used instead of `1`?
 
-`1` is reserved for non-error "did not find" conventions in tools like `grep`, but `ripseek` treats a completed search with zero matches as success (`0`). CLI validation, regex/glob errors, missing `map` paths, invalid/stale/missing indexes, MCP startup failures, and other target/runtime failures use `2`. Wrapper `err` returns the child's exit code.
+`1` is reserved for non-error "did not find" conventions in tools like `grep`, but `ripseek` treats a completed search with zero matches as success (`0`). CLI validation, regex/glob errors, missing `map` paths, missing/corrupt indexes where required (`index --stats`/`--check`, `impact`, `test`; `pack` falls back to disk), MCP startup failures, `lang`/`update` verification or network failures, and other target/runtime errors use `2`. Wrapper `err` and executed `test` return the child command's exit code.
 
 ## Benchmark and CI FAQ
 

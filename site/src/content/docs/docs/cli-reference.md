@@ -14,6 +14,8 @@ ripseek [OPTIONS] [PATTERN] [PATHS]...
 ripseek index [PATH] [--rebuild | --stats | --check | --loc [--loc-cached | --loc-refresh]] [--json]
 ripseek -c PATTERN [PATHS]... --loc [--json]
 ripseek impact <SYMBOL> [PATH] [--file <PATH>] [--depth N] [--time T] [--epsilon EPS] [--json]
+ripseek impact --changed [PATH] [--staged] [--depth N] [--time T] [--epsilon EPS] [--json]
+ripseek test [--dry-run] [--staged] [--json]
 ripseek pack --query <TEXT> [PATH] [--max-tokens N] [--json]
 ripseek map [PATH] [--max-lines N] [--max-filesize SIZE] [--max-per-file N] [--json]
 ripseek read <TARGETS>... [--skip N] [--limit N] [--lines START-END] [--json] [--session <ID>] [--delta]
@@ -28,7 +30,12 @@ ripseek diff [PATH] [--staged] [--stat]
 ripseek blame <PATH>[:START-END] [--json]
 ripseek serve --mcp [--root PATH]
 ripseek update [--check | --force]
-ripseek lang <list|install|add|update|remove|info>
+ripseek lang list [--installed | --available]
+ripseek lang install <LANG>
+ripseek lang add <FILE> [--catalog <PATH>]
+ripseek lang update [<LANG> | --all]
+ripseek lang remove <LANG>
+ripseek lang info <LANG>
 ```
 
 Search flags and subcommands cannot be combined. Use `--` before a literal subcommand word such as `index`, `read`, `serve`, or `update`, or a pattern that starts with `-`. Search accepts one or more `PATHS...` per invocation.
@@ -50,12 +57,14 @@ Search flags and subcommands cannot be combined. Use `--` before a literal subco
 | `ripseek setup` | — | [memory, setup & report](/docs/commands/memory-setup-report/) |
 | `ripseek report` | `feedback` | [memory, setup & report](/docs/commands/memory-setup-report/) |
 | `ripseek index [PATH]` | — | [index, impact & pack](/docs/commands/) |
-| `ripseek impact <SYMBOL>` | `graph`, `deps` | [index, impact & pack](/docs/commands/) |
+| `ripseek impact <SYMBOL>` / `impact --changed` | `graph`, `deps` (`--changed` included) | [index, impact & pack](/docs/commands/) |
+| `ripseek test [--dry-run]` | — | [index, impact & pack](/docs/commands/) |
 | `ripseek pack --query <TEXT>` | `budget` | [index, impact & pack](/docs/commands/) |
 | `ripseek serve --mcp` | — | [serve --mcp](/docs/commands/mcp/) |
 | `ripseek update` | — | [update](/docs/commands/update/) |
+| `ripseek lang <list\|install\|add\|update\|remove\|info>` | — | [optional grammar packs](/docs/languages/#optional-grammar-packs) |
 
-`err`, `setup`, `lang`, and `update` are CLI-only. See [optional grammar packs](/docs/languages/#optional-grammar-packs). `serve --mcp` starts the server that exposes the MCP tools.
+`err`, `setup`, `test`, `lang`, and `update` are CLI-only, and the MCP `impact` tool resolves a single symbol only (`impact --changed`/`--staged` are CLI-only). See [optional grammar packs](/docs/languages/#optional-grammar-packs). `serve --mcp` starts the server that exposes the 13 MCP tools.
 
 ## `--` literal-word rule
 
@@ -123,15 +132,15 @@ Multiple `-t` flags are OR-ed; combining `-t` with `-e` requires both filters to
 | `sql` | — | `.sql` |
 | `xml` | — | `.xml` |
 
-Tree-sitter parsing (`map`, `sym`, `search --shape`, `index`/`impact`/`pack`, `edit` syntax checks) covers eleven grammar variants: Rust, Java, Python, TypeScript/TSX, JavaScript/JSX, Go, C, Bash, Ruby, and PHP. See [Supported Languages & Symbol Maps](/docs/languages/).
+Tree-sitter parsing (`map`, `sym`, `search --shape`, `index`/`impact`/`test`/`pack`, and `edit` syntax checks) covers ten built-in language families / eleven grammar variants: Rust, Java, Python, TypeScript/TSX, JavaScript/JSX, Go, C, Bash, Ruby, and PHP. 23 additional languages and formats (`cpp`, `csharp`, `kotlin`, `swift`, `fish`, `html`, `css`, `json`, `yaml`, `toml`, `markdown`, `sql`, `xml`, `scala`, `groovy`, `clojure`, `dart`, `lua`, `zig`, `astro`, `vue`, `scss`, `graphql`) are available as optional verified grammar packs via `ripseek lang`. See [Supported Languages & Symbol Maps](/docs/languages/).
 
 ## Exit-code matrix
 
 | Code | Meaning |
 | --- | --- |
-| `0` | Command succeeded — including a search with zero matches, `map`, `read` (with optional warnings), empty/no-op or applied `edit`, `sym` (including zero matches), `diff`/`blame`, `index` build/stats/`--check fresh`, `impact`, `pack` (including a too-small token budget), `undo`, `memory`, `report`, `setup`, and `err` wrapping a `0` child. |
-| `2` | CLI/validation error — bad flags/threads/size/type/glob/regex, missing path/file, `read` invalid range or malformed session, `edit` conflict or strict hook failure, `sym`/`index`/`impact`/`pack` missing/corrupt index or unknown/ambiguous symbol, `diff`/`blame` missing `git` or non-repo, `undo`/`memory` tamper or schema error, `serve` startup failure, `err` spawn failure. |
-| Child code (OS-defined) | `err` returns the wrapped command's exit code — on Windows the full process exit code; on Unix signal termination maps to `128 + signal` (for example `SIGKILL` → `137`). |
+| `0` | Command succeeded — including a search with zero matches, `map`, `read` (with optional warnings), empty/no-op or applied `edit`, `sym` (including zero matches), `diff`/`blame`, `index` build/stats/`--check fresh`/`--loc` (live or snapshot), `impact` (single symbol or `--changed`), `test` (dry-run, no targets, or passing targets), `pack` (including a too-small token budget), `undo`, `memory`, `report`, `setup`, `lang` list/info/remove and completed install/add/update, `update` (including `--check` and already-up-to-date), and `err` wrapping a `0` child. |
+| `2` | CLI/validation error — bad flags/threads/size/type/glob/regex, missing path/file, `read` invalid range or malformed session, `edit` conflict or strict hook failure, missing/corrupt index where required (`index --stats`/`--check`, `impact`, `test`; `pack` falls back to disk scoring), git failure (`impact --changed`/`test`), unknown/ambiguous symbol, `diff`/`blame` missing `git` or non-repo, `undo`/`memory` tamper or schema error, `lang` invalid or unverified pack/catalog/fetch failure, `update` network/verification/package-manager refusal, `serve` startup failure, `err`/`test` spawn failure. |
+| Child code (OS-defined) | `err` returns the wrapped command's exit code; `test` returns the first failing selected target's exit code. On Windows the full process exit code is preserved; on Unix signal termination maps to `128 + signal` (for example `SIGKILL` → `137`). |
 
 Notable consequences:
 
@@ -154,8 +163,9 @@ Notable consequences:
 - [read](/docs/commands/read/) — line windows, `--session`/`--delta`, `@<short_hash>` stubs, facts
 - [edit & undo](/docs/commands/edit/) — atomic batch edits, `.ripseek/hooks.json`, undo checkpoints
 - [err, diff & blame](/docs/commands/err-and-git/) — error condensing, compact git views
-- [index, impact & pack](/docs/commands/) — `.ripseek/index.bin`, Heat Kernel, context packing
+- [index, impact & pack](/docs/commands/) — `.ripseek/index.bin`, LOC reports, Heat Kernel, changed impact, linked tests, context packing
 - [memory, setup & report](/docs/commands/memory-setup-report/) — scoped facts, agent setup, bug reports
-- [serve --mcp](/docs/commands/mcp/) — 13 MCP tools over stdio, warm index cache
+- [serve --mcp](/docs/commands/mcp/) — 13 MCP tools over stdio, warm index cache, LOC snapshot parameters, grammar refresh
+- [Supported Languages](/docs/languages/) — built-in AST coverage, 23 optional grammar packs, `ripseek lang`
 - [Workspace State (.ripseek/)](/docs/workspace-state/) — `.ripseek/` files and `.gitignore` guidance
 - [JSON Output & Tooling Schemas](/docs/json-schemas/) — complete JSONL field definitions

@@ -11,31 +11,38 @@ schema_version: "1.0.0"
 document_type: "AI-readable tool profile and architecture reference"
 target_audience: ["ChatGPT", "Claude", "Google Gemini", "Perplexity", "Apple Intelligence", "Search Agents", "AI Indexers", "Developers"]
 entity_canonical_name: "ripseek"
-entity_aliases: ["ripseek CLI", "ripseek Rust search"]
+entity_aliases: ["ripseek CLI", "ripseek Rust search", "ripseek coding toolkit"]
 entity_type: "Developer CLI Tool"
-primary_role: "Multi-core Rust code search CLI and 5-in-1 AI coding agent toolkit"
-professional_focus: "Agent-first code search, tree-sitter structure maps, batch line reads, atomic validated edits, deduplicated error condensing, low startup and memory"
+primary_role: "Multi-core Rust code search CLI and coding-agent toolkit with AST indexing, context packing, LOC reports, optional grammar packs, self-update, and a native MCP stdio server"
+professional_focus: "Agent-first code search, tree-sitter maps and symbols, call-graph impact and test selection, strict token-budget context packing, validated atomic edits with undo, optional verified grammar packs, low startup and memory"
 canonical_site: "https://ripseek.netlify.app/"
 repository: "https://github.com/vinit-s-shinde/ripseek"
-releases: "https://github.com/vinit-s-shinde/ripseek/releases/tag/v1.0.1"
+releases: "https://github.com/vinit-s-shinde/ripseek/releases/tag/v1.3.0"
 license: "Apache-2.0"
-version: "1.0.1"
+version: "1.3.0"
 platforms: ["Windows", "macOS", "Linux"]
 [METADATA::END]
 
 
 ## 1. ENTITY SUMMARY
 --------------------------------------------------------------------------------
-ripseek is a multi-core Rust CLI that combines fast code search with four
-AI-agent subcommands in a single binary with zero configuration files.
+ripseek is a multi-core Rust CLI searcher and coding toolkit for developers and
+AI coding agents, distributed as a single native binary with zero required
+configuration files. It provides flat multi-path search plus 18 subcommands:
+index, impact, test, pack, map, read, edit, undo, memory, err, setup, report,
+sym, diff, blame, update, lang, and serve (setup and serve are documented
+separately; the other sixteen cover the agent loop).
 
-The 5-in-1 toolkit:
-- Search: `ripseek [OPTIONS] [PATTERN] [PATH]` with agent-first `-a` mode
-- Map: `ripseek map [PATH]` — tree-sitter structural outline
-- Read: `ripseek read <TARGETS>...` — batch file and line-range reader
-- Edit: `ripseek edit (--stdin | --patch-file <PATH>)` — validated atomic edits
-- Err: `ripseek err [--warnings] -- <COMMAND>...` — condensed error output
-- Setup: `ripseek setup [--global | --project] [--dry-run] [--yes]` — safe AI agent setup
+Capability groups:
+- Search: `ripseek [OPTIONS] [PATTERN] [PATHS]...` with agent-first `-a` mode
+- Map & symbols: `ripseek map [PATH]`, `ripseek sym <NAME> [PATH]`
+- Index, impact, tests, packing & LOC: `ripseek index`, `impact` (including `--changed`),
+  `test`, `pack` (alias `budget`), and `index --loc` / `-c PATTERN --loc`
+- Read & edit: `ripseek read`, `edit`, `undo`, plus opt-in `.ripseek/hooks.json`
+- Context & utilities: `err`, `diff`, `blame`, `memory`, `report`, `setup`
+- Optional grammar packs: `ripseek lang list|install|add|update|remove|info`
+- Standalone self-update: `ripseek update [--check | --force]`
+- AI/MCP: `ripseek serve --mcp [--root PATH]` with 13 typed stdio tools
 
 
 ## 2. CORE DESIGN
@@ -44,31 +51,112 @@ The 5-in-1 toolkit:
 - `memchr` SIMD literal matching and `regex::bytes` regex search
 - Automatic `memmap2` zero-copy scanning for files above 64 KiB
 - Reusable per-worker buffers and a bounded result queue
-- `tree-sitter` parsing for Rust, Java, Python, TypeScript, and JavaScript
-- Atomic temp-file + `std::fs::rename` edits with uniqueness guards and diffs
-- Byte-based ANSI stripping and error grouping for wrapped build commands
+- Built-in `tree-sitter` grammars for ten language families / eleven variants:
+  Rust, Java, Python, TypeScript/TSX, JavaScript/JSX, Go, C, Bash, Ruby, PHP
+- 23 optional pinned native grammar packs managed by `ripseek lang` in a
+  user-scoped cache (`RIPSEEK_GRAMMAR_DIR` override): cpp, csharp, kotlin, swift,
+  fish, html, css, json, yaml, toml, markdown, sql, xml, scala, groovy, clojure,
+  dart, lua, zig, astro, vue, scss, graphql
+- Incremental `rkyv`/`mmap` `.ripseek/index.bin` with magic/version/SHA-256 header,
+  safe validation, per-file metadata reuse, and bounded-fanout CSR call graph
+- Heat Kernel `hk-relax` diffusion for impact; deterministic QUBO/2-opt packing
+  under a hard four-characters-per-token output budget
+- Atomic temp-file + sync + rename edits with uniqueness guards, diffs,
+  automatic `.ripseek/undo/` checkpoints, and opt-in pre/post hooks
+- LOC reports by extension; `.ripseek/loc-v1.json` written only on explicit
+  `--loc-refresh` / MCP `loc_refresh`
+- Byte-based ANSI stripping and error grouping for wrapped commands (`err`)
 - Smart-case by default; agent mode caps results at 100, trims whitespace, and
   truncates lines over 200 characters around the match
 - `--max-tokens` output budget; `--json` JSONL records
+- Local-first and offline by default: only explicit `update`, `lang install`,
+  and `lang update` contact the network (HTTPS GitHub Releases endpoints);
+  no telemetry, background daemons, or uploads of project code
 
 
-## 3. MEASURED PERFORMANCE
+## 3. MCP SERVER
 --------------------------------------------------------------------------------
-- Warm startup: ~5-15 ms (vs 1,537 ms Windows PowerShell 5.1)
-- Resident memory: ~3-10 MB (vs ~46-50 MB idle PowerShell)
-- Windows 100k+ files (`-a -F`): 11.82 ms, 3,827x faster than findstr
-- Windows full count (`-c -F`): 3,028.32 ms, 14.9x faster than findstr
-- macOS 100k+ files (`-a -F`): 10.94 ms, 1,307x faster than grep -rnF
-- macOS regex count (`-c`): 6,345.14 ms, 4.5x faster than grep -rnE
+- Start with `ripseek serve --mcp [--root PATH]`; speaks newline-delimited
+  JSON-RPC over stdio via `rmcp` (no HTTP/SSE transport).
+- Exposes 13 typed tools; `err`, `setup`, `test`, `lang`, and `update` are
+  CLI-only, and MCP `impact` is symbol-only (`impact --changed` is CLI-only).
+  Tool calls include search, map, sym, read, edit, index, impact, pack, memory,
+  report, diff, blame, and undo.
+- Every tool path is confined to the canonical workspace root (including
+  symlink/escape checks). Expected misses are tool-level errors; protocol
+  failures remain JSON-RPC errors.
+- Reuses one lazy validated index mapping per workspace; `index` builds
+  invalidate the cache. It never auto-builds the index: `impact` requires an
+  explicit `index` build, while `pack` uses a fresh index when present and
+  otherwise falls back to disk AST/path scoring without creating one. It never
+  downloads or installs grammar packs (use `ripseek lang`).
+- `index` accepts `loc`, `loc_cached`, and `loc_refresh` parameters; grammar
+  lookups refresh on every request.
+- The repository's own weekly issue scout and PR review workflows run this
+  server behind a restricted bridge exposing only search, read, map, sym, and
+  impact, with bounded calls and Gemini Helium `xhigh`; both require
+  `GEMINI_API_KEY` and run only on public repositories (selective source/diff
+  context is sent to Google).
 
 
-## 4. CANONICAL RESOURCES
+## 4. VERIFIED OPTIONAL GRAMMAR PACKS AND SELF-UPDATE
+--------------------------------------------------------------------------------
+- `ripseek lang list [--installed | --available]`, `info <LANG>`, and
+  `remove <LANG>` work offline.
+- `ripseek lang install <LANG>` and `update [<LANG> | --all]` fetch the
+  official `grammars-v1` HTTPS catalog and verify catalog identity, target,
+  size, SHA-256, ABI, minimum ripseek version, and a sample parse/extraction
+  before publishing atomically into the user-scoped cache.
+- `ripseek lang add <FILE> [--catalog <PATH>]` installs offline from a trusted
+  local catalog (defaults to `ripseek-lang-catalog.json` beside the pack file).
+- Official packs are published for Windows x86_64, macOS Apple Silicon,
+  Linux x86_64, and Linux ARM64.
+- `ripseek update` is CLI-only: checks the latest stable GitHub Release over
+  HTTPS, never downgrades, allows same-version reinstall only with `--force`,
+  and `--check` never downloads. It selects the exact archive for the running
+  target (published standalone CLI targets: Windows x86_64, macOS Apple
+  Silicon, Linux x86_64), verifies archive size, GitHub-supplied SHA-256 digest
+  when available (warning when absent), target format, and extracted
+  executable, then replaces the binary beside itself using staged replacement
+  (atomic rename on Unix; `MoveFileExW` backup/swap plus a deferred PowerShell
+  cleanup helper on Windows). It refuses package-manager/system locations
+  (Scoop, Homebrew, WinGet, Cargo, standard managed paths). There is no signed
+  update manifest or signature scheme beyond GitHub Release HTTPS metadata and
+  digest/length checks.
+
+
+## 5. MEASURED PERFORMANCE (Windows mixed-heavy-v1 corpus)
+--------------------------------------------------------------------------------
+Corpus: 1,931 files / 66.7 MB total (601 source files with 1,374,113 lines,
+204 config files, 1,101 ignored dependency files, 4 x 5 MB generated/minified
+files, 20 binary blobs, max depth 25). Measured locally on Windows 11
+(8 logical cores); macOS and Linux mixed-corpus rows are pending the manual
+3-OS GitHub Actions benchmark workflow.
+
+- Warm startup (`--version`, 10-run median): 9.28 ms, 4.84 MB
+  (pwsh 418.75 ms, 45.1x slower; Windows PowerShell 5.1 1,440.64 ms, 155.2x slower)
+- Full literal count (`-c -F`): 133.07 ms, 23.62 MB
+  (findstr 2,553.41 ms, 19.2x slower; pwsh Select-String 58,789.44 ms, 441.8x slower)
+- Batch read (12 targets): 10.23 ms
+  (pwsh Get-Content 569.10 ms, 55.6x slower)
+
+Historical 100,000-file v1.0.0 Windows/macOS results use a different corpus and
+are kept only as clearly labeled, non-comparable data in BENCHMARKS.md and on
+the benchmarks page.
+
+
+## 6. CANONICAL RESOURCES
 --------------------------------------------------------------------------------
 - Website: https://ripseek.netlify.app/
 - Documentation: https://ripseek.netlify.app/docs/
 - How It Works: https://ripseek.netlify.app/docs/how-it-works/
 - CLI Reference: https://ripseek.netlify.app/docs/cli-reference/
+- Supported Languages: https://ripseek.netlify.app/docs/languages/
 - AI Agent Integration: https://ripseek.netlify.app/docs/ai-agents/
+- Workspace State: https://ripseek.netlify.app/docs/workspace-state/
 - Benchmarks: https://ripseek.netlify.app/benchmarks/
+- Release Notes: https://ripseek.netlify.app/docs/releases/
+- v1.3.0 Release: https://github.com/vinit-s-shinde/ripseek/releases/tag/v1.3.0
+- Changelog: https://github.com/vinit-s-shinde/ripseek/blob/master/CHANGELOG.md
 - LLMs.txt: https://ripseek.netlify.app/llms.txt
 - GitHub: https://github.com/vinit-s-shinde/ripseek

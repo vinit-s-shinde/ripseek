@@ -182,7 +182,7 @@ This rule is embedded in the MCP server's `initialize` instructions and in `rips
 | Inspect changes after an edit | `diff` / `blame` | See <a href="/docs/commands/err-and-git/">err, diff & blame</a>. |
 
 
-`memory` and `report` are exposed over MCP as the `memory` and `report` tools. `setup` is **CLI-only** and not exposed over MCP. `err` is also CLI-only.
+`memory` and `report` are exposed over MCP as the `memory` and `report` tools. `setup`, `err`, `test`, `lang`, and `update` are **CLI-only** and not exposed over MCP.
 
 ## Related pages
 
@@ -191,4 +191,4 @@ This rule is embedded in the MCP server's `initialize` instructions and in `rips
 - [err, diff & blame](/docs/commands/err-and-git/) — compact git context and condensed errors
 - [Workspace State (.ripseek/)](/docs/workspace-state/) — `.ripseek/facts.json` schema and `.gitignore` guidance
 - [JSON Output & Tooling Schemas](/docs/json-schemas/) — memory/report JSON field definitions
-- [serve --mcp](/docs/commands/mcp/) — warm native MCP server (13 tools; `err`/`setup` CLI-only)
+- [serve --mcp](/docs/commands/mcp/) — warm native MCP server (13 tools; `setup`/`err`/`test`/`lang`/`update` CLI-only)

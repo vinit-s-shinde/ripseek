@@ -1,6 +1,6 @@
 ---
 title: How It Works
-description: Under the hood of ripseek — parallel ignore-aware traversal, memchr and memmap2 zero-copy scanning, tree-sitter parsing, atomic rename edits, error condensing, and bounded output.
+description: Under the hood of ripseek — parallel ignore-aware traversal, memchr and memmap2 zero-copy scanning, tree-sitter parsing with built-in and optional grammars, call-graph index/blast radius/packing, atomic rename edits, LOC reports, self-update, error condensing, and bounded output.
 ---
 
 `ripseek` is built around a small set of design invariants: do byte-level work on the hot path, keep memory bounded, and make agent output compact and predictable. The crate is also a library — `ripseek::execute(Cli)` returns the process exit code (preserving the wrapped command's status for `err`) and `ripseek::run(Cli)` maps any non-zero status to an error.
@@ -10,19 +10,22 @@ description: Under the hood of ripseek — parallel ignore-aware traversal, memc
 | Module | Responsibility |
 | --- | --- |
 | `main.rs` | Thin entrypoint: parse Clap arguments, call `ripseek::execute`, exit with its status, and map errors to stderr plus exit code `2`. |
-| `cli.rs` | Clap flags, subcommands (`map`, `read`, `edit`, `err`, `index`, `impact`, `pack`, `memory`, `undo`, `report`, `sym`, `diff`, `blame`, `setup`, `serve`), size/thread/depth/token/diffusion parsers, language presets. |
+| `cli.rs` | Clap flags, subcommands (`map`, `read`, `edit`, `err`, `index`, `impact`, `test`, `pack`, `memory`, `undo`, `report`, `sym`, `diff`, `blame`, `setup`, `lang`, `update`, `serve`), size/thread/depth/token/diffusion parsers, language presets. |
 | `lib.rs` | Orchestration and public API: subcommand dispatch (including `serve`/MCP), shared `SearchRequest`/`search_text` engine entrypoint, matcher construction, outline/path inference, mode selection, thread/queue/stop setup, rendering, stats. |
 | `matcher.rs` | `regex::bytes` regexes, `memchr`/`memmem` literal matching, smart-case detection, outline matching. |
 | `walker.rs` | Parallel `ignore` traversal with `.gitignore`/`.ignore` support, globs, hidden and symlink handling. |
 | `searcher.rs` | Byte-level scanning, automatic mmap fast path, reusable per-worker buffers, binary/UTF-8 checks, caps, stats. |
 | `output.rs` | Human, agent (`-a`), and JSONL (`--json`) formatters, token budgets, minified-line truncation, stderr stats. |
-| `syntax.rs` | Shared tree-sitter grammar registry, parsing, signature normalization, syntax-error detection. |
+| `syntax.rs` | Shared tree-sitter grammar registry (eleven built-in variants across ten language families plus installed optional packs), parsing, signature normalization, syntax-error detection. |
 | `map.rs` | Parallel structural walker with per-worker parsers, `--max-filesize` cap, symbol extraction, prioritization, text/JSON renderers. |
 | `read.rs` | Batch target/range parser, memory-mapped or buffered reading, lazy `memchr` line scanning, human/JSONL output. |
 | `edit.rs` | Edit JSON parsing, uniqueness validation, whitespace fallback, conflict reporting, syntax warnings, atomic temp-file writes, guarded diffs. |
 | `err.rs` | Child-process capture, byte-based ANSI stripping, noise/warning filtering, error grouping, exit-code passthrough. |
-| `index/` | Incremental `rkyv` index build/schema/CSR extract, validated mmap store, exact-name graph resolution, `hk-relax` diffusion, impact reports, and token-budgeted `pack`. |
-| `tools/` | `read` sessions/facts, atomic `edit` with checkpoints/hooks/rollback, `undo`, `memory`, `report`, read-only `git diff`/`blame`, and `setup`. |
+| `index/` | Incremental `rkyv` index build/schema/CSR extract, validated mmap store, exact-name graph resolution, `hk-relax` diffusion, impact reports (including changed-diff aggregation), and token-budgeted `pack` with zero-index disk fallback. |
+| `tools/` | `read` sessions/facts, linked-test selection/execution (`test`), atomic `edit` with checkpoints/hooks/rollback, `undo`, `memory`, `report`, read-only `git diff`/`blame`, standalone `update`, and `setup`. |
+| `loc.rs` | Parallel physical-line counts by extension for `index --loc`/`-c --loc`, plus opt-in `.ripseek/loc-v1.json` snapshots with live-scan fallback. |
+| `lang.rs` | User-scoped optional native grammar packs: offline `list`/`info`/`remove`/trusted-catalog `add`, HTTPS `install`/`update` verification, lazy loading and lookup refresh. |
+| `tools/update/transport.rs` | The only HTTP/TLS module (`ureq` + Rustls), shared by the updater and explicit grammar-pack downloads with an official-host allowlist. |
 | `mcp/mod.rs` | `serve --mcp` entrypoint: validates `--mcp`, canonicalizes `--root`, switches the process directory to the root, starts a 2-worker Tokio runtime, and serves `rmcp` over stdio until EOF. |
 | `mcp/server.rs` | `RipseekServer` + `ToolRouter`: 13 tool handlers, MCP annotations, `initialize` instructions, captured text output, tool-level vs protocol error mapping. |
 | `mcp/bridge.rs` | `CpuBridge`: sends closures to a dedicated `rayon` pool and awaits completion via a `tokio::sync::oneshot` channel. |
@@ -233,6 +236,37 @@ Without `--warnings`, a line anchors output if it matches any of:
 
 With `--warnings`, warning lines also count as anchors. Identical anchor lines are deduplicated, and each first occurrence claims a range of two lines before through two lines after. Overlapping or adjacent ranges merge, each group is trimmed of leading/trailing blank lines, identical groups are deduplicated, and groups are printed separated by a single blank line. If no anchors are found at all, `err` falls back to printing every filtered, deduplicated line so unusual tools still produce useful output.
 
+## Optional native grammar packs
+
+Built-in parsing covers eleven tree-sitter grammar variants across ten language families (Rust, Java, Python, TypeScript/TSX, JavaScript/JSX, Go, C, Bash, Ruby, and PHP). `ripseek lang` manages 23 additional pinned packs listed in `src/grammars.json`:
+
+- **User-scoped cache:** packs and installed metadata live outside repositories under the platform user data directory (or `RIPSEEK_GRAMMAR_DIR`), never under `.ripseek/`.
+- **Explicit acquisition:** `lang install` and `lang update` fetch the official `grammars-v1` catalog and assets over HTTPS through the shared `Transport`; `lang add <FILE> [--catalog <PATH>]` verifies a local pack offline against a trusted local catalog. Verification covers catalog/asset identity, target, size, SHA-256, ABI, minimum `ripseek` version, and a sample parse.
+- **Lazy loading:** AST tools resolve built-in languages first and consult the embedded optional registry only for other extensions, loading native libraries through the allowlisted `libloading` sites in `src/lang.rs` and retaining loaded modules for the process lifetime. A per-request lookup generation lets a long-lived MCP server notice newly installed, updated, or removed packs without ever downloading them.
+- **Graceful absence:** built-in grammars and non-AST commands work with no packs installed. An explicit AST request for a missing parser returns an install hint (or an MCP tool error), while mixed directory scans keep using available languages.
+
+## LOC reports and snapshots
+
+`ripseek index --loc` and flat `ripseek -c PATTERN --loc` count files, code, blank, and total physical lines grouped by lowercased extension (with `(no extension)` for extensionless files):
+
+- **Live scan:** both forms walk ignore-aware roots in parallel, skip NUL-containing files and `.git`/`.ripseek`, and count raw physical lines. The flat `-c` form ignores the pattern and honors search filters (`-e`, `-t`, `--glob`, `--max-filesize`, etc.); `index --loc` does not build, touch, or require `.ripseek/index.bin`.
+- **Explicit snapshot:** only `index --loc --loc-refresh` (or MCP `index` with `loc_refresh`) serializes the counts to `.ripseek/loc-v1.json` atomically. Ordinary `index` builds do not refresh it.
+- **Cached reads:** `--loc-cached` / MCP `loc_cached` validates the snapshot's per-extension counts and renders it; when it is missing or invalid, the command emits a diagnostic warning and falls back to a live scan without rewriting state.
+
+## Changed-impact analysis and linked tests
+
+`ripseek impact --changed [--staged]` runs a read-only local `git diff` (through the allowlisted `Command::new("git")` site in `src/index/impact.rs`), collects changed line ranges, and maps them to indexed symbols in the validated `.ripseek/index.bin`. It aggregates touched symbols, impacted callers, public API/type/import contracts, and linked tests into one report (`impact_changed` JSON).
+
+`ripseek test [--dry-run] [--staged] [--json]` reuses that changed-impact selection, maps linked Rust test files under a `tests/` path to `cargo test --test <stem>` and other linked test symbols to `cargo test <name>`, deduplicates and sorts targets, and runs them sequentially through the shared command wrapper until the first non-zero exit. `impact --changed` and `test` require a valid index and an active git repository; `pack` does not.
+
+## Verified standalone self-update
+
+`ripseek update [--check | --force]` is CLI-only and runs synchronously:
+
+1. **Metadata:** fetch the latest stable GitHub Release over HTTPS through `src/tools/update/transport.rs`, parse the release tag, and compare semver precedence. It never downgrades, a same-version reinstall requires `--force`, and `--check` reports without downloading.
+2. **Refusal and selection:** detect common package-manager/system install locations (Scoop, Homebrew, WinGet, Cargo, and managed system paths) and refuse with the corresponding upgrade command. Select the exact published archive for the running target (Windows x86_64, macOS Apple Silicon, Linux x86_64); other recognized targets report no standalone archive.
+3. **Verification and replacement:** download within bounded size, check archive size/content-length and GitHub's SHA-256 digest when supplied (warning when absent), extract only the expected executable, validate its target and executable header, and stage replacement beside the running binary in `.ripseek-update`. Unix uses a recovery hard link, directory sync, and atomic rename; Windows uses `MoveFileExW` swap/backup plus a deferred `powershell.exe` cleanup helper. Close other running `ripseek` processes before updating on Windows and restart MCP servers afterward.
+
 ## MCP server internals
 
 `ripseek serve --mcp [--root PATH]` runs a long-lived Model Context Protocol server over newline-delimited JSON-RPC `stdio`. `--root` defaults to the current directory and is canonicalized by `Workspace::new`; the process switches its working directory to that root so shared engine functions and relative-path display match the CLI.
@@ -241,14 +275,14 @@ With `--warnings`, warning lines also count as anchors. Identical anchor lines a
 
 **CPU bridge.** Every tool closure runs through `CpuBridge::run`, which owns a dedicated `rayon::ThreadPool` (`ripseek-mcp-cpu-*`). The closure is submitted to the rayon pool and its `(Result<String, String>)` is sent back over a `tokio::sync::oneshot` channel. The async task awaits that receiver, so the Tokio executor never blocks during mmap reads, tree-sitter parsing, `hk-relax` diffusion, QUBO `pack` solving, or filesystem searches; the pool is sized to logical CPUs.
 
-**Warm index cache.** `IndexCache` wraps `RwLock<Option<CachedIndex>>` for one `.ripseek/index.bin` path. On each `impact`/`pack` call:
+**Warm index cache.** `IndexCache` wraps `RwLock<Option<CachedIndex>>` for one `.ripseek/index.bin` path. On each `impact` call (and when `pack` looks for a fresh index):
 
 1. Under a shared read lock, it stats the file (`len` + `modified`) and returns `Arc::clone(&mapped)` when the stamp matches.
 2. On a miss/change/error, it loads outside the lock via `store::load_index` (header, length, SHA-256, `bytecheck`, and semantic table/CSR validation), capturing the file stamp before and after mapping. If stamps differ (for example a concurrent rebuild), it retries up to 4 times so a mapping is never cached under a stale stamp.
-3. Load failures clear the cache entry and map errors through `pack::load_error` (`index not found: ... (run 'ripseek index' to build it)` or a rebuild hint for corrupt indexes). Successful mappings use `MappedIndex::archived_validated()` for zero-revalidation warm lookups under the load invariant.
+3. Load failures clear the cache entry and map errors through `pack::load_error` (`index not found: ... (run 'ripseek index' to build it)` or a rebuild hint for corrupt indexes) for `impact`; `pack` treats an unavailable index as a cache miss and falls back to disk scoring without creating one. Successful mappings use `MappedIndex::archived_validated()` for zero-revalidation warm lookups under the load invariant.
 4. `index` builds invalidate the cache before and after rebuilding; `--stats`/`--check` do not invalidate. The server never auto-builds the index.
 
-**Tool execution.** `src/mcp/params.rs` defines one `Deserialize + JsonSchema` struct per tool, so schemas and defaults are generated and exposed in `tools/list`. Handlers validate option combinations, resolve and rewrite path arguments through `Workspace::resolve` (preserving `read`/`blame` range suffixes and sanitizing `edit` file paths into the JSON payload), and call the shared CLI engines. Warning/fact/stats channels are captured into the returned text; handlers never print to process stdout or stderr. Engine errors (invalid input, missing files, unknown symbols, missing index, aborted edits, index check exit `2`) become `CallToolResult::error` with the diagnostic text; bridge/transport failures become protocol errors. `rmcp`'s `ToolRouter` similarly converts parameter deserialization failures into tool-level errors.
+**Tool execution.** `src/mcp/params.rs` defines one `Deserialize + JsonSchema` struct per tool, so schemas and defaults are generated and exposed in `tools/list`. Handlers validate option combinations, resolve and rewrite path arguments through `Workspace::resolve` (preserving `read`/`blame` range suffixes and sanitizing `edit` file paths into the JSON payload), and call the shared CLI engines. Warning/fact/stats channels are captured into the returned text; handlers never print to process stdout or stderr. Engine errors (invalid input, missing files, unknown symbols, missing/corrupt index on index-backed tools such as `impact`, aborted edits, index check exit `2`) become `CallToolResult::error` with the diagnostic text; bridge/transport failures become protocol errors. `rmcp`'s `ToolRouter` similarly converts parameter deserialization failures into tool-level errors.
 
 **Confinement.** `Workspace::resolve` rejects empty/blank paths and NUL bytes, joins relative inputs to the canonical root, lexically normalizes `.`/`..`, canonicalizes existing targets (or the nearest existing ancestor for new paths), and requires the result to stay under the root. This rejects `..` escapes, absolute paths outside the root, Windows drive/root escapes, and symlinks that point out of the workspace. Results are normalized `/`-separated root-relative strings (`.` for the root). `impact`, `pack`, and `index` always operate on the workspace root.
 
@@ -256,4 +290,4 @@ With `--warnings`, warning lines also count as anchors. Identical anchor lines a
 
 ## Read-only by default
 
-Flat search, `map`, `read`, `err`, `sym`, `report`, `diff`, `blame`, `impact`, and `pack` never modify repository source files. `edit` validates the entire batch before atomically replacing targets and `undo` restores validated checkpoints. Workspace state is written only by commands that opt in. Only the explicit CLI `update` command uses the network, and its only installation target is the running standalone ripseek executable.
+Flat search, `map`, `read`, `err`, `sym`, `report`, `diff`, `blame`, `impact`, and `pack` never modify repository source files. `edit` validates the entire batch before atomically replacing targets and `undo` restores validated checkpoints. Workspace state is written only by commands that opt in (`index` and explicit LOC refresh, read sessions, `memory add`, and `edit`/`undo`). Only explicit CLI `update`, `lang install`, and `lang update` use the network: `update` replaces the running standalone executable, while optional grammar packs live in a user-scoped cache. `test` without `--dry-run` runs Cargo and may write build artifacts, and `err`/hooks run user-controlled commands.

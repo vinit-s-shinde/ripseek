@@ -35,9 +35,9 @@ scoop install https://raw.githubusercontent.com/vinit-s-shinde/ripseek/master/pa
 
 The Scoop manifest tracks GitHub Releases and is updated automatically on each release.
 
-### Option 3: manual prebuilt release (v1.0.1)
+### Option 3: manual prebuilt release
 
-1. Download `ripseek.exe` from the [v1.0.1 GitHub Release](https://github.com/vinit-s-shinde/ripseek/releases/tag/v1.0.1).
+1. Download `ripseek.exe` from the [latest GitHub Release](https://github.com/vinit-s-shinde/ripseek/releases/latest).
 2. Move it to a directory on your `PATH`, for example `C:\tools\ripseek` or `%USERPROFILE%\.cargo\bin`.
 3. If you use a custom directory, add it to your user `PATH` once and reopen your terminal:
 
@@ -101,7 +101,7 @@ The Homebrew formula installs the native Apple Silicon build automatically.
 curl -fsSL https://raw.githubusercontent.com/vinit-s-shinde/ripseek/master/install.sh | sh
 ```
 
-Or download `ripseek-macos` manually from the [v1.0.1 GitHub Release](https://github.com/vinit-s-shinde/ripseek/releases/tag/v1.0.1), make it executable, and place it on your `PATH`:
+Or download `ripseek-macos` manually from the [latest GitHub Release](https://github.com/vinit-s-shinde/ripseek/releases/latest), make it executable, and place it on your `PATH`:
 
 ```bash
 chmod +x ./ripseek
@@ -219,7 +219,12 @@ ripseek map --help
 ripseek read --help
 ripseek edit --help
 ripseek err --help
+ripseek test --help
+ripseek lang --help
+ripseek update --help
 ```
+
+Optional native grammar packs for 23 additional languages and formats are user-scoped and installed separately from the core binary: preview them with `ripseek lang list --available`, install from the official verified catalog with `ripseek lang install <name>`, or install offline from a trusted local catalog/pack with `ripseek lang add <pack-file> --catalog <catalog-file>`. Built-in grammars never require a pack.
 
 ### Automatic AI agent setup (runs after install)
 
@@ -245,23 +250,24 @@ ripseek setup --project
 | Search from a literal subcommand word | `ripseek -a -- "map" .` | `ripseek -a -- map .` |
 | Wrap a Node build with `err` | `ripseek err -- npm.cmd run build` | `ripseek err -- npm run build` |
 | Pass a Windows drive path + range to `read` | `ripseek read "C:\work\app\main.rs:2-4"` | n/a |
-| Add another search root | Run a separate `ripseek` call per root | Run a separate `ripseek` call per root |
+| Add another search root | Pass multiple files/dirs to one call (`ripseek -a "needle" src tests`) | Pass multiple files/dirs to one call (`ripseek -a 'needle' src tests`) |
 
 More details:
 
-- **One `PATH` per search.** Search mode accepts a single directory or file. Search a common parent or invoke `ripseek` once per root.
+- **Multi-path search.** Search mode accepts multiple files and directories in one invocation (mixed freely); `ripseek` walks them with one shared ignore-aware traversal and thread pool. Single-file searches skip the traversal/sort pipeline.
 - **`err` on Windows needs `.cmd` shims.** Commands such as `npm`, `npx`, and `yarn` are batch shims; pass `npm.cmd` (and similar) after `err --`.
 - **`--` before literal words and leading dashes.** Without it, `map`, `read`, `edit`, `err`, `serve`, and the other subcommands are parsed as subcommands.
 - **`read` range parsing is suffix-based.** A Windows drive letter such as `C:\work\file.rs` stays part of the path; only a trailing `:LINE` or `:START-END` is treated as a range.
 
 ## Upgrade ripseek
 
-For a standalone copy installed from GitHub Releases, run `ripseek update`. Use `ripseek update --check` to check the latest stable version without replacing your executable.
+For a standalone copy installed from GitHub Releases, run `ripseek update`. Use `ripseek update --check` to check the latest stable version without replacing your executable, or `--force` to reinstall the same version. Standalone release archives cover Windows x86_64, macOS Apple Silicon, and Linux x86_64; the command refuses package-manager/system locations and never downgrades.
 
 | Installation | Upgrade command |
 | --- | --- |
 | Homebrew | `brew upgrade ripseek` |
 | Scoop | `scoop update ripseek` |
+| WinGet (once accepted upstream) | `winget upgrade VinitShinde.ripseek` |
 | Cargo | `cargo install ripseek --force` |
 
 ## Next steps
