@@ -18,10 +18,11 @@ use crate::search::dedup;
 use crate::search::shape;
 use ignore::{DirEntry, WalkBuilder};
 use serde_json::{json, Map, Value};
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::cmp::Ordering;
+use std::collections::{BTreeSet, BinaryHeap, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io::{self, BufWriter, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use tree_sitter::Parser;
 
 /// Default output token budget for `ripseek pack`.
@@ -315,25 +316,21 @@ struct DiffusionTotals {
     truncated: bool,
 }
 
-struct SourceCache {
-    root: PathBuf,
-    files: HashMap<String, Option<Vec<String>>>,
+struct SourceCache<'a> {
+    root: &'a Path,
+    file: Option<(String, Option<Vec<String>>)>,
 }
 
-impl SourceCache {
-    fn new(root: &Path) -> Self {
-        Self {
-            root: root.to_path_buf(),
-            files: HashMap::new(),
-        }
+impl<'a> SourceCache<'a> {
+    fn new(root: &'a Path) -> Self {
+        Self { root, file: None }
     }
 
     fn body(&mut self, path: &str, start_line: u32, end_line: u32, signature: &str) -> String {
-        if !self.files.contains_key(path) {
-            let loaded = read_source_lines(&self.root, path);
-            self.files.insert(path.to_string(), loaded);
+        if self.file.as_ref().is_none_or(|(cached, _)| cached != path) {
+            self.file = Some((path.to_string(), read_source_lines(self.root, path)));
         }
-        if let Some(Some(lines)) = self.files.get(path) {
+        if let Some((_, Some(lines))) = &self.file {
             return body_from_lines(lines, start_line, end_line, signature);
         }
         signature.to_string()
@@ -353,19 +350,9 @@ fn body_from_lines(lines: &[String], start_line: u32, end_line: u32, signature: 
     signature.to_string()
 }
 
-fn read_source_body(
-    root: &Path,
-    path: &str,
-    start_line: u32,
-    end_line: u32,
-    signature: &str,
-) -> String {
-    read_source_lines(root, path)
-        .map(|lines| body_from_lines(&lines, start_line, end_line, signature))
-        .unwrap_or_else(|| signature.to_string())
-}
-
 fn read_source_lines(root: &Path, path: &str) -> Option<Vec<String>> {
+    #[cfg(test)]
+    perf_tests::record_source_read(path);
     let full_path = root.join(path);
     let metadata = fs::metadata(&full_path).ok()?;
     if !metadata.is_file() || metadata.len() > MAX_SOURCE_FILE_BYTES {
@@ -416,6 +403,8 @@ fn lexical_raw(
     path_tokens: &BTreeSet<String>,
     import_tokens: &BTreeSet<String>,
 ) -> f64 {
+    #[cfg(test)]
+    perf_tests::record_import_lookup(import_tokens);
     if query_tokens.is_empty() {
         return 0.0;
     }
@@ -741,13 +730,15 @@ pub(crate) fn pack_output(
         }
     }
 
+    #[cfg(test)]
+    perf_tests::record_import_sets(&import_tokens);
     let mut lexical_hits: Vec<(u32, f64)> = Vec::new();
     for (idx, symbol) in index.symbols.as_slice().iter().enumerate() {
         let file_id = symbol.file_id.to_native() as usize;
         let Some(path_tokens) = path_tokens.get(file_id) else {
             continue;
         };
-        let import_tokens = import_tokens.get(file_id).cloned().unwrap_or_default();
+        let import_tokens = &import_tokens[file_id];
         let name_tokens = dedup::tokenize(symbol.name.as_str());
         let signature_tokens = dedup::tokenize(symbol.signature.as_str());
         let raw = lexical_raw(
@@ -755,7 +746,7 @@ pub(crate) fn pack_output(
             &name_tokens,
             &signature_tokens,
             path_tokens,
-            &import_tokens,
+            import_tokens,
         );
         if raw > 0.0 {
             lexical_hits.push((u32::try_from(idx).unwrap_or(u32::MAX), raw));
@@ -918,13 +909,17 @@ pub(crate) fn pack_output(
         }
     }
 
+    let mut roles: Vec<_> = roles
+        .into_iter()
+        .filter_map(|(id, role)| Some((id, role, index_graph::symbol_meta(index, id)?)))
+        .collect();
+    // Group both snippet modes by path so one cache entry serves the whole file.
+    roles.sort_unstable_by(|left, right| left.2.path.cmp(&right.2.path));
+
     let mut dropped_boilerplate = 0usize;
     let mut source_cache = SourceCache::new(root);
     let mut candidates: Vec<Candidate> = Vec::new();
-    for (id, role) in roles {
-        let Some(meta) = index_graph::symbol_meta(index, id) else {
-            continue;
-        };
+    for (id, role, meta) in roles {
         let noisy = shape::is_noisy_path(Path::new(&meta.path));
         if shape::is_generated_path(Path::new(&meta.path)) {
             dropped_boilerplate += 1;
@@ -941,8 +936,7 @@ pub(crate) fn pack_output(
             }
             SnippetMode::Signature => {
                 if role.lexical {
-                    let body = read_source_body(
-                        root,
+                    let body = source_cache.body(
                         &meta.path,
                         meta.start_line,
                         meta.end_line,
@@ -1113,6 +1107,165 @@ fn select_and_render(
     output
 }
 
+struct FallbackCandidate {
+    snippet: Candidate,
+    ordinal: usize,
+    density: f64,
+    normalized_lexical: f64,
+}
+
+impl FallbackCandidate {
+    fn raw_order(&self, other: &Self) -> Ordering {
+        let left = &self.snippet;
+        let right = &other.snippet;
+        right
+            .lexical
+            .total_cmp(&left.lexical)
+            .then_with(|| left.path.cmp(&right.path))
+            .then_with(|| left.line.cmp(&right.line))
+            .then_with(|| left.name.cmp(&right.name))
+            .then_with(|| self.ordinal.cmp(&other.ordinal))
+    }
+
+    fn score(&mut self, mode: SnippetMode) -> bool {
+        let candidate = &mut self.snippet;
+        candidate.mode = mode;
+        if mode == SnippetMode::Signature {
+            candidate.content = candidate.signature.clone();
+        }
+        candidate.tokens = dedup::tokenize(&candidate.content);
+        let (density, boilerplate) =
+            density_score(&candidate.content, &candidate.tokens, candidate.noisy);
+        self.density = density;
+        !boilerplate
+    }
+
+    fn normalize(&mut self, max_lexical: f64) {
+        self.normalized_lexical = self.snippet.lexical / max_lexical;
+        self.snippet.relevance =
+            (self.normalized_lexical * 0.9 + self.density * 0.1).clamp(0.0, 1.0);
+    }
+}
+
+impl Ord for FallbackCandidate {
+    fn cmp(&self, other: &Self) -> Ordering {
+        let left = &self.snippet;
+        let right = &other.snippet;
+        right
+            .relevance
+            .total_cmp(&left.relevance)
+            .then_with(|| other.normalized_lexical.total_cmp(&self.normalized_lexical))
+            .then_with(|| left.path.cmp(&right.path))
+            .then_with(|| left.line.cmp(&right.line))
+            .then_with(|| left.name.cmp(&right.name))
+            // The previous stable sort kept raw rank order for equal final keys.
+            .then_with(|| self.raw_order(other))
+    }
+}
+
+impl PartialOrd for FallbackCandidate {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for FallbackCandidate {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+
+impl Eq for FallbackCandidate {}
+
+struct FallbackCandidates {
+    seeds: Vec<FallbackCandidate>,
+    signatures: BinaryHeap<FallbackCandidate>,
+    normalizer: f64,
+    signatures_truncated: bool,
+    dropped_boilerplate: usize,
+}
+
+impl FallbackCandidates {
+    fn new(normalizer: f64) -> Self {
+        Self {
+            seeds: Vec::with_capacity(MAX_DIFFUSION_SEEDS),
+            signatures: BinaryHeap::with_capacity(MAX_CANDIDATES),
+            normalizer,
+            signatures_truncated: false,
+            dropped_boilerplate: 0,
+        }
+    }
+
+    fn max_lexical(&self) -> Option<f64> {
+        self.seeds.first().map(|seed| seed.snippet.lexical)
+    }
+
+    fn push(&mut self, snippet: Candidate, ordinal: usize) {
+        let mut candidate = FallbackCandidate {
+            snippet,
+            ordinal,
+            density: 0.0,
+            normalized_lexical: 0.0,
+        };
+        let rank = self
+            .seeds
+            .partition_point(|seed| seed.raw_order(&candidate).is_lt());
+        if rank < MAX_DIFFUSION_SEEDS {
+            if self.seeds.len() < MAX_DIFFUSION_SEEDS {
+                self.seeds.insert(rank, candidate);
+                return;
+            }
+            let displaced = self.seeds.pop().expect("seed list is full");
+            self.seeds.insert(rank, candidate);
+            candidate = displaced;
+        }
+
+        if !candidate.score(SnippetMode::Signature) {
+            self.dropped_boilerplate += 1;
+            return;
+        }
+        candidate.normalize(self.normalizer);
+        if self.signatures.len() < MAX_CANDIDATES {
+            self.signatures.push(candidate);
+        } else {
+            self.signatures_truncated = true;
+            let mut worst = self.signatures.peek_mut().expect("signature heap is full");
+            if candidate < *worst {
+                *worst = candidate;
+            }
+        }
+    }
+
+    fn finish(self, json_output: bool) -> (Vec<Candidate>, usize) {
+        let max_lexical = self.max_lexical().unwrap_or(1.0);
+        let mut retained = self.signatures.into_vec();
+        let mut dropped = self.dropped_boilerplate;
+        for mut seed in self.seeds {
+            if seed.score(SnippetMode::Full) {
+                retained.push(seed);
+            } else {
+                dropped += 1;
+            }
+        }
+        for candidate in &mut retained {
+            candidate.normalize(max_lexical);
+        }
+        retained.sort_unstable();
+        retained.truncate(MAX_CANDIDATES);
+        let snippets = retained
+            .into_iter()
+            .map(|mut candidate| {
+                candidate.snippet.lexical = candidate.normalized_lexical;
+                candidate.snippet.content_tokens = estimate_tokens(&candidate.snippet.content);
+                candidate.snippet.token_cost =
+                    candidate_block_cost(&candidate.snippet, json_output);
+                candidate.snippet
+            })
+            .collect();
+        (snippets, dropped)
+    }
+}
+
 fn fallback_pack_output(
     root: &Path,
     query: &str,
@@ -1120,6 +1273,37 @@ fn fallback_pack_output(
     max_tokens: usize,
     json_output: bool,
 ) -> Result<String, String> {
+    let mut candidates = FallbackCandidates::new(1.0);
+    let mut generated = scan_fallback_candidates(root, query_tokens, |candidate, ordinal| {
+        candidates.push(candidate, ordinal)
+    });
+    if let Some(max_lexical) = candidates.max_lexical() {
+        // A lower maximum increases the lexical weight relative to density.
+        // Replay the scan at the exact scale if we already discarded signatures.
+        if candidates.signatures_truncated && max_lexical != candidates.normalizer {
+            candidates = FallbackCandidates::new(max_lexical);
+            generated = scan_fallback_candidates(root, query_tokens, |candidate, ordinal| {
+                candidates.push(candidate, ordinal)
+            });
+        }
+    } else {
+        crate::lang::missing_scope(root)?;
+    }
+    let (filtered, boilerplate) = candidates.finish(json_output);
+    Ok(render_fallback_candidates(
+        query,
+        max_tokens,
+        json_output,
+        filtered,
+        generated + boilerplate,
+    ))
+}
+
+fn scan_fallback_candidates(
+    root: &Path,
+    query_tokens: &[String],
+    mut visit: impl FnMut(Candidate, usize),
+) -> usize {
     let mut parser = Parser::new();
     let mut builder = WalkBuilder::new(root);
     builder
@@ -1132,7 +1316,7 @@ fn fallback_pack_output(
         .require_git(false)
         .filter_entry(|entry| !is_hard_skipped_dir(entry));
 
-    let mut candidates = Vec::new();
+    let mut ordinal = 0;
     let mut dropped_boilerplate = 0usize;
     for result in builder.build() {
         let Ok(entry) = result else {
@@ -1187,8 +1371,8 @@ fn fallback_pack_output(
             if raw <= 0.0 {
                 continue;
             }
-            candidates.push(Candidate {
-                id: u32::try_from(candidates.len()).unwrap_or(u32::MAX),
+            let candidate = Candidate {
+                id: u32::try_from(ordinal).unwrap_or(u32::MAX),
                 name: name.to_string(),
                 kind: symbol.kind.to_string(),
                 path: relative_path.clone(),
@@ -1204,59 +1388,21 @@ fn fallback_pack_output(
                 noisy: shape::is_noisy_path(Path::new(&relative_path)),
                 token_cost: 0,
                 content_tokens: 0,
-            });
+            };
+            visit(candidate, ordinal);
+            ordinal += 1;
         }
     }
+    dropped_boilerplate
+}
 
-    if candidates.is_empty() {
-        crate::lang::missing_scope(root)?;
-    }
-    let max_lexical = candidates
-        .iter()
-        .map(|candidate| candidate.lexical)
-        .fold(0.0, f64::max);
-    candidates.sort_by(|left, right| {
-        right
-            .lexical
-            .total_cmp(&left.lexical)
-            .then_with(|| left.path.cmp(&right.path))
-            .then_with(|| left.line.cmp(&right.line))
-            .then_with(|| left.name.cmp(&right.name))
-    });
-
-    let mut filtered = Vec::with_capacity(candidates.len());
-    for (rank, mut candidate) in candidates.into_iter().enumerate() {
-        candidate.lexical /= max_lexical;
-        candidate.mode = if rank < MAX_DIFFUSION_SEEDS {
-            SnippetMode::Full
-        } else {
-            SnippetMode::Signature
-        };
-        if candidate.mode == SnippetMode::Signature {
-            candidate.content = candidate.signature.clone();
-        }
-        candidate.tokens = dedup::tokenize(&candidate.content);
-        let (density, boilerplate) =
-            density_score(&candidate.content, &candidate.tokens, candidate.noisy);
-        if boilerplate {
-            dropped_boilerplate += 1;
-            continue;
-        }
-        candidate.relevance = (candidate.lexical * 0.9 + density * 0.1).clamp(0.0, 1.0);
-        candidate.content_tokens = estimate_tokens(&candidate.content);
-        candidate.token_cost = candidate_block_cost(&candidate, json_output);
-        filtered.push(candidate);
-    }
-    filtered.sort_by(|left, right| {
-        right
-            .relevance
-            .total_cmp(&left.relevance)
-            .then_with(|| right.lexical.total_cmp(&left.lexical))
-            .then_with(|| left.path.cmp(&right.path))
-            .then_with(|| left.line.cmp(&right.line))
-            .then_with(|| left.name.cmp(&right.name))
-    });
-    filtered.truncate(MAX_CANDIDATES);
+fn render_fallback_candidates(
+    query: &str,
+    max_tokens: usize,
+    json_output: bool,
+    filtered: Vec<Candidate>,
+    dropped_boilerplate: usize,
+) -> String {
     let (pair, duplicate_pairs) = build_fallback_pair_matrix(&filtered);
     let lexical_seeds = filtered
         .iter()
@@ -1285,14 +1431,7 @@ fn fallback_pack_output(
         .map(|candidate| candidate.token_cost)
         .collect();
     let problem = QuboProblem { unary, pair, costs };
-    Ok(select_and_render(
-        query,
-        max_tokens,
-        json_output,
-        filtered,
-        problem,
-        stats,
-    ))
+    select_and_render(query, max_tokens, json_output, filtered, problem, stats)
 }
 
 fn read_fallback_source(path: &Path) -> Option<String> {
@@ -1343,6 +1482,7 @@ fn build_fallback_pair_matrix(candidates: &[Candidate]) -> (Vec<Vec<f64>>, usize
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     fn temp_root(label: &str) -> PathBuf {
@@ -1476,3 +1616,7 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 }
+
+#[cfg(test)]
+#[path = "pack/perf_tests.rs"]
+mod perf_tests;
