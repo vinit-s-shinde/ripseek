@@ -161,12 +161,8 @@ impl FreshIndex {
         let scope_file = match scope_file_canonical {
             Some(canonical_file) => {
                 let rel = relative_forward_slash(&index_root, &canonical_file)?;
-                if Self::lookup_file_id(archived, unordered_file_ids.as_ref(), &rel).is_none() {
-                    // An explicit file that is not part of the index (for
-                    // example an ignored or oversized file) must use the disk
-                    // path rather than widening the scope to its parent.
-                    return None;
-                }
+                // An explicit file outside the index must use the disk path.
+                Self::lookup_file_id(archived, unordered_file_ids.as_ref(), &rel)?;
                 Some(rel)
             }
             None => None,
