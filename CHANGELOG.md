@@ -3,6 +3,26 @@
 All notable changes to ripseek are documented here. Releases are generated from
 Conventional Commits.
 
+## v1.4.0
+
+### Features
+
+- Report actionable CLI and MCP failures: Clap parse errors, invalid regexes, missing paths, unknown symbols, ambiguous impacts, and missing/stale/corrupt indexes include recovery hints; MCP tool errors carry `_meta["ripseek/recovery"]` with category, parameter, suggestions, and `next_call` guidance where applicable.
+- Add opt-in empty-search diagnostics: CLI `--explain-no-match` (with `--json` or `--agent`) emits a `search_no_match` record with scope, mode, pattern mode, case sensitivity, filters, and files scanned; MCP `search` adds `explain_no_match` returning the record as a text block and in `structuredContent`.
+
+### Fixes and performance
+
+- Improve project maps: text-mode `map` prints a sorted project file tree under `Project files:` followed by a `Code structure:` header before the AST outline, with recognized-language and unsupported text/config handling preserved and `--max-lines` limiting outline entries only.
+- Improve cached LOC snapshots: `--loc-cached` with a missing snapshot live-scans and seeds `.ripseek/loc-v1.json` for subsequent calls; an existing invalid snapshot warns, live-scans, and is not rewritten. Ordinary index builds still leave snapshots untouched.
+- Upgrade the index schema to version `2` with sorted symbol-name postings for exact-name lookup, reuse unchanged archives and sidecars when all file metadata matches, streamline graph/impact/symbol lookups, and validate MCP freshness directly against sorted archive tables without rebuilding per-file path maps.
+- Parallelize uncapped sorted searches across workers, stream CLI output per file through bounded batches rendered on the main thread without a dedicated output thread, and keep single-worker selection for finite-capped sorted searches.
+- Share per-file scanning and source reuse in `pack`, and bound zero-index fallback seeds and signature candidates while preserving deterministic ranking.
+
+### Documentation and maintenance
+
+- Document recovery hints, opt-in empty-search records, project trees, cached LOC seeding, schema v2 archive reuse, sorted-search streaming, and bounded `pack` fallback across the README, command and architecture docs, and AI metadata.
+- Simplify indexed file-scope validation.
+
 ## v1.3.0
 
 ### Features

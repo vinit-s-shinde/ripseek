@@ -54,7 +54,7 @@ The ten built-in languages include Bash (`.sh`, `.bash`) and TypeScript with TSX
 
 These are structural outlines. The smoke suite checks one declaration per grammar. Embedded languages in Vue or Astro and framework-specific semantics have limited coverage. Normal search, read, diff, blame, and report work without any packs.
 
-An explicit AST request for a missing parser returns a command such as `ripseek lang install cpp`. MCP returns a tool error. Install from a trusted terminal and retry in the same server. Mixed directory scans keep working on available languages. Text edits to Markdown, JSON, TOML, and Astro can proceed with a warning when syntax checking is unavailable. Run `ripseek index` after installing, updating, or removing packs to refresh the graph: `index.meta` records each file's parser-pack digest, so cached files whose parser changed are re-extracted instead of reusing stale spans.
+An explicit AST request for a missing parser returns a command such as `ripseek lang install cpp`. MCP returns a tool error. Install from a trusted terminal and retry in the same server. Mixed directory scans keep working on available languages. Text edits to Markdown, JSON, TOML, and Astro can proceed with a warning when syntax checking is unavailable. Run `ripseek index` after installing, updating, or removing packs to refresh the graph: `index.meta` records each file's parser-pack digest, so cached files whose parser changed are re-extracted instead of reusing stale spans, while unchanged files are reused by metadata and content hash.
 
 ### Offline installation and trust
 
@@ -142,11 +142,11 @@ ripseek -a -t cpp "int main" .
 
 Files with these extensions are parsed in parallel, one reused parser per worker. Installed optional packs (23 available) add their registered extensions through lazy-loaded native parsers; see [Optional grammar packs](#optional-grammar-packs). A supported file with no declarations is still reported with `supported: true` and an empty `symbols` array (text output: `(0 symbols)`).
 
-Existing binary indexes use the same format. Run `ripseek index` to discover newly supported source files, re-extract files whose recorded grammar-pack digest changed, and reuse existing file stubs for unchanged files.
+Existing binary indexes use the same schema-v2 format with sorted name postings. Run `ripseek index` to discover newly supported source files; files whose recorded grammar-pack digest changed are re-extracted, while unchanged files are reused by recorded language, grammar digest, size, nonzero mtime, and content hash (the archive and best-effort `index.stamp`/`index.meta` sidecars are left untouched when every file matches the strict unchanged fast path).
 
 ### Recognized text/config files
 
-When no installed optional grammar pack handles the extension, `map` also reports `.toml`, `.json`, `.md`, and `.astro` files as recognized text/config files with `"supported": false`, an empty `symbols` array, and a line count. They are not parsed by tree-sitter until the corresponding pack (`toml`, `json`, `markdown`, `astro`) is installed. Any other extension without a matching pack is omitted from the map entirely.
+`map` resolves extensions through built-in languages first (`LanguageId::from_path`), then installed optional grammar packs, and only then classifies unmatched `.toml`, `.json`, `.md`, and `.astro` files as recognized text/config files with `"supported": false`, an empty `symbols` array, and a line count. They are not parsed by tree-sitter until the corresponding pack (`toml`, `json`, `markdown`, `astro`) is installed. Any other extension without a matching pack is omitted from the map entirely.
 
 ## Symbol kinds and extraction rules
 
@@ -210,10 +210,13 @@ src/config.rs (4 symbols)
 ## Traversal, skips, and limits
 
 - **Ignore rules:** `.gitignore`, `.ignore`, global git excludes, parent ignore files, and hidden-file skips are enabled by default (`require_git(false)`, so mapping works outside a git repository too).
-- **Hard-skipped directories:** `.git`, `target`, `node_modules`, `build`, and `.gradle` are always skipped below the walk root, case-insensitively, even if custom ignore rules would include them. Hidden files/directories are skipped by default as well.
+- **Hard-skipped directories:** `.git`, `target`, `node_modules`, `build`, `.gradle`, `.ripseek`, `dist`, `.next`, `venv`, `.venv`, `__pycache__`, and `vendor` are always skipped below the walk root, case-insensitively, even if custom ignore rules would include them (never the root itself). The same list is shared by `index` builds, `sym`, and `pack`'s disk fallback; LOC scans filter only `.git` and `.ripseek`. Hidden files/directories are skipped by default as well.
 - **Skipped files:** NUL-containing binaries, invalid UTF-8 files, files larger than `--max-filesize` (default `2M`; checked before reading and rechecked while reading), and unsupported extensions are skipped.
-- **Prioritization:** files sort by symbol count descending, then modification time descending, then display path ascending. Files with zero symbols (including text/config files) naturally sort after source files.
-- **`--max-lines` (default `300`):** in text mode counts rendered lines including each file header and each symbol line; in JSON mode counts file objects.
+- **Prioritization:** outline entries sort by symbol count descending, then modification time descending, then display path ascending. Files with zero symbols (including text/config files) naturally sort after source files. The text-mode project tree is separate and sorts directories before files, alphabetically at each level.
+- **Text-mode project tree:** for a non-empty directory root, text output prints `Project files:` with a sorted tree, a blank line, and `Code structure:` before the outline. JSON output, direct single-file roots, and empty roots stay outline-only (no tree or heading).
+- **`--max-lines` (default `300`):** in text mode counts only rendered outline lines — each file header, each symbol line, and each `  ... (+M more)` omission marker — excluding the project tree and `Code structure:` heading; `--max-lines 0` prints the tree/heading for a non-empty directory root but zero outline lines (and emits zero JSON objects). In JSON mode it caps file objects.
+- **`--max-per-file` (default `0` = unlimited):** caps symbols emitted per file in directory roots; text appends `  ... (+M more)` when budget remains, and JSON adds `symbols_omitted`/`symbols_total`. Direct single-file roots ignore it.
+- **Fresh-index reuse:** when `--max-filesize` is at or below the 2 MiB indexed-file cap, `map` opportunistically opens a validated fresh `.ripseek/index.bin` (or the MCP warm mapping). Files whose recorded grammar-pack digest, size, nonzero mtime, content hash, and path metadata still match reuse stored outlines; changed, unindexed, or unsupported files parse from disk, and missing/stale/corrupt/out-of-scope indexes silently fall back to disk. `map` never creates, rewrites, or repairs `.ripseek/` state.
 - **Symlinks:** `map` does not follow symlinks (no `--follow` flag).
 
 ### Using `map` with `ripseek map`

@@ -72,6 +72,7 @@ ripseek -a --max-tokens 2000 'unwrap()' src
 | Context lines around matches | `ripseek -a -F -C 2 "run()" src` |
 | Include hidden/ignored paths | `ripseek -a --hidden --no-ignore "secret" .` |
 | Deterministic ordering | `ripseek -a --sort -t rust "use std" .` |
+| Explain a zero-match agent search | `ripseek -a --explain-no-match -F "TODO" src` |
 | JSONL for tooling | `ripseek --json -F "needle" src` |
 | Stderr scan counters | `ripseek --stats --json -F "needle" .` |
 
@@ -90,23 +91,23 @@ ripseek -a --max-tokens 2000 'unwrap()' src
 | `--loc` | off | — | `--stats` | Requires `-c`. Report live physical line counts by extension for the selected files. The pattern is ignored. |
 | `--files-without-match` | off | — | `-f`, `-l`, `-c` | Print paths of files that contain no match. |
 | `-a, --agent` | off | — | — | Compact `path:line:trimmed_text` output; default cap 100; lines over 200 chars become match-centered `...` snippets. |
-| `--max-tokens <N>` | none | — | — | Approximate token budget (~4 chars/token). Stops workers when reached; suppresses the human footer. |
+| `--max-tokens <N>` | none | — | — | Approximate token budget (~4 chars/token). Stops streaming workers when reached and suppresses the human footer; records are never split. `0` suppresses all records. |
 | `--outline` | off | — | `-f` | Show only line-leading symbol definitions. Pattern optional. |
 | `-m, --max-results <N>` | unlimited (100 with `-a`) | — | — | Global result cap. `0` returns nothing. |
 | `--max-count <N>` | none | — | — | Per-file cap on matching lines. `0` suppresses content/count hits. |
-| `-j, --threads <N>` | logical CPUs | — | — | Worker-thread count (positive integer, `>= 1`). Ignored by `--sort`. |
+| `-j, --threads <N>` | logical CPUs | — | — | Worker-thread count (positive integer, `>= 1`). `--sort` forces one worker for finite caps, symlink roots/`--follow`, and overlapping normalized root spellings; otherwise honored. |
 | `-F, --fixed-strings` | off | — | — | Treat the pattern as a literal string instead of a regex. |
 | `-i, --ignore-case` | off | — | `-s, --case-sensitive` | Force case-insensitive matching. |
 | `-s, --case-sensitive` | off | — | `-i, --ignore-case` | Force case-sensitive matching, disabling smart-case. |
 | `-C, --context <N>` | `0` | — | — | Show `N` lines before and after each match (content mode). |
 | `--json` | off | — | — | Emit newline-delimited JSON records; suppresses the human footer. |
-| `--explain-no-match` | off | `--json` or `--agent` | `--loc` | Emit a zero-result record with the scope, search mode, and filters. |
+| `--explain-no-match` | off | `--json` or `--agent` | `--loc` | Emit a `search_no_match` record with scope, mode, pattern mode, case sensitivity, filters, and files scanned when zero matches are found. |
 | `--max-filesize <SIZE>` | none | `--max-file-size` | — | Skip files larger than `SIZE`. Size grammar: `B`/`K`/`M`/`G` (binary units; also `KB`/`KiB`/`MB`/`MiB`/`GB`/`GiB`). |
 | `-g, --glob <GLOB>` | none | — | — | Gitignore-style include/exclude glob; prefix with `!` to exclude. Repeatable. |
 | `--hidden` | off | — | — | Include hidden files and directories. |
 | `--no-ignore` | off | — | — | Do not respect `.ignore`, `.gitignore`, global git excludes, or parent ignore files. |
 | `--follow` | off | — | — | Follow symbolic links during traversal. |
-| `--sort` | off | — | — | Sort results by path and line. A finite result cap uses a single worker. |
+| `--sort` | off | — | — | Sort by path and line. Finite caps (including `-a`'s default 100), `--follow`, symlink roots, and overlapping normalized roots use a single worker; uncapped sorted searches collect in parallel and then sort. |
 | `--shape` | off | — | `-f`, `-l`, `-c`, `--files-without-match` | Attach enclosing symbol details and group noisy test/generated matches. |
 | `--dedup` | off | — | `-f`, `-l`, `-c`, `--files-without-match` | Collapse near-duplicate matches into one canonical hit plus similar locations. |
 | `--stats` | off | — | — | Print five scan-statistic lines to stderr. |
@@ -216,7 +217,14 @@ Smart-case is the default for regex and fixed-string searches:
 
 ## `--max-tokens` budget formula
 
-Each rendered record is estimated as `ceil((characters + 1) / 4)` tokens, including the trailing newline. A record is written only if it fits completely; records are never split, so JSONL stays valid. Once the budget is reached, workers are told to stop and remaining files are abandoned (except under `--sort`, where scanning already finished). The human timing footer is suppressed whenever `--max-tokens` is set.
+Each rendered record is estimated as `ceil((characters + 1) / 4)` tokens, including the trailing newline. A record is written only if it fits completely; records are never split, so JSONL stays valid. Once the budget is reached, streaming workers are told to stop and remaining files are abandoned; modes that collect hits before rendering (`--sort`, `--shape`, `--dedup`) enforce the same hard cap on final output after collecting. The human timing footer is suppressed whenever `--max-tokens` is set (including `--max-tokens 0`, which emits no records).
+
+## Parallel traversal, sorting, and streaming
+
+- Workers scan files and publish complete per-file hit batches over a bounded `mpsc::sync_channel` whose capacity is the worker count clamped to `1..=8`. The main thread consumes batches and renders ordinary CLI output as they arrive (there is no dedicated output thread); a full channel applies backpressure so buffered files stay bounded.
+- On a token-budget stop or write failure, the renderer is marked stopped and the receiver is dropped so workers blocked on `send` wake and finish promptly.
+- `--sort` forces a single-worker sequential walk when any result cap is finite (including `-a`'s default 100), when `--follow` is set, when any root is a symlink, or when overlapping roots can produce differently spelled paths that compare equal. That preserves capped hit selection and stable path/line ordering.
+- Otherwise, uncapped parallel sorted searches still use multiple workers: they collect hits, sort by path then 1-based line, and render afterward. `-a --sort` therefore uses one worker unless the agent default cap is raised to an unbounded value.
 
 ## `--stats` format (stderr)
 
@@ -249,14 +257,31 @@ Counters reflect work actually performed. Early exits (`-l`, `--files-without-ma
 | `group_summary` | `group`, `hits`, `files`, `type` | `"test_or_generated"`, number, number, `"group_summary"` | Content searches with `--shape` when test/mock/generated hits exist |
 | `file` | `path`, `type` | string, `"file"` | `-f`, `-l`, `--files-without-match` |
 | `count` | `path`, `count`, `type` | string, number, `"count"` | `-c` |
+| `search_no_match` | `type`, `results`, `scope`, `mode`, `pattern_mode`, `case_insensitive`, `filters`, `files_scanned` | `"search_no_match"`, `0`, `{base, paths}`, mode string, `"literal"`/`"regex"`, boolean, filter object, number | `--explain-no-match` (CLI) or `explain_no_match: true` (MCP) when a search finds zero matches |
 
-When `--shape` or `--dedup` is set, `match` records also gain `group`, optional `symbol`, optional `similar_count`/`similar`, and optional `low_signal: true`. `path` uses the platform's display spelling (`src/main.rs` or `src\main.rs`). `text` strips the newline and a CRLF carriage return; `line` is 1-based.
+When `--shape` or `--dedup` is set, `match` records also gain `group`, optional `symbol`, optional `similar_count`/`similar`, and optional `low_signal: true`. `path` uses the platform's display spelling (`src/main.rs` or `src\main.rs`). `text` strips the newline and a CRLF carriage return; `line` is 1-based. `--explain-no-match` emits `search_no_match` only when the search found zero matches; a search with matches emits no diagnostic record. If inspectable roots pass up front but a scan entry cannot be read, the command fails instead of reporting a misleading zero-match result.
+
+## `--explain-no-match` diagnostics
+
+`--explain-no-match` is opt-in and requires `--json` or `--agent`; it conflicts with `--loc`. It makes empty results self-explanatory by recording what was searched and which filters were active:
+
+- `results` is always `0`.
+- `scope.base` is the current working directory and `scope.paths` lists the search roots (or the default `.` root).
+- `mode` is `content`, `file_names`, `files_with_matches`, `files_without_match`, or `count`.
+- `pattern_mode` is `literal` (`-F`) or `regex`; `case_insensitive` records the resolved smart-case/explicit setting.
+- `filters` records `ext`, `types`, `globs`, `max_filesize`, `hidden`, `no_ignore`, `follow`, and `outline`.
+- `files_scanned` is the scan counter after filters.
+
+In CLI JSON mode the record is an ordinary JSONL object; in agent text mode it is prefixed `search_no_match\t` before the JSON object so it remains distinguishable from search hits. No record is emitted when the effective result cap is `0` (`--max-results 0`) or when `--max-count 0` suppresses content/count hits; those are deliberate empty requests. The record goes through the same budgeted writer as other output, so `--max-tokens 0` or a budget too small for the record omits it. Because it is a search record, it goes to stdout while warnings and `--stats` stay on stderr.
+
+With diagnostics enabled, roots are validated before scanning: a missing path fails with `failed to inspect search path '<path>': <error>`, and a traversal that could not read one or more entries fails with `search could not read one or more entries` rather than emitting `search_no_match`. The MCP `search` tool exposes the same option as `explain_no_match` (requires no `json: true`) and returns the JSON record in an additional text content block plus `structuredContent`.
 
 ## Warnings, error cases & exit codes
 
-- Exit `0`: search completed, including zero matches. No matches is not an error — inspect stdout or JSONL records.
-- Exit `2`: CLI/validation error (bad flags, threads, size, type, glob, regex), missing path or file. Failed batches leave everything untouched.
+- Exit `0`: search completed, including zero matches. No matches is not an error — inspect stdout or JSONL records (or request `--explain-no-match` for an explicit zero-result record).
+- Exit `2`: CLI/validation error (bad flags, threads, size, type, glob, regex), missing path or file, `--explain-no-match` without `--json`/`--agent` or with `--loc`, or a failed scan when diagnostics requested. Failed batches leave everything untouched.
 - `--shape`/`--dedup` combined with `-f`/`-l`/`-c`/`--files-without-match` exit `2`. `--outline` combined with `-f` exits `2`. `-i` combined with `-s` exits `2`.
+- CLI failures with actionable recovery print a `Hint:` line where a suggestion exists; search invalid-regex hints mention both fixing the regex and `-F`, and missing search paths name the invalid `paths` argument.
 
 ## When to use this vs...
 
@@ -270,7 +295,7 @@ When `--shape` or `--dedup` is set, `match` records also gain `group`, optional 
 | Densest context slice under a token budget | `pack --query` | Uses a fresh index when present, otherwise disk AST/path scoring; see <a href="/docs/commands/">index, impact & pack</a>. |
 
 
-`search` and `--outline`/`--shape`/`--dedup` are exposed over MCP as the `search` tool. `err`, `setup`, `test`, `lang`, and `update` are CLI-only and not exposed over MCP, and the MCP `impact` tool is symbol-only (`impact --changed` is CLI-only).
+`search` (including `--outline`, `--shape`, `--dedup`, and `explain_no_match`) is exposed over MCP as the `search` tool. `err`, `setup`, `test`, `lang`, and `update` are CLI-only and not exposed over MCP, and the MCP `impact` tool is symbol-only (`impact --changed` is CLI-only).
 
 ## Related pages
 

@@ -102,7 +102,7 @@ ripseek --json -F "API_KEY" dist
 ripseek -a --hidden --no-ignore "needle" .
 ```
 
-`--hidden` includes dot entries; `--no-ignore` disables `.ignore`, `.gitignore`, global git excludes, and parent ignore files. Combined overrides can surface secrets or dependency trees, so scope them deliberately. `map` always skips `.git`, `target`, `node_modules`, `build`, and `.gradle` below the root.
+`--hidden` includes dot entries; `--no-ignore` disables `.ignore`, `.gitignore`, global git excludes, and parent ignore files. Combined overrides can surface secrets or dependency trees, so scope them deliberately. `map`, `index` builds, `sym`, and `pack`'s disk fallback always hard-skip `.git`, `target`, `node_modules`, `build`, `.gradle`, `.ripseek`, `dist`, `.next`, `venv`, `.venv`, `__pycache__`, and `vendor` below the walk root, case-insensitively, even under `--no-ignore`; never the root itself. LOC scans filter only `.git` and `.ripseek`.
 
 ## Bound output for an agent
 
@@ -120,7 +120,7 @@ ripseek -a --sort -t rust "use std" .
 ripseek --json --stats -F "needle" .
 ```
 
-`-a` trims whitespace, suppresses the human footer, caps results at 100 by default, and shortens display lines longer than 200 characters. `--max-tokens` counts complete rendered records with an estimate of about four characters per token and tells workers to stop when the budget is reached. Under `--sort`, results are collected before rendering, so the budget cannot stop the scan early.
+`-a` trims whitespace, suppresses the human footer, caps results at 100 by default, and shortens display lines longer than 200 characters. `--max-tokens` counts complete rendered records with an estimate of about four characters per token; in streaming modes workers receive a stop signal when the budget is reached. Collecting modes (`--sort`, `--shape`, `--dedup`) complete the scan before rendering, so the budget truncates output but cannot stop the scan early. Add `--explain-no-match` with `--json` or `--agent` to get one `search_no_match` record after a completed zero-result scan (it passes through the same token budget and is suppressed by `--max-results 0`/`--max-count 0`).
 
 ## Read slices, windows, and delta sessions
 

@@ -26,9 +26,9 @@ ripseek map [PATH] [--max-lines N] [--max-filesize SIZE] [--max-per-file N] [--j
 | Flag | Default | Aliases | Description |
 | --- | --- | --- | --- |
 | `[PATH]` | `.` | — | Directory or file to map. Missing paths exit `2`. |
-| `--max-lines <N>` | `300` | — | Limit output. Text mode counts header + symbol lines; JSON mode counts file objects. |
+| `--max-lines <N>` | `300` | — | Limit the outline. Text mode counts file header lines, symbol lines, and `... (+M more)` lines, but not the project tree or its `Project files:` / `Code structure:` headers; JSON mode counts file objects. `0` still prints the tree and headers in text mode for a non-empty directory root, while JSON emits zero objects. |
 | `--max-filesize <SIZE>` | `2M` | `--max-file-size` | Skip files larger than `SIZE`. Same size grammar as `search`. |
-| `--max-per-file <N>` | `0` (unlimited) | `--max-symbols-per-file` | Cap symbols emitted per file in directory mode so one large file cannot crowd out the rest. Text prints `... (+M more)` and JSON adds `symbols_total` / `symbols_omitted` when truncated; single-file maps stay unlimited. |
+| `--max-per-file <N>` | `0` (unlimited) | `--max-symbols-per-file` | Cap symbols emitted per file in directory mode so one large file cannot crowd out the rest. Text prints `... (+M more)` and JSON adds `symbols_total` / `symbols_omitted` when truncated. Single-file roots ignore this flag and stay unlimited. |
 | `--json` | off | — | Emit one JSON object per file with a `symbols` array (JSONL). |
 
 
@@ -75,16 +75,24 @@ ripseek map . --max-filesize 512K
 
 ### Recognized files and symbol kinds
 
-- **Parsed languages:** `.rs`, `.java`, `.py`, `.pyi`, `.ts`, `.mts`, `.cts`, `.tsx`, `.js`, `.jsx`, `.mjs`, `.cjs` (case-insensitive).
-- **Text/config files reported without symbols:** `.toml`, `.json`, `.md`, `.astro` (`"supported": false`).
+- **Parsed languages:** `.rs`, `.java`, `.py`, `.pyi`, `.ts`, `.mts`, `.cts`, `.tsx`, `.js`, `.jsx`, `.mjs`, `.cjs` (case-insensitive), plus optional grammar-pack extensions when the pack is installed.
+- **Text/config files reported without symbols:** `.toml`, `.json`, `.md`, `.astro` (`"supported": false`) unless an installed optional grammar pack parses them.
 - **Other extensions:** omitted. Binary files (NUL bytes), invalid UTF-8 files, and files over `--max-filesize` are skipped.
-- **Always-skipped directories:** `.git`, `target`, `node_modules`, `build`, `.gradle` (case-insensitive, below the walk root, even with custom ignore rules). Hidden entries follow `ignore` defaults.
+- **Always-skipped directories:** `.git`, `target`, `node_modules`, `build`, `.gradle`, `.ripseek`, `dist`, `.next`, `venv`, `.venv`, `__pycache__`, `vendor` (case-insensitive directories below the walk root, even with custom ignore rules). Hidden entries follow `ignore` defaults.
 - **Symbol kinds:** `import`, `class`, `interface`, `struct`, `enum`, `trait`, `impl`, `function`, `method`. Function/method bodies are stripped; signatures collapse whitespace to a single line and remove a trailing `{`, `;`, or `:`. JS/TS `export` declarations keep their `export` prefix and line; re-exports count as imports. Java records report as `class`.
 - **Prioritization:** files sort by symbol count descending, then modification time descending, then display path ascending.
 
 ### Text output
 
+For a non-empty directory root, text mode first prints a sorted project tree of the mapped entries (directories before files at each level), followed by a blank line, the `Code structure:` header, and the prioritized outline:
+
 ```text
+Project files:
+├── src/
+│   └── lib.rs
+└── Cargo.toml
+
+Code structure:
 src/lib.rs (12 symbols)
   4 | use std::fs;
   18 | pub struct Config
@@ -92,11 +100,11 @@ src/lib.rs (12 symbols)
 Cargo.toml (42 lines)
 ```
 
-Supported files print `path (N symbols)` followed by `  LINE | SIGNATURE` lines. Text/config files print `path (N lines)`.
+Supported files print `path (N symbols)` followed by `  LINE | SIGNATURE` lines. Text/config files print `path (N lines)`. JSON output, a single-file root, and an empty directory root skip the tree and `Code structure:` header and stay outline-only. The tree and headers are not counted against `--max-lines`; a text map with `--max-lines 0` still prints them for a non-empty directory root but prints no outline entries.
 
 ### Map JSONL schema (`--json`)
 
-Each line is one file object; output is capped at `--max-lines` file objects.
+Each line is one file object; output is capped at `--max-lines` file objects (`0` emits zero objects). JSON mode never prints the text project tree or `Code structure:` header.
 
 | Field | Type | Description |
 | --- | --- | --- |
@@ -115,8 +123,8 @@ Each line is one file object; output is capped at `--max-lines` file objects.
 - `symbols[].kind` is one of `import`, `class`, `interface`, `struct`, `enum`, `trait`, `impl`, `function`, `method`.
 - `symbols[].name` is omitted when the grammar does not expose a name (for example `import` and `impl`), rather than emitted as `null`.
 - Files are prioritized by symbol count descending, then modification time descending, then path ascending before truncation.
-- When a fresh `.ripseek/index.bin` exists, `map` reuses it automatically (including the shared MCP warm cache) and silently falls back to tree-sitter disk parsing when missing, stale, or corrupt.
-- When `--max-per-file` truncates a file, text output appends `... (+M more)` and JSON adds `symbols_total` and `symbols_omitted`.
+- When a fresh, validated `.ripseek/index.bin` exists, `map` reuses it automatically (including the shared MCP warm cache) and silently falls back to tree-sitter disk parsing when missing, stale, or corrupt. An index is never created implicitly.
+- When `--max-per-file` truncates a file in directory mode, text output appends `  ... (+M more)` and JSON adds `symbols_total` and `symbols_omitted`. Single-file roots ignore `--max-per-file`.
 - Text/config files are reported with `"supported": false` and only a path/line count. Other extensions are omitted entirely.
 
 ## `ripseek sym <NAME> [PATH]`
@@ -135,7 +143,9 @@ ripseek sym <NAME> [PATH] [--json] [--signature-only]
 | `--signature-only` | off | — | Print only the declaration signature, without the body. |
 
 
-Looks up exact symbol definitions across supported tree-sitter languages (Rust, Java, Python, TypeScript/TSX, JavaScript/JSX, Go, C, Bash, Ruby, and PHP) using ignore-aware traversal (or directly from a fresh `.ripseek/index.bin` when present, silently falling back to disk when missing, stale, or corrupt). `.git`, `target`, `node_modules`, `build`, and `.gradle` are hard-skipped; 2 MiB file cap. Zero matches exit `0` with empty output.
+Looks up exact symbol definitions across supported tree-sitter languages (Rust, Java, Python, TypeScript/TSX, JavaScript/JSX, Go, C, Bash, Ruby, and PHP, plus installed optional grammar packs) using ignore-aware traversal (or directly from a fresh validated `.ripseek/index.bin` when present, silently falling back to disk when missing, stale, or corrupt). `.git`, `target`, `node_modules`, `build`, `.gradle`, `.ripseek`, `dist`, `.next`, `venv`, `.venv`, `__pycache__`, and `vendor` are hard-skipped below the search root; files are capped at 2 MiB.
+
+With a fresh index, exact lookups use sorted symbol-name postings. A miss can report up to three deterministic close non-`impl` names defined within the requested scope: text mode prints ``symbol '<name>' not found. Did you mean: `<candidate>`, ...?``, JSON mode emits a `symbol_not_found` record, and both exit `0`. A miss without suggestions (including a disk-only search with no fresh index) prints nothing and still exits `0`; empty names or missing paths exit `2`.
 
 ### Examples
 
@@ -162,6 +172,9 @@ ripseek sym search src --json --signature-only
 | `start_line` | number | 1-indexed inclusive line span start. |
 | `end_line` | number | 1-indexed inclusive line span end. |
 | `body` | string (optional) | Full symbol body; omitted when `--signature-only` is passed. |
+| `type: "symbol_not_found"` | `name`, `suggestions` | Fresh-index miss with close candidates; emitted instead of symbol records, exit `0`. `suggestions` is an array of up to three names. |
+
+In human mode a miss with suggestions prints ``symbol '<name>' not found. Did you mean: `<candidate>`?``; with multiple names and a miss, subsequent output is separated by a blank line.
 
 ## Eleven built-in tree-sitter grammar variants
 
@@ -208,12 +221,14 @@ Files with these built-in extensions are parsed in parallel, one reused parser p
 
 - `map` does not follow symlinks (no `--follow` flag).
 - Binary files (NUL bytes), invalid UTF-8 files, and files larger than `--max-filesize` (default `2M`) are skipped.
-- Hidden entries and ignored paths follow `ignore` defaults; `.git`, `target`, `node_modules`, `build`, `.gradle` are always skipped below the walk root.
+- Hidden entries and ignored paths follow `ignore` defaults; directories named `.git`, `target`, `node_modules`, `build`, `.gradle`, `.ripseek`, `dist`, `.next`, `venv`, `.venv`, `__pycache__`, or `vendor` are always skipped below the walk root, case-insensitively. The walk root itself is not subject to the hard-skip filter.
 
 ## Warnings, error cases & exit codes
 
-- Exit `0`: map completed (including zero symbols).
-- Exit `2`: missing path, or `--max-filesize`/other invalid value.
+- Exit `0`: map completed (including zero symbols). A non-empty directory root with `--max-lines 0` still prints its tree and headers; JSON emits zero objects.
+- Exit `0`: `sym` completed, including zero matches (empty output) and fresh-index suggestions via `symbol_not_found`.
+- Exit `2`: missing path, empty `sym` symbol name, or invalid `--max-filesize`/`--max-lines`/`--max-per-file` value. CLI `map` and `sym` missing-path errors append `Hint: Supply an existing file or directory for PATH.` (or `for --path.` for `sym`).
+- Over MCP, `map` and `sym` path values must resolve inside the workspace. Missing or invalid paths return a tool error with `_meta["ripseek/recovery"]` (`invalid_path`, parameter `path`); `sym` empty names return `invalid_argument` (`name`), a no-match miss with no suggestions returns `symbol_not_found` (`name`), and a fresh-index near-name miss succeeds with the hints plus recovery metadata suggesting ``Set name to `<candidate>`.``.
 
 ## When to use this vs...
 

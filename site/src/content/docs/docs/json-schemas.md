@@ -15,7 +15,7 @@ Rules that apply across all commands:
 
 ## Search JSONL (`ripseek --json`)
 
-Each stdout line is one of five record types:
+Each stdout line is one of six record types:
 
 | `type` | Fields | Field types | Emitted by |
 | --- | --- | --- | --- |
@@ -24,12 +24,14 @@ Each stdout line is one of five record types:
 | `group_summary` | `group`, `hits`, `files`, `type` | `"test_or_generated"`, number, number, `"group_summary"` | Content searches with `--shape` when test/mock/generated hits exist |
 | `file` | `path`, `type` | string, `"file"` | `-f` (file-name search), `-l` (files-with-matches), `--files-without-match` |
 | `count` | `path`, `count`, `type` | string, number, `"count"` | `-c` (matching lines per file) |
+| `search_no_match` | `results`, `scope`, `mode`, `pattern_mode`, `case_insensitive`, `filters`, `files_scanned`, `type` | `0`, `{base, paths}`, mode string, `"literal"`/`"regex"`, boolean, filter object, number, `"search_no_match"` | `--explain-no-match` (requires `--json` or `--agent`; conflicts with `--loc`) on a completed zero-match search |
 
 ```json
 {"path":"src/main.rs","line":3,"text":"fn main() {","type":"match"}
 {"path":"src/main.rs","line":4,"text":"    let cli = ripseek::Cli::parse();","type":"context"}
 {"path":"src/main.rs","type":"file"}
 {"path":"src/main.rs","count":1,"type":"count"}
+{"type":"search_no_match","results":0,"scope":{"base":"/work/repo","paths":["src"]},"mode":"content","pattern_mode":"literal","case_insensitive":false,"filters":{"ext":"rs","types":[],"globs":[],"max_filesize":null,"hidden":false,"no_ignore":false,"follow":false,"outline":false},"files_scanned":12}
 ```
 
 When `--shape` or `--dedup` is passed:
@@ -38,12 +40,25 @@ When `--shape` or `--dedup` is passed:
 
 - **`text` is the full source line** with the trailing newline (and a CRLF carriage return) removed. JSON mode does not apply agent-mode 200-character truncation or whitespace trimming; passing `-a --json` still sets the agent default cap of 100 results unless `-m` is supplied, but `text` remains complete.
 - **`line`** is 1-based. Content mode validates UTF-8 and skips files containing NUL bytes or invalid UTF-8; count/list modes work on raw bytes with binary detection.
-- **`--sort`** emits records in deterministic path-then-line order. Without `--sort`, parallel worker completion order is nondeterministic.
+- **`--sort`** emits records in deterministic path-then-line order. Without `--sort`, parallel worker completion order is nondeterministic. Finite caps select hits in traversal order; a finite-capped, `--follow`, symlink-root, or overlapping-root sorted search uses a single worker, while uncapped sorted searches scan in parallel and sort before rendering.
 - **`--stats`** writes its counters to stderr, so stdout remains valid JSONL.
+
+### `--explain-no-match` record
+
+With `--explain-no-match`, a completed search that finds zero matches emits one `search_no_match` record instead of any match/context/group/file/count record:
+
+- `results` is always `0`.
+- `scope.base` is the process current working directory and `scope.paths` lists the search roots (or the default `.`).
+- `mode` is `content`, `file_names`, `files_with_matches`, `files_without_match`, or `count`.
+- `pattern_mode` is `"literal"` when `-F` is used and `"regex"` otherwise; `case_insensitive` records the resolved smart-case/explicit setting.
+- `filters` contains `ext`, `types`, `globs`, `max_filesize`, `hidden`, `no_ignore`, `follow`, and `outline`.
+- `files_scanned` is the scan counter after filters.
+
+In CLI JSON mode the record is an ordinary JSONL object; in agent text mode it is prefixed `search_no_match\t` so it remains distinguishable from matches. A search that finds matches emits no diagnostic record. No record is emitted when `--max-results 0` or `--max-count 0` makes the empty result deliberate, and the record goes through the same budgeted writer as other output (`--max-tokens 0` or a budget too small for the record omits it). With diagnostics enabled, missing or inaccessible roots and unreadable traversal entries exit `2` instead of emitting a misleading zero-match record. Over MCP, `explain_no_match` requires no `json: true`; the record is appended as a second text content block and also exposed as `structuredContent`.
 
 ## Map JSONL (`ripseek map --json`)
 
-Each stdout line is one file object; `--max-lines` caps the number of **file objects** in JSON mode (not symbol lines, unlike text mode).
+Each stdout line is one file object; `--max-lines` caps the number of **file objects** in JSON mode (`0` emits zero objects; in text mode it counts outline lines only, excluding the project tree and headers). JSON mode never prints the project tree or `Code structure:` header. A single-file root ignores `--max-per-file`.
 
 | Field | Type | Description |
 | --- | --- | --- |
@@ -51,8 +66,10 @@ Each stdout line is one file object; `--max-lines` caps the number of **file obj
 | `path` | string | Path with a leading `./` stripped. |
 | `language` | string | Built-in language name: `rust`, `java`, `python`, `typescript`, `tsx`, `go`, `c`, `bash`, `ruby`, `php`, or `javascript`; an installed optional pack ID; or a text/config language: `toml`, `json`, `markdown`, `astro`. |
 | `line_count` | number | Number of lines in the decoded file. |
-| `supported` | boolean | `true` when parsed by tree-sitter; `false` for recognized text/config files with an empty `symbols` array. |
+| `supported` | boolean | `true` when parsed by tree-sitter; `false` for recognized text/config files with an empty `symbols` array (unless an installed optional pack claims the extension). |
 | `symbols` | array | Objects with `kind` (string), `line` (1-based number), optional `name` (string), and `signature` (string). |
+| `symbols_omitted` | number (optional) | Present only when `--max-per-file` truncates this file's symbols in directory mode. |
+| `symbols_total` | number (optional) | Present with `symbols_omitted`; total symbols available in the file. |
 
 ```json
 {"type":"file","path":"src/lib.rs","language":"rust","line_count":640,"supported":true,"symbols":[{"kind":"import","line":4,"signature":"use std::fs;"},{"kind":"function","line":42,"name":"run","signature":"pub fn run(&self) -> Result<(), String>"}]}
@@ -63,6 +80,7 @@ Each stdout line is one file object; `--max-lines` caps the number of **file obj
 - **`symbols[].name` is omitted** when the grammar does not expose a name (for example `import` and `impl`), rather than emitted as `null`.
 - **Files are prioritized** by symbol count descending, then modification time descending, then path ascending before truncation.
 - **Text/config files** are reported with `"supported": false` and only a path/line count. Other extensions are omitted entirely.
+- **Index reuse and skipping:** with a fresh valid `.ripseek/index.bin`, `map` reuses indexed file metadata/symbols and parses only changed or unindexed files; missing, stale, corrupt, or out-of-scope indexes silently fall back to disk. `.git`, `target`, `node_modules`, `build`, `.gradle`, `.ripseek`, `dist`, `.next`, `venv`, `.venv`, `__pycache__`, and `vendor` directories are always skipped below a directory root.
 
 ## Read JSONL (`ripseek read --json`)
 
@@ -90,26 +108,41 @@ Warnings (empty file, start beyond EOF, end clamped, malformed `facts.json`) go 
 
 ## Sym JSONL (`ripseek sym --json`)
 
-| Field | Type | Description |
+Each stdout line is one of two record types:
+
+| `type` | Fields | Description |
 | --- | --- | --- |
-| `type` | `"symbol"` | Record type. |
-| `path`, `name`, `kind`, `signature` | string | File path, exact symbol name, AST symbol kind, and collapsed signature. |
-| `start_line`, `end_line` | number | 1-indexed inclusive line span. |
-| `body` | string (optional) | Full symbol body; omitted when `--signature-only` is passed. |
+| `"symbol"` | `path`, `name`, `kind`, `signature`, `start_line`, `end_line`, optional `body` | One extracted symbol definition. `path`, `name`, `kind`, and `signature` are strings; `start_line`/`end_line` are 1-indexed inclusive numbers. `body` is the full symbol body and is omitted when `--signature-only` is passed. |
+| `"symbol_not_found"` | `name`, `suggestions` | Fresh-index miss with close candidates. `name` is the requested name and `suggestions` lists up to three deterministic non-`impl` names defined within scope. No symbol records are emitted; exit code is `0`. |
+
+```json
+{"type":"symbol","path":"src/lib.rs","name":"run","kind":"function","signature":"pub fn run(&self)","start_line":42,"end_line":58,"body":"pub fn run(&self) { ... }"}
+{"type":"symbol_not_found","name":"runn","suggestions":["run","runner"]}
+```
+
+In text mode a fresh-index miss with suggestions prints ``symbol '<name>' not found. Did you mean: `<candidate>`, ...?`` and exits `0`. A miss with no suggestions (including disk-only lookup without a fresh index) prints nothing and still exits `0`; empty names and missing paths exit `2`. Over MCP, a miss with suggestions returns normal output plus `_meta["ripseek/recovery"]` (`symbol_not_found`, parameter `name`), while a miss with no suggestions is a tool error.
 
 ## Index JSON (`ripseek index --json`)
 
 - **Build (`ripseek index --json`):** `{"type":"index","files_indexed","files_reused","files_removed","files_total","files_added","files_modified","symbols","imports","edges","index_size","elapsed_ms","schema_version","rebuilt","full_rebuild"}`
-- **Stats (`ripseek index --stats --json`):** `{"type":"index_stats","files","symbols","imports","raw_calls","edges","schema_version","index_size"}`
-- **Freshness check (`ripseek index --check --json`):** `{"type":"index_check","status":"fresh|stale|missing|corrupt","added","modified","removed","files_total","schema_version","index_size","message"}`
+  - `schema_version` is `2`; a version 1 archive is rebuilt from source by a normal build.
+  - `rebuilt` and `full_rebuild` are equal booleans in build output: both are `true` when no existing mapped archive was loaded for incremental reuse (first build, `--rebuild`, or an unreadable archive), and `false` when an existing archive was loaded (incremental update or unchanged reuse).
+  - When every candidate matches the existing version 2 archive and `index.meta` one-to-one (strictly sorted paths; path, language, grammar digest, size, nonzero mtime, and SHA-256 hash), the archive and sidecars are kept byte-for-byte: `files_indexed: 0`, `files_reused: <file count>`, `files_removed: 0`, `files_added: 0`, `files_modified: 0`, existing symbol/import/edge counts, `schema_version: 2`, and `rebuilt`/`full_rebuild: false`.
+- **Stats (`ripseek index --stats --json`):** `{"type":"index_stats","files","symbols","imports","raw_calls","edges","schema_version","index_size"}`. Read-only and does not check source freshness; exits `2` only for load failures (missing/corrupt/IO).
+- **Freshness check (`ripseek index --check --json`):** `{"type":"index_check","status":"fresh|stale|missing|corrupt","added","modified","removed","files_total","schema_version","index_size","message"}`. `schema_version` and `message` may be `null` when unavailable; unavailable sizes are `0`. `status: "fresh"` exits `0`; `stale`, `missing`, and `corrupt` still emit the JSON record when `--json` is passed and exit `2` with a stderr hint (`ripseek index` or `ripseek index --rebuild` for corrupt). Over MCP, a non-fresh check is a tool error whose first content block ends with `index exited with status 2` and whose `_meta["ripseek/recovery"]` category is `index_missing`, `index_stale`, or `index_corrupt`.
 
-## Repository line counts JSON (`--loc --json`)
+## Repository line counts JSON (`ripseek index --loc --json`)
 
-Both CLI forms and the MCP `index` tool with `loc: true, json: true` return the same object. `extensions` maps lowercase extensions to counts, using `(no extension)` for files without an extension. Each row and the grand `total` use `files`, `code`, `blank`, and `total` integer fields.
+All repository LOC modes return the same object shape, including CLI `ripseek index --loc [--loc-cached|--loc-refresh]`, search `-c PATTERN --loc`, and MCP `index` with `loc: true, json: true`. `extensions` maps lowercase extensions to counts, using `(no extension)` for files without an extension. Each row and the grand `total` use `files`, `code`, `blank`, and `total` integer fields, where `total == code + blank` and `code` counts all nonblank physical lines (comments included).
 
 ```json
 {"type":"loc","extensions":{"rs":{"files":2,"code":9,"blank":3,"total":12}},"total":{"files":2,"code":9,"blank":3,"total":12}}
 ```
+
+- **Live scans** (`index --loc`, search `-c PATTERN --loc`, MCP `loc: true`) group physical lines by case-insensitive extension, skip NUL-containing files, respect ignore rules, and need no graph index. Search `-c --loc` applies search filters before counting; LOC mode hard-filters only `.git` and `.ripseek` directories, not the broader `map`/`index`/`pack` hard-skip list.
+- **`--loc-refresh`** always scans live and atomically writes or replaces `.ripseek/loc-v1.json`.
+- **`--loc-cached`** returns the saved snapshot only when `.ripseek/loc-v1.json` exists and is structurally valid. A missing snapshot emits warning `LOC snapshot unavailable (<error>); scanning live files` to stderr, returns live counts, and atomically **seeds** a new `.ripseek/loc-v1.json`. An existing malformed/invalid snapshot warns and returns live counts **without rewriting** it; run `--loc-refresh` to replace it. Over MCP, the warning is returned in a second content block and a missing snapshot is likewise seeded while an existing invalid snapshot is left untouched.
+- **Snapshot format:** `.ripseek/loc-v1.json` is a JSON object mapping lowercase extension keys (or `(no extension)`) to `{ "files": number, "code": number, "blank": number, "total": number }`. A snapshot is invalid if a group has `files == 0`, `code + blank != total`, or aggregate counts overflow. Snapshots have no source-freshness metadata and reflect the last write; ordinary `index` builds, searches, and reuse tools never read or write them.
 
 ## Impact JSON (`ripseek impact <SYMBOL> --json`)
 
@@ -157,10 +190,14 @@ Single JSON object:
 | Field | Description |
 | --- | --- |
 | `type` | `"pack"` |
-| `query` | Sanitized query string. |
+| `query` | Trimmed query string (the human header separately sanitizes newlines and quotes). |
 | `max_tokens` | Positive rendered output token budget. |
-| `snippets` | Array of `{name, kind, path, start_line, end_line, mode: "full" \| "signature", relevance, signature, body?, tokens}` (`body` included only when `mode == "full"`). |
+| `snippets` | Array of `{name, kind, path, start_line, end_line, mode: "full" \| "signature", relevance, signature, body?, tokens}` (`body` included only when `mode == "full"`). Snippets are ordered by relevance descending, then path/line/name/id. |
 | `stats` | `{candidates, selected, dropped_boilerplate, duplicate_pairs, swaps, lexical_seeds, diffusion: {iterations, visited, truncated}}` |
+
+- `stats.candidates` is the bounded candidate pool size (at most 200 QUBO candidates on either path); `stats.selected` matches the final rendered `snippets` count after token trimming. `stats.lexical_seeds` lists up to three seed names considered for diffusion (`hk-relax`), and `stats.diffusion` reports iterations, visited nodes, and truncation (`iterations: 0`, `visited: 0`, `truncated: false` on the disk fallback).
+- `stats.dropped_boilerplate` counts generated/boilerplate snippets dropped before optimization; `duplicate_pairs` counts clone pairs found while building the pair matrix; `swaps` counts accepted 2-opt swaps after the greedy fill (up to 512 swaps).
+- **Rendered cap:** trailing selected snippets are popped until the complete human or JSON envelope fits `max_tokens` (the empty-envelope check can yield empty output and still exit `0`). The indexed path caps roles at 260, seeds lexical candidates and bounded graph expansion/diffusion, groups reads by path through a one-file source cache, and caps source reads at 2 MiB. The fallback retains top seeds plus a bounded min-max heap of 200 signature candidates, replays the scan once only if the heap overflowed and the final lexical maximum differs from the initial normalizer, then uses the same QUBO/selection/render pipeline without creating an index.
 
 ## Blame, Memory, and Report JSON
 
@@ -237,13 +274,30 @@ On success, changed files print a compact unified diff to stdout; unchanged file
 
 ## Workspace state & config files (`.ripseek/`)
 
-- **`.ripseek/index.bin`:** 64-byte binary header (`RIPIDX\0\0` magic, schema version `2`, flags `0`, payload length, reserved `0`, SHA-256 checksum) followed by a zero-copy `rkyv`-archived symbol and CSR call-graph payload mapped via `memmap2`.
-- **`.ripseek/index.stamp` / `.ripseek/index.meta`:** best-effort sidecars that skip re-hashing unchanged index payloads and enable metadata-first freshness checks; `index.meta` records per-file size/mtime/hash metadata and optional grammar-pack digests so cached files are re-extracted when a pack changes.
-- **`.ripseek/loc-v1.json`:** JSON object mapping lowercase extensions (plus `(no extension)`) to `{ "files": number, "code": number, "blank": number, "total": number }` from the last explicit LOC refresh.
+- **`.ripseek/index.bin`:** 64-byte binary header (`RIPIDX\0\0` magic, schema version `2`, flags `0`, payload length, reserved `0`, SHA-256 checksum) followed by a zero-copy `rkyv`-archived symbol/import/raw-call and CSR call-graph payload mapped via `memmap2`, plus sorted symbol-name postings (`symbol_ids_by_name`) for exact `sym`/`impact` lookup without scanning all symbols.
+- **`.ripseek/index.stamp` / `.ripseek/index.meta`:** best-effort sidecars that skip re-hashing unchanged index payloads and enable metadata-first freshness checks; `index.meta` records per-file size, nonzero mtime, hash, language, and optional grammar-pack digest so cached files are re-extracted when a pack changes. A strictly sorted unchanged archive matching these sidecars one-to-one is reused byte-for-byte without rewriting either sidecar.
+- **`.ripseek/loc-v1.json`:** JSON object mapping lowercase extensions (plus `(no extension)`) to `{ "files": number, "code": number, "blank": number, "total": number }`. Written atomically by `--loc-refresh` (always) or seeded by `--loc-cached` when the snapshot is missing; an existing invalid snapshot is not rewritten by `--loc-cached`. Valid groups require `files > 0`, `code + blank == total`, and no aggregate overflow. No source-freshness metadata is stored.
 - **`.ripseek/hooks.json`:** `{ "rollback_on_fail": false, "max_output_chars": 2000, "pre": [...], "post": [...] }` where each hook object is `{ "name"?: string, "command": string | string[], "strict"?: true }`. `max_output_chars` allows `1..=1,000,000`.
 - **`.ripseek/facts.json`:** `{ "version": 1, "facts": [{ "glob": string, "fact": string }] }`.
 - **`.ripseek/sessions/<ID>.json`:** Pretty JSON `{ "version": 1, "session": "<ID>", "files": { "<key>": { "hash": "<sha256>", "full": bool, "ranges": [[start, end]] } } }`.
 - **`.ripseek/undo/<batch-id>/`:** Stores `manifest.json` (version `1`, batch timestamp, file records with original relative paths, permissions, sizes, and SHA-256 digests) alongside `files/NNNN.snapshot`.
+
+## MCP recovery metadata
+
+Recoverable MCP tool failures return a normal tool result with `isError: true`. The first text content block contains the error message followed by the report-hint line. If recovery `suggestions` is non-empty, a second text block contains `Hint: <first suggestion>`. Whenever recovery metadata exists (even with zero suggestions), it is attached as `result._meta["ripseek/recovery"]`:
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `category` | string | Stable machine-readable reason. |
+| `parameter` | string | Offending parameter/field to fix (e.g. `path`, `paths`, `pattern`, `symbol`, `file`, `name`, `index`, `arguments`). |
+| `suggestions` | string[] | Zero or more human-readable correction hints; the first is repeated in the `Hint:` block. |
+| `next_call` | object (optional) | Direct follow-up call `{ "name": string, "arguments": object }`, currently used for missing/stale/corrupt index failures (`index` with `{}` or `{"rebuild": true}`). |
+
+- Categories include `invalid_argument`, `invalid_path`, `missing_argument`, `unknown_tool`, `invalid_pattern`, `pattern_too_large`, `search_execution`, `symbol_not_found` (parameter `symbol` for `impact`, `name` for `sym`), `ambiguous_symbol` (`file`), `index_missing`/`index_stale`/`index_corrupt`/`index_io` (`index`), and `invalid_argument` on `arguments` for ambiguous argument-deserialization failures.
+- **Unknown tool** is the exception: it returns an MCP protocol error (`McpError::invalid_params`, message `tool not found`) with error data `{"ripseek/recovery": ...}` rather than a tool result.
+- **Argument deserialization** failures are tool-level errors starting `failed to deserialize parameters:`. The server derives recovery from the tool schema only when a single missing required argument, invalid enum value, or invalid JSON type is identifiable; multiple mismatches fall back to `invalid_argument` on `arguments`.
+- **Successful near-miss:** an indexed `sym` miss with close candidates succeeds and attaches `symbol_not_found` (`name`) with suggestions ``Set name to `<candidate>`.``; a miss with no suggestions is a tool error. An MCP `search` with `explain_no_match` appends the `search_no_match` JSON record as a second text block and exposes it as `structuredContent` instead of using recovery metadata.
+- **Index check/stats:** a non-fresh `index --check` returns a tool error whose first block contains the check output and `index exited with status 2`, with `index_missing`/`index_stale`/`index_corrupt` and the corresponding `next_call`; `index --stats` load failures use `index_missing`/`index_corrupt`/`index_io`.
 
 ## Err output (`ripseek err`)
 
@@ -253,8 +307,8 @@ On success, changed files print a compact unified diff to stdout; unchanged file
 
 | Code | Meaning |
 | --- | --- |
-| `0` | Command succeeded (`search` including zero matches; `map`; `read` with optional warnings; empty/no-op or applied `edit`; `sym` including zero matches; `diff`/`blame`; `index` build/stats/`--check` fresh/`--loc`; `impact` including `--changed`; `pack` including zero-index fallback and too-small budget; `test --dry-run` or no linked targets; `lang`; `update` including `--check`; `undo`; `memory`; `report`; `setup`; `err` wrapping `0`). |
-| `2` | CLI parsing/validation error, invalid regex/glob/type/size/threads, missing/corrupt index where required (`index --stats`/`--check`, `impact`, `test`; `pack` falls back to disk), missing root, unknown/ambiguous symbol, empty/invalid query or token budget, `read` target or malformed session error, `edit` conflict or strict hook failure, `diff`/`blame` missing `git`/non-repo, `undo`/`memory` tamper or schema error, `lang`/`update` verification or network failure, `test` selection or spawn failure, `serve` startup failure, or `err` spawn failure. |
+| `0` | Command succeeded (`search` including zero matches and `--explain-no-match` zero-result records; `map` including a non-empty directory root at `--max-lines 0`; `read` with optional warnings; empty/no-op or applied `edit`; `sym` including zero matches and fresh-index miss suggestions; `diff`/`blame`; `index` build/stats/`--check` fresh/`--loc`/LOC snapshot fallback; `impact` including `--changed`; `pack` including zero-index fallback and too-small budget; `test --dry-run` or no linked targets; `lang`; `update` including `--check`; `undo`; `memory`; `report`; `setup`; `err` wrapping `0`). |
+| `2` | CLI parsing/validation error, invalid regex/glob/type/size/threads, `--explain-no-match` without `--json`/`--agent` or combined with `--loc`, invalid `--loc-cached`/`--loc-refresh` combinations, missing/corrupt index where required (`index --stats`/`--check`, `impact`, `test`; `pack` falls back to disk), missing root, unknown/ambiguous symbol, empty/invalid query or token budget, `read` target or malformed session error, `edit` conflict or strict hook failure, `diff`/`blame` missing `git`/non-repo, `undo`/`memory` tamper or schema error, `lang`/`update` verification or network failure, `test` selection or spawn failure, `serve` startup failure, or `err` spawn failure. |
 | Child code | `err` returns the wrapped command's exit code as reported by the OS (Windows: full process exit code; Unix: signal termination maps to `128 + signal`); `test` without `--dry-run` returns the first failing selected test command's exit code. |
 
 Unlike `grep`, zero matches does **not** exit `1`. Scripts and agents should parse stdout (or JSONL) and reserve exit `2` for “the command could not complete as requested.”

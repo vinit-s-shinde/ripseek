@@ -1,6 +1,6 @@
 ---
 title: serve --mcp
-description: Run ripseek as a warm native MCP stdio server — 13 typed tools, newline-delimited JSON-RPC via rmcp, workspace confinement, LOC snapshot parameters, per-request grammar-pack refresh, and lazy warm index cache.
+description: Run ripseek as a warm native MCP stdio server — 13 typed tools, newline-delimited JSON-RPC via rmcp, workspace confinement, structured recovery metadata, LOC snapshot parameters, per-request grammar-pack refresh, and a lazy race-safe warm index cache.
 ---
 
 # `ripseek serve --mcp`
@@ -41,7 +41,7 @@ The server advertises 13 typed tools. `err`, `setup`, `test`, `lang`, and `updat
 
 | Tool | Key parameters | Annotations |
 | --- | --- | --- |
-| `search` | `pattern`, `paths`, `ext`, `types`, `mode`, `agent`, `json`, `max_tokens`, `outline`, `max_results`, `max_count`, `threads`, `fixed_strings`, `ignore_case`, `case_sensitive`, `context`, `max_filesize`, `globs`, `hidden`, `no_ignore`, `follow`, `sort`, `shape`, `dedup`, `stats` | read-only |
+| `search` | `pattern`, `paths`, `ext`, `types`, `mode`, `agent`, `json`, `explain_no_match`, `max_tokens`, `outline`, `max_results`, `max_count`, `threads`, `fixed_strings`, `ignore_case`, `case_sensitive`, `context`, `max_filesize`, `globs`, `hidden`, `no_ignore`, `follow`, `sort`, `shape`, `dedup`, `stats` | read-only |
 | `read` | `targets`, `skip`, `limit`, `lines`, `json`, `session`, `delta` | non-read-only (session state), non-destructive |
 | `map` | `path`, `max_lines`, `max_filesize`, `max_per_file`, `json` | read-only |
 | `sym` | `name`, `path`, `json`, `signature_only` | read-only |
@@ -59,7 +59,14 @@ The server advertises 13 typed tools. `err`, `setup`, `test`, `lang`, and `updat
 
 ## Warm lazy index cache & invalidation
 
-The first `impact` or `pack` call lazily loads and validates `.ripseek/index.bin` once and caches the read-only mapping (checked against file length and modification time). `sym`, `map`, `search --shape`, and `edit` also reuse that warm cache automatically when fresh (silently falling back to disk otherwise). The server **never builds the index implicitly**: a missing or corrupt index returns a tool error with the `ripseek index`/`--rebuild` hint on `impact` (and read-only `index --stats`/`--check`), while `pack` uses a fresh index when available and otherwise falls back to disk AST/path scoring without creating one. Call the `index` tool first for graph-backed impact and packing. `index` builds invalidate the warm cache before and after rebuilding. The same `index` tool accepts `loc`/`loc_cached`/`loc_refresh` for repository LOC reports and snapshots.
+One `IndexCache` per workspace backs `impact`, `pack`, `sym`, `map`, `search --shape`, and `edit`. It starts empty; the first indexed or reuse lookup lazily maps and validates `.ripseek/index.bin`, then retains the read-only `mmap` mapping for later tool calls.
+
+- **Stamp-checked hits:** each lookup rechecks the index file stamp (length + modification time) under a shared read lock. A warm mapping is reused only while its stamp still matches; a missing or changed file falls back to loading outside the lock.
+- **Race-safe loads:** each load captures the file stamp before and after mapping and retries up to four times when a concurrent rebuild changes the file. If the stamp is still unstable on the final attempt, the mapping is returned uncached after invalidating the entry. Any load error invalidates the cache entry and maps to `index_missing`, `index_corrupt`, or `index_io`.
+- **`impact`:** requires a valid index. It executes inline off the CPU pool only when `get_warm()` finds an already-warm mapping with a matching stamp; otherwise it runs on the CPU bridge and loads through the cache. A missing or corrupt index returns a tool error with recovery metadata (`index_missing`, `index_corrupt`) and a `next_call` to `index` (`{}` or `{"rebuild":true}`); I/O failures use `index_io` with no suggestion or `next_call`. The CLI prints the corresponding missing/corrupt hint (`index_io` has no hint), and `impact --changed` prefixes a load failure with `impact --changed requires a valid index:`.
+- **`pack` and reuse tools:** `pack` uses a fresh index when available for the workspace root and otherwise falls back to disk Tree-sitter/path scoring without creating one. `sym`, `map`, `search --shape`, and `edit` silently fall back to disk when the index is missing, stale, corrupt, or out of scope. None of these tools writes to `.ripseek/`.
+- **Explicit builds:** the `index` tool invalidates the cache before and after a build (`rebuild` default mode without `stats`/`check`; LOC modes are handled separately before this path and never touch the graph cache). `index --stats` and `index --check` are read-only and do not modify the cache. The server **never builds the index implicitly**: call the `index` tool first for graph-backed impact.
+- **Check/stats errors:** `index --check` failures return a tool error whose first block contains the check output and `index exited with status 2`, with recovery categories `index_missing`, `index_stale`, or `index_corrupt` and `next_call` (`index` with `{}` or `{"rebuild":true}`). `index --stats` load failures map to `index_missing`, `index_corrupt`, or `index_io` with the same `next_call` rules.
 
 Optional grammar lookups are refreshed per request so a pack installed into the user-scoped cache is picked up without restarting the server for packs not yet loaded; already-loaded native modules remain loaded for the process lifetime (restart to unload or replace an updated/removed pack). MCP tool requests themselves make no network calls and never download or install packs; only an explicit CLI `ripseek update`, `ripseek lang install`, or `ripseek lang update` uses the network (`lang add` is offline with a trusted catalog).
 
@@ -67,20 +74,70 @@ Optional grammar lookups are refreshed per request so a pack installed into the 
 
 | Arguments | Result |
 | --- | --- |
-| `{"loc":true}` | Scan the workspace and group counts by extension. |
-| `{"loc":true,"loc_refresh":true}` | Scan and save the summary to `.ripseek/loc-v1.json`. |
-| `{"loc":true,"loc_cached":true,"json":true}` | Read the last saved summary as JSON. |
+| `{"loc":true}` | Scan the workspace live and group counts by extension; never reads or writes the snapshot. |
+| `{"loc":true,"loc_refresh":true}` | Scan live and atomically save or replace `.ripseek/loc-v1.json`. |
+| `{"loc":true,"loc_cached":true}` | Use a valid saved snapshot; missing/invalid snapshots fall back to a live scan with a warning. |
+| `{"loc":true,"loc_cached":true,"json":true}` | Same behavior, returning the single JSON record in the first content block. |
 
-Add `json: true` to any of these calls for a single JSON record in the first content block. If the cached snapshot is unavailable, the tool returns live counts and a warning in a separate content block. LOC calls leave the warm graph mapping in place.
+`loc_cached` and `loc_refresh` require `loc`, are mutually exclusive, and conflict with `rebuild`/`stats`/`check`; invalid combinations return a plain tool error. Snapshot-reading/writing modes validate that `.ripseek/loc-v1.json` stays confined to the workspace root. LOC calls leave the warm graph mapping in place.
+
+- `{"loc":true}` reports live physical line counts grouped by case-insensitive extension (including `(no extension)`); the live walker hard-filters only `.git` and `.ripseek`, skips NUL-containing files, respects ignore rules, and needs no graph index.
+- `{"loc":true,"loc_refresh":true}` always scans live and atomically writes or replaces `.ripseek/loc-v1.json`.
+- `{"loc":true,"loc_cached":true}` returns a saved snapshot only when it exists and is structurally valid. If the snapshot is missing, it returns live counts plus a second content block warning `LOC snapshot unavailable (...); scanning live files` and atomically **seeds** a new `.ripseek/loc-v1.json`. If an existing snapshot is malformed or internally invalid (zero-file group, `code + blank != total`, or overflow), it warns and returns live counts **without rewriting** that file; use `loc_refresh` to replace it.
+- Ordinary `index` builds, `impact`, `pack`, searches, and reuse tools never read or write the LOC snapshot. Snapshots have no source-freshness tracking and reflect the last explicit write, so refresh after changing files.
 
 ## Workspace path confinement
 
-Startup canonicalizes `--root` and requires a directory. Tool paths that are empty, contain NUL, lexically escape via `..`, are absolute outside the root, or resolve through a symlink/nearest ancestor outside the root are rejected. Normalized paths are returned as `/`-separated workspace-relative strings (`.` for the root).
+Startup canonicalizes `--root` and requires an existing directory; startup failures exit `2` on the CLI and fail server construction over MCP. Every tool path is resolved against that canonical root:
+
+- Empty or whitespace-only paths, paths containing NUL, and lexical escapes through `..` are rejected.
+- Existing targets are canonicalized and must remain under the root. New paths resolve their nearest existing ancestor through symlinks and reject an ancestor outside the root. Absolute paths are accepted only when they resolve inside the workspace.
+- Resolved paths are passed to the engine as normalized `/`-separated workspace-relative strings (`.` for the root).
+- Range-bearing targets (`read` targets like `path:START-END`, `blame` targets) split the range suffix before resolving the path portion. `search` resolves every entry in `paths`; `map` and `sym` resolve `path`; `diff`, `edit`, and `memory check` resolve their path fields.
+- Path/argument constraints that carry structure surface as `_meta["ripseek/recovery"]` category `invalid_path` with the relevant `parameter` (for example `path` or `paths`). Several plain path tools (`read`, `edit`, `diff`, `blame`, `memory`) call `workspace.resolve` and return a plain tool error without recovery metadata.
 
 ## Tool-level vs protocol errors
 
-- **Tool-level errors** (`isError: true`) — invalid arguments, missing files, unknown/ambiguous symbols, missing or corrupt indexes where required (`impact`, `index --stats`/`--check`), invalid LOC/snapshot options, `sym` misses, aborted edits — are returned as normal tool results so the model can self-correct and retry. A missing or corrupt index is not an error for `pack` (disk fallback) or read-only reuse tools (`sym`, `map`, `search --shape`, `edit`).
-- **Protocol errors** — reserved for transport/server failures. Tool handlers never write to process stdout or stderr; warnings, facts, and stats are captured in the tool result.
+- **Tool-level errors** (`isError: true` in a normal `CallToolResult`) cover argument validation, missing files, invalid paths, unknown/ambiguous symbols, missing or corrupt indexes where required (`impact`, `index --stats`/`--check`), stale indexes on `index --check`, invalid LOC/snapshot options, empty `sym` names, `sym` misses with no close indexed names, aborted edits, and other recoverable engine failures. A missing/corrupt/out-of-scope index is **not** an error for `pack` (disk fallback) or read-only reuse tools (`sym`, `map`, `search --shape`, `edit`).
+- **Error content shape:** the first text block contains the error message followed by the report-hint line. If recovery suggestions exist, a separate second text block contains `Hint: <first suggestion>`. Whenever the failure carries recovery metadata — even with zero suggestions — it is attached as `_meta["ripseek/recovery"]`.
+- **Plain validation errors:** `PackParams` (`query` empty, `max_tokens: 0`) and `IndexParams` mode conflicts (`loc_cached`/`loc_refresh` without `loc`, mutually exclusive flags) return plain tool errors without structured recovery metadata.
+- **Protocol errors** (`McpError`) are reserved for transport/server failures and unknown tool names. Calling an unknown tool name returns `invalid_params` with message `tool not found` and error data `{"ripseek/recovery": ...}` (category `unknown_tool`, parameter `name`). A ``Use tool `<name>`.`` suggestion is included only when exactly one advertised tool is one ASCII edit away and the input is at least three ASCII characters; otherwise `suggestions` is empty.
+- **Argument deserialization:** rmcp reports bad argument JSON as a tool-level error whose first text block begins `failed to deserialize parameters:`. The server inspects the tool schema and supplied arguments to attach recovery: a single missing required argument (`missing_argument`, suggestion ``Supply the required `arg` argument.``), an invalid enum value or JSON type (`invalid_argument`, suggestion naming valid values or the expected JSON type), or `invalid_argument` on `arguments` when no single cause is identifiable (including multiple simultaneous mismatches). A second `Hint:` content block is added when a suggestion exists.
+- Tool handlers never write to process stdout or stderr; warnings, facts, stats, and hints are captured in tool content and metadata.
+
+## Structured recovery metadata
+
+Recoverable MCP errors and a few successful near-miss results attach JSON under `result._meta["ripseek/recovery"]`:
+
+```json
+{
+  "category": "symbol_not_found",
+  "parameter": "name",
+  "suggestions": ["Set name to `render_impact`."],
+  "next_call": { "name": "index", "arguments": {} }
+}
+```
+
+- `category` — stable machine-readable reason such as `invalid_argument`, `invalid_path`, `missing_argument`, `unknown_tool`, `invalid_pattern`, `pattern_too_large`, `search_execution`, `symbol_not_found`, `ambiguous_symbol`, `index_missing`, `index_stale`, `index_corrupt`, or `index_io`.
+- `parameter` — the argument or field to correct (for example `path`, `paths`, `pattern`, `symbol`, `file`, `name`, `index`, or `arguments`).
+- `suggestions` — zero or more human-readable fixes; the first is repeated in the separate `Hint:` block on errors.
+- `next_call` — optional direct tool call object `{ "name": ..., "arguments": {...} }`, present for missing/stale/corrupt index failures (for example `index` with `{}` or `{"rebuild":true}`).
+
+Common tool-specific recovery:
+
+- **`search`:** option validation uses `invalid_argument` on the offending option (`pattern`, `ignore_case`, `outline`, `mode`, `threads`, etc.); invalid regex syntax uses `invalid_pattern` on `pattern` (suggesting a corrected regex or `fixed_strings: true`), oversized regexes use `pattern_too_large`; missing/non-directory roots with `explain_no_match` use `invalid_path` on `paths`; inaccessible roots or unreadable traversals use `search_execution` on `paths`.
+- **`sym`:** empty `name` returns `invalid_argument` (`name`); an invalid/missing `path` returns `invalid_path` (`path`); a miss with no suggestions returns tool error `no symbol named '<name>' found` with `symbol_not_found` (`name`, empty suggestions); a miss with fresh-index close names succeeds with `symbol_not_found` (`name`) and suggestions like ``Set name to `<candidate>`.``. Missing `path` for `map` also uses `invalid_path` (`path`).
+- **`impact`:** empty `symbol`, bad `depth`/`time`/`epsilon` use `invalid_argument` on that field; unknown symbols use `symbol_not_found` (`symbol`, up to three ``Set symbol to `<name>`.`` suggestions); ambiguous names use `ambiguous_symbol` (`file`, with a suggestion only when a file filter would select one definition); index load failures use `index_missing`/`index_corrupt`/`index_io` on `index`.
+
+## Search no-match over MCP
+
+`search` accepts `explain_no_match: true` (unlike the CLI, no `json`/`agent` flag is required and MCP validation does not enforce the CLI `--loc` conflict). When a completed search finds zero matches and diagnostics are enabled:
+
+- The normal rendered output remains the first content block.
+- A second text block contains the raw JSON `search_no_match` record (same schema as CLI `--json`).
+- `structuredContent` is set to that record object.
+
+The record is returned as a separate success field and second content block rather than going through the budgeted rendered-text writer: `max_results: 0` or `max_count: 0` suppresses it, while `max_tokens` limits only the rendered search text. With diagnostics enabled, search roots are checked before scanning; missing or non-directory roots fail instead of emitting a misleading zero-match result.
 
 ## Embedded instructions & bug-reporting rule
 

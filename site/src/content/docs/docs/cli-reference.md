@@ -138,8 +138,8 @@ Tree-sitter parsing (`map`, `sym`, `search --shape`, `index`/`impact`/`test`/`pa
 
 | Code | Meaning |
 | --- | --- |
-| `0` | Command succeeded — including a search with zero matches, `map`, `read` (with optional warnings), empty/no-op or applied `edit`, `sym` (including zero matches), `diff`/`blame`, `index` build/stats/`--check fresh`/`--loc` (live or snapshot), `impact` (single symbol or `--changed`), `test` (dry-run, no targets, or passing targets), `pack` (including a too-small token budget), `undo`, `memory`, `report`, `setup`, `lang` list/info/remove and completed install/add/update, `update` (including `--check` and already-up-to-date), and `err` wrapping a `0` child. |
-| `2` | CLI/validation error — bad flags/threads/size/type/glob/regex, missing path/file, `read` invalid range or malformed session, `edit` conflict or strict hook failure, missing/corrupt index where required (`index --stats`/`--check`, `impact`, `test`; `pack` falls back to disk scoring), git failure (`impact --changed`/`test`), unknown/ambiguous symbol, `diff`/`blame` missing `git` or non-repo, `undo`/`memory` tamper or schema error, `lang` invalid or unverified pack/catalog/fetch failure, `update` network/verification/package-manager refusal, `serve` startup failure, `err`/`test` spawn failure. |
+| `0` | Command succeeded — including a search with zero matches or an `--explain-no-match` zero-result record, `map` (including a non-empty directory root at `--max-lines 0`), `read` (with optional warnings), empty/no-op or applied `edit`, `sym` (including zero matches and fresh-index near-name suggestions), `diff`/`blame`, `index` build/stats/`--check` fresh/LOC (live, cached, seeded fallback, or refresh), `impact` (single symbol or `--changed`), `test` (dry-run, no targets, or passing targets), `pack` (including zero-index fallback and a budget too small for the envelope), `undo`, `memory`, `report`, `setup`, `lang` list/info/remove and completed install/add/update, `update` (including `--check` and already-up-to-date), and `err` wrapping a `0` child. |
+| `2` | CLI/validation error — bad flags/threads/size/type/glob/regex, `--explain-no-match` without `--json`/`--agent` or combined with `--loc`, invalid `--loc-cached`/`--loc-refresh` combinations, missing path/file, `read` invalid range or malformed session, `edit` conflict or strict hook failure, missing/corrupt index where required (`index --stats`/`--check`, `impact`, `test`; `pack` falls back to disk scoring), git failure (`impact --changed`/`test`), unknown/ambiguous or empty symbol, empty/stopword-only `pack --query` or `--max-tokens 0`, `diff`/`blame` missing `git` or non-repo, `undo`/`memory` tamper or schema error, `lang` invalid or unverified pack/catalog/fetch failure, `update` network/verification/package-manager refusal, `serve` startup failure, `err`/`test` spawn failure, or, with `--explain-no-match`, a missing/non-directory search root or unreadable traversal entry. |
 | Child code (OS-defined) | `err` returns the wrapped command's exit code; `test` returns the first failing selected target's exit code. On Windows the full process exit code is preserved; on Unix signal termination maps to `128 + signal` (for example `SIGKILL` → `137`). |
 
 Notable consequences:
@@ -148,6 +148,25 @@ Notable consequences:
 - `edit` conflicts and validation failures exit `2` and leave all target files untouched.
 - `err` uses stdout for rendered errors and preserves the child's status, so it composes directly in CI and agent tool calls.
 
+## Zero-match diagnostics (`--explain-no-match`)
+
+`--explain-no-match` requires `--json` or `--agent` and conflicts with flat `--loc` (`-c PATTERN --loc`). When a completed search finds zero matches, it emits one `search_no_match` JSON record describing the root scope, mode, literal/regex setting, smart-case result, active filters, and `files_scanned` (full schema in [JSON Output & Tooling Schemas](/docs/json-schemas/)).
+
+- **`--json`:** the record is an ordinary JSONL line on stdout.
+- **`--agent`:** the record is prefixed `search_no_match\t` so wrappers can distinguish it from matches.
+- **Suppression:** no record is emitted when matches exist, when `--max-results 0` or `--max-count 0` makes zero results deliberate, or when the token budget (`--max-tokens 0` or too small for the record) suppresses it.
+- **Diagnostics fail loudly:** with diagnostics enabled, missing or non-directory search roots and unreadable traversal entries exit `2` instead of producing a misleading zero-match record. Missing roots fail with parameter `paths`; unreadable entries fail as a search execution error.
+
+## Error hints and correction metadata
+
+On a CLI error, the message goes to stderr followed by the report hint and exit code `2`. In addition, `ripseek` prints advisory `Hint:` lines when a deterministic correction is available; stdout stays data-only.
+
+- **Path hints:** `map` appends `Hint: Supply an existing file or directory for PATH.`; `index`, `impact`, and `pack` append `Hint: Supply an existing directory for PATH.`; `sym` appends `Hint: Supply an existing file or directory for --path.` These appear only when the underlying error is `path does not exist: ...` or `path is not a directory: ...`.
+- **Argument hints:** Clap errors print a unique `Hint:` for a one-edit-away long flag or subcommand, a missing required argument, conflicting flags, invalid enum values (`Use one of ... for ...`), and invalid typed values such as `--threads`, `--max-filesize`, `read --lines`, `impact --depth`/`--time`/`--epsilon`, or `pack --max-tokens`.
+- **Search regex hints:** an invalid search regex appends `Hint: Correct the regex, or pass --fixed-strings (-F) to search for the pattern literally.`
+- **Index check hints:** `index --check` prints ``Hint: Run `ripseek index` for the same project root.`` for missing/stale indexes, or ``Hint: Run `ripseek index --rebuild` for the same project root.`` for corrupt indexes.
+- **Symbol suggestions:** `impact` prints `Did you mean: ...?` for close unknown names and `use --file <PATH>` guidance for ambiguous names directly in the error message. A fresh-index `sym` miss with close candidates is a successful result on stdout (see [map & sym](/docs/commands/map/)).
+
 ## Output modes
 
 | Mode | Flag(s) | Output |
@@ -155,6 +174,15 @@ Notable consequences:
 | Human (default) | none | `path:line:text` matches, `path-line-text` context, timing footer |
 | Agent | `-a, --agent` | Compact `path:line:trimmed_text`, no footer, cap 100, 200-char line truncation |
 | JSONL | `--json` | One standalone JSON object per line; no array, no footer; `--stats` goes to stderr |
+
+`--explain-no-match` adds a `search_no_match` record in JSONL or agent mode when a completed search has zero results.
+
+## Traversal, ordering, and budget bounds
+
+- **Bounded parallel pipeline:** workers default to logical CPUs (`-j` overrides, must be `>= 1`). Parallel traversal sends complete per-file batches through an `mpsc::sync_channel` of capacity `workers.clamp(1, 8)` (1–8 batches). Ordinary CLI search renders those batches on the main thread inside `thread::scope` as they arrive — there is no dedicated output thread — and dropping the receiver on a token-budget stop wakes blocked workers.
+- **`--sort`:** sorts hits by path then line number. A finite result cap (including `-a`'s default `100`), `--follow`, any symlink search root, or overlapping roots whose normalized spellings can compare equal force a single-worker sorted walk for deterministic selection/order. Otherwise an uncapped sorted search scans in parallel and sorts before rendering.
+- **Collecting modes:** `--sort`, `--shape`, and `--dedup` collect hits before rendering. In those modes `--max-tokens` truncates rendered output after the scan but cannot stop scanning early; ordinary streaming modes observe the shared stop flag.
+- **LOC snapshot behavior:** `index --loc` and `-c PATTERN --loc` scan live and never write the graph index. `index --loc --loc-refresh` always writes or replaces `.ripseek/loc-v1.json`; `index --loc --loc-cached` reads a structurally valid snapshot, or warns and live-scans when it is missing or invalid. A missing snapshot is seeded atomically from the fallback scan, while an existing invalid snapshot is left untouched (rerun with `--loc-refresh` to replace it). Ordinary `index` builds never read or write the LOC snapshot. See [index, impact & pack](/docs/commands/#repository-line-counts).
 
 ## Where the detail lives
 

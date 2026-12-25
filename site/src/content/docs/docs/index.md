@@ -8,7 +8,7 @@ description: Install ripseek with Scoop, Homebrew, GitHub Releases, install scri
 - **Startup:** 9.28 ms warm startup on the measured Windows machine (vs 418.75 ms for `pwsh` and 1,440.64 ms for Windows PowerShell 5.1).
 - **Memory:** 4.84 MB peak working set at startup, 6.4–23.6 MB during search, and 5.07 MB for batch `read` on the measured Windows run.
 - **Speed:** 133.07 ms full literal count search across 1,931 files / 66.7 MB — 19.2× faster than `findstr` and 441.8× faster than PowerShell `Select-String`. Batch `read` of 12 targets takes 10.23 ms vs 569.10 ms for PowerShell.
-- **Zero required configuration:** works out of the box from flags and files on disk; optional workspace features (`index.bin`, `loc-v1.json`, `hooks.json`, `facts.json`, `sessions/`, `undo/`) live explicitly under `.ripseek/`. Built-in tree-sitter support covers ten language families (11 variants), and 23 pinned optional grammar packs install through `ripseek lang`.
+- **Zero required configuration:** works out of the box from flags and files on disk; optional workspace features (`index.bin` plus best-effort `index.stamp`/`index.meta` sidecars, `loc-v1.json`, `hooks.json`, `facts.json`, `sessions/`, `undo/`) live explicitly under `.ripseek/`. Built-in tree-sitter support covers ten language families (11 variants), and 23 pinned optional grammar packs install through `ripseek lang`.
 - **Three-OS benchmark workflow:** Windows is measured locally; macOS and Linux rows are pending the manual `windows-latest` / `macos-latest` / `ubuntu-latest` GitHub Actions workflow, which auto-commits merged results.
 
 See [Benchmarks](/benchmarks/) for the full tables, methodology, and clearly labeled historical 100k-file results.
@@ -200,7 +200,7 @@ ripseek err -- npm.cmd run build
 | Deterministic, reproducible ordering | `ripseek -a --sort -t rust "use std" .` |
 | Show surrounding context lines | `ripseek -a -F -C 2 "run()" src` |
 
-`-a` (`--agent`) trims line whitespace, suppresses the timing footer, caps results at 100 by default, and shortens lines longer than 200 characters to a match-centered `...snippet...` window. Exit code `0` means the search completed, even when there are zero matches.
+`-a` (`--agent`) trims line whitespace, suppresses the timing footer, caps results at 100 by default, and shortens lines longer than 200 characters to a match-centered `...snippet...` window. Exit code `0` means the search completed, even when there are zero matches. Add `--explain-no-match` with `--json` or `--agent` (it conflicts with flat `--loc`) to emit one `search_no_match` record describing scope, mode, filters, and `files_scanned` after a completed zero-result scan; zero result caps (`--max-results 0`/`--max-count 0`) or token-budget exhaustion suppress it, while diagnostics failures exit `2`.
 
 ### 2. Map — understand an unfamiliar repository before reading bodies
 
@@ -215,7 +215,7 @@ ripseek map src/lib.rs
 ripseek map . --json --max-filesize 2M
 ```
 
-`map` walks in parallel, reuses one tree-sitter parser per worker, skips `.git`, `target`, `node_modules`, `build`, `.gradle`, binaries, and files over `--max-filesize` (default `2M`), and prints files prioritized by symbol count, then recency. Supported code files list imports, classes, interfaces, structs, enums, traits, `impl` blocks, and function/method signatures with bodies stripped. Unsupported text/config files (`.toml`, `.json`, `.md`, `.astro`) report only their path and line count. Files with unsupported/binary extensions are omitted.
+`map` walks in parallel, reuses one tree-sitter parser per worker, and hard-skips `.git`, `target`, `node_modules`, `build`, `.gradle`, `.ripseek`, `dist`, `.next`, `venv`, `.venv`, `__pycache__`, and `vendor` below the walk root (case-insensitively, never the root itself), along with binaries, invalid UTF-8, and files over `--max-filesize` (default `2M`). In text mode, a non-empty directory root prints a sorted `Project files:` tree (directories before files, alphabetical), a blank line, and `Code structure:` before the outline; JSON, direct-file roots, and empty roots stay outline-only. Files are prioritized by symbol count, then recency. Supported code files list imports, classes, interfaces, structs, enums, traits, `impl` blocks, and function/method signatures with bodies stripped. Unsupported text/config files (`.toml`, `.json`, `.md`, `.astro`) report only their path and line count (`supported: false`); other unsupported extensions are omitted. `--max-lines` (default `300`) limits only outline lines in text (file headers, symbol lines, and `  ... (+M more)` omission markers; excluding the tree and heading) or file objects in JSON; `--max-lines 0` still shows the tree/heading in text for non-empty roots while emitting no outline lines or JSON objects. `--max-per-file N` caps symbols per file (ignored for direct single-file roots). When `--max-filesize` is at or below the 2 MiB indexed cap, `map` opportunistically reuses a fresh validated `.ripseek/index.bin` for unchanged files and silently falls back to disk parsing otherwise; it never writes `.ripseek/` state.
 
 ### 3. Read — batch line-addressed reads in one invocation
 
@@ -288,8 +288,9 @@ ripseek err --warnings -- npm test
 
 ### 6. Beyond the basics — index, impact, test, pack, sym, undo, LOC, update, lang, and MCP
 
-- Build the local zero-copy CSR index and query blast radius, changed-impact linked tests, or token-budgeted context: `ripseek index .`, `ripseek impact <SYMBOL>`, `ripseek impact --changed --staged --json`, `ripseek test --dry-run`, `ripseek pack --query "<text>" --max-tokens 3000`.
-- Count repository lines and optionally cache a snapshot: `ripseek index . --loc`, `ripseek index . --loc --loc-refresh`, or `ripseek -c PATTERN . --loc`.
+- Build the local zero-copy CSR index and query blast radius, changed-impact linked tests, or token-budgeted context: `ripseek index .`, `ripseek index . --check`, `ripseek impact <SYMBOL>`, `ripseek impact --changed --staged --json`, `ripseek test --dry-run`, `ripseek pack --query "<text>" --max-tokens 3000`. `index` writes schema-v2 `.ripseek/index.bin` with sorted name postings and best-effort `index.stamp`/`index.meta` sidecars, reuses unchanged files by metadata and content hash, reports `files_reused`/`rebuilt`, and leaves the archive and sidecars untouched when every candidate matches the unchanged fast path. `pack` uses a fresh validated index when available and otherwise falls back to bounded disk scoring without creating one.
+- Count repository lines and optionally cache a snapshot: `ripseek index . --loc`, `ripseek index . --loc --loc-refresh` (always scans live and atomically writes/replaces `.ripseek/loc-v1.json`), `ripseek index . --loc --loc-cached` (accepts only a structurally valid snapshot with no freshness check, warns and live-scans when missing/invalid, seeds only a missing snapshot), or `ripseek -c PATTERN . --loc`.
+- Diagnose empty searches and recover from errors: add `--explain-no-match` with `--json`/`--agent` for a `search_no_match` record; MCP recoverable tool errors and near-name `sym` hits carry `_meta["ripseek/recovery"]` (`category`, `parameter`, `suggestions`, optional `next_call` such as building/rebuilding `index`).
 - Extract exact symbol definitions directly: `ripseek sym <NAME> src [--signature-only]`.
 - Group/collapse noisy search matches: `ripseek -a --shape --dedup "needle" src tests`.
 - Roll back or gate edits: `ripseek undo --list`, `ripseek undo --dry-run`, or configure `.ripseek/hooks.json`.
@@ -323,16 +324,16 @@ Notes:
 | Command | Purpose |
 | --- | --- |
 | `ripseek [OPTIONS] [PATTERN] [PATH]` | Multi-core content, file-name, count, and list search. `-a` is the agent-first mode. |
-| `ripseek map [PATH]` | Parallel tree-sitter structure map with imports, symbols, and signatures. |
+| `ripseek map [PATH]` | Parallel tree-sitter structure map with imports, symbols, signatures, and a text-mode project tree. |
 | `ripseek read <TARGETS>...` | Batch file and line-range reader with `--json`, `--session`, and `--delta`. |
 | `ripseek edit (--stdin \| --patch-file <PATH>)` | Uniqueness-checked, atomic batch edits with checkpoints, hooks, diffs, and syntax warnings. |
 | `ripseek undo` | List, preview, or restore automatic edit checkpoints. |
 | `ripseek err [--warnings] -- <COMMAND>...` | Wraps build/test commands and condenses errors with context. |
-| `ripseek index` / `impact` / `test` / `pack` | Incremental call-graph index (including `--loc` reports/snapshots), blast-radius and changed-impact analysis, linked-test selection and execution, and token-budgeted context packing. |
+| `ripseek index` / `impact` / `test` / `pack` | Incremental schema-v2 call-graph index (including `--loc` reports/snapshots), blast-radius and changed-impact analysis, linked-test selection and execution, and bounded token-budgeted context packing. |
 | `ripseek sym` / `diff` / `blame` / `report` | Exact symbol extraction, compact git context, and redacted bug-report drafts. |
 | `ripseek lang` / `update` | Optional verified grammar-pack management (23 packs) and explicit standalone self-update (`--check`/`--force`). |
 | `ripseek memory` / `setup` | Scoped repository facts and safe AI-agent instruction setup. |
-| `ripseek serve --mcp [--root PATH]` | Warm native MCP `stdio` server exposing 13 typed, workspace-confined tools. |
+| `ripseek serve --mcp [--root PATH]` | Warm native MCP `stdio` server exposing 13 typed, workspace-confined tools with a cached validated index and structured recovery metadata. |
 
 ## Next steps
 

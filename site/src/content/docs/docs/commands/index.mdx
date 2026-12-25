@@ -35,8 +35,8 @@ ripseek index [PATH] [--rebuild | --stats | --check | --loc [--loc-cached | --lo
 | `--check` | off | — | `--stats`, `--rebuild` | Check whether the existing index is fresh (exit `0`) or stale/missing/corrupt (exit `2`). |
 | `--json` | off | — | — | Emit a single structured JSON summary record. |
 | `--loc` | off | — | `--rebuild`, `--stats`, `--check` | Report files, code, blank, and total lines by extension. |
-| `--loc-cached` | off | — | `--loc-refresh` | Requires `--loc`. Read the last saved summary or scan live if it is unavailable. |
-| `--loc-refresh` | off | — | `--loc-cached` | Requires `--loc`. Scan live and save `.ripseek/loc-v1.json`. |
+| `--loc-cached` | off | — | `--loc-refresh` | Requires `--loc`. Read the saved summary when valid; if missing, warn, scan live, and seed `.ripseek/loc-v1.json`; if an existing snapshot is invalid, warn and scan live without rewriting it. |
+| `--loc-refresh` | off | — | `--loc-cached` | Requires `--loc`. Scan live and atomically save `.ripseek/loc-v1.json`, replacing any existing snapshot. |
 
 
 ### Repository line counts
@@ -47,7 +47,14 @@ ripseek index . --loc --loc-refresh
 ripseek index . --loc --loc-cached --json
 ```
 
-Live reports group physical lines by case-insensitive extension and include an extensionless group. Code counts include comments and all other nonblank lines. The scan respects ignore rules, skips NUL-containing files, and needs no graph index. The cached snapshot reflects the last explicit refresh. Ordinary `index` builds do not refresh it. Use `ripseek -c '\S' . --loc` to apply search file filters to a live report.
+Live reports group physical lines by case-insensitive extension and include a `(no extension)` group. Code counts include comments and all other nonblank lines; blank lines are tracked separately. The scan respects ignore rules, skips NUL-containing files, and needs no graph index. The LOC walker always filters only `.git` and `.ripseek` directories (other directories follow ignore rules) rather than the full `map`/`index`/`pack` hard-skip list. Use `ripseek -c '\S' . --loc` to apply search filters (`--ext`, `--type`, `--glob`, `--max-filesize`, `--hidden`, `--no-ignore`, `--follow`) to a live report.
+
+Cached snapshots use `.ripseek/loc-v1.json` and have no source-freshness tracking:
+
+- **`index --loc`** (or `-c PATTERN --loc`) scans live and does not read or write the snapshot.
+- **`--loc-cached`** reads a snapshot only when present and structurally valid. On a missing snapshot it warns `LOC snapshot unavailable (...); scanning live files`, scans live, and atomically **seeds** `.ripseek/loc-v1.json` so a later cached call can reuse it. If a snapshot exists but is malformed or internally invalid (for example a zero-file group, `code + blank != total`, or count overflow), it warns and scans live **without rewriting** that file; run `--loc-refresh` to repair it.
+- **`--loc-refresh`** always scans live and atomically writes/replaces `.ripseek/loc-v1.json`.
+- Ordinary `index` builds, `impact`, `pack`, and searches never touch the LOC snapshot. Snapshots reflect the last write, not current files, so refresh after source changes.
 
 ### Quick-start recipes
 
@@ -96,15 +103,18 @@ ripseek index --stats --json
 
 ### `.ripseek/index.bin` format
 
-Version 2 adds a sorted symbol ID table for exact name lookups. Run `ripseek index` to rebuild a version 1 archive from source. An unchanged version 2 index keeps its archive and sidecars when all file metadata matches.
+Version 2 adds a sorted symbol-name postings table (`symbol_ids_by_name` / `symbols_named`) for exact name lookups without scanning every symbol. A schema-version-1 archive is rebuilt from source by a normal `ripseek index` run (and `--check` reports it stale/corrupt/incompatible rather than silently reusing it).
 
 - **64-byte header:** magic `RIPIDX\0\0`, schema version `2`, flags `0`, payload length, reserved `0`, SHA-256 checksum.
-- **Payload:** zero-copy `rkyv`-archived symbol and CSR (Compressed Sparse Row) call-graph data, mapped via `memmap2` so the OS page cache handles paging outside heap RSS.
-- **Sidecars (`index.stamp` / `index.meta`):** best-effort JSON sidecars let `ripseek` skip re-hashing unchanged index payloads and run metadata-first freshness checks before reading bytes from disk; `index.meta` also records per-file grammar-pack digests so cached files are re-extracted after a pack changes.
+- **Payload:** zero-copy `rkyv`-archived symbol, import, raw-call, and CSR (Compressed Sparse Row) call-graph data plus the sorted name postings, mapped via `memmap2` so the OS page cache handles paging outside heap RSS.
+- **Sidecars (`index.stamp` / `index.meta`):** best-effort JSON sidecars let `ripseek` skip re-hashing unchanged index payloads and run metadata-first freshness checks before reading bytes from disk; `index.meta` records per-file hash, size, nonzero modification time, language, and optional grammar-pack digest.
+- **Unchanged-archive reuse:** a normal build keeps the existing version 2 `index.bin` and sidecars byte-for-byte when candidates are strictly sorted and match the archive and `index.meta` one-to-one on path, language, grammar digest, size, nonzero mtime, and SHA-256 hash. The summary reports `files_indexed: 0`, `files_reused` equal to total files, `files_removed: 0`, `files_added: 0`, `files_modified: 0`, the existing symbol/import/edge counts and index size, `schema_version: 2`, and `rebuilt`/`full_rebuild: false` without rewriting anything.
 - **Bounded edge fanout:** symbols with `<= 32` definitions (`MAX_CROSS_FILE_FANOUT = 32`) link across all matching files; high-fanout generic names link only **same-file** and **imported-file** definitions to prevent `O(N²)` edge/size/RAM blow-ups on large repos.
-- **Parallel incremental builds:** file extraction runs in parallel on `rayon` with per-worker tree-sitter parsers and TTY-only progress output; unchanged files are reused by SHA-256 content hash and recorded pack digests.
-- **Automatic read-only reuse:** when a fresh `.ripseek/index.bin` exists, `sym`, `map`, `search --shape`, and `edit` (non-blocking public-API caller warnings) reuse it automatically — including via the shared warm MCP cache — and silently fall back to disk when missing, stale, or corrupt. `pack` also uses a fresh index but falls back to disk scoring instead of reporting an error. Nothing is ever indexed implicitly.
-- **Hard-skipped directories:** `.git`, `target`, `node_modules`, `build`, `.gradle`, and `.ripseek`.
+- **Parallel incremental builds:** file extraction runs in parallel on `rayon` with per-worker tree-sitter parsers and TTY-only progress output; unchanged files are reused by SHA-256 content hash and recorded pack digests. `rebuilt` and `full_rebuild` are equal booleans in JSON build output: both are `true` when no existing mapped archive was loaded for incremental reuse (first build, `--rebuild`, or unreadable archive), and `false` when one was loaded (including unchanged reuse and incremental updates).
+- **Automatic read-only reuse:** when a fresh `.ripseek/index.bin` exists, `sym`, `map`, `search --shape`, and `edit` (non-blocking public-API caller warnings) reuse it automatically — including via the shared warm MCP cache — and silently fall back to disk when missing, stale, corrupt, or out of scope. `pack` also uses a fresh index for its workspace root but falls back to disk scoring instead of reporting an error. Nothing is ever indexed implicitly and no reuse tool writes to `.ripseek/`.
+- **Freshness validation:** candidate index roots are checked in order (scope directory or the file's parent, canonical cwd when it contains the scope, then the nearest ancestor owning `.ripseek/index.bin`), and the first validated fresh index wins. A strictly sorted archive with an exact one-to-one file set matching sidecar path, language, grammar digest, size, nonzero mtime, and hash validates without building path maps; if the file set changed, sidecars are missing/invalid, or the archive is unsorted, validation falls back to reading and hashing sources (and lazy unordered file-ID lookup for unsorted archives). Any failure returns no index so callers take their disk path.
+- **Scope confinement:** the requested scope must be inside the index root, and an explicit file scope must actually be covered by the index; otherwise reuse falls back to disk for that scope.
+- **Hard-skipped directories:** `.git`, `target`, `node_modules`, `build`, `.gradle`, `.ripseek`, `dist`, `.next`, `venv`, `.venv`, `__pycache__`, and `vendor` (case-insensitive below the walk root, not the root itself). `index` builds, `map`, and `pack` fallback share this list; LOC scans only hard-filter `.git` and `.ripseek`.
 
 ## `ripseek impact <SYMBOL> [PATH]` (aliases `graph`, `deps`)
 
@@ -161,9 +171,9 @@ ripseek impact validate_token --json
 ### Behavior
 
 - Runs read-only local Heat Kernel (`hk-relax`) blast-radius analysis over `.ripseek/index.bin`, surfacing direct callers, transitive callers, callees, transitive callees, linked tests (grouped by path), and API/type/import contracts.
-- Requires an existing index (exits `2` if missing, corrupt, unknown, or ambiguous).
+- Requires an existing valid index. Missing/corrupt/IO failures report an actionable hint (`ripseek index` or `ripseek index --rebuild` for corrupt archives); unknown and ambiguous symbols exit `2`, with close name suggestions in the message and, for ambiguity, `use --file <PATH>` plus the matching locations when a `--file` path selects one definition.
 - `hk-relax` runtime is bounded by diffusion time `t` and tolerance `epsilon` rather than total repo size `N`, keeping results tightly focused around the target symbol without leaking score into generic utility hubs (`log`, `Error`, `String`).
-- `--file` disambiguates symbols with the same name defined in multiple files.
+- `--file` disambiguates symbols with the same name defined in multiple files. Over MCP, recovery metadata uses `symbol_not_found` (parameter `symbol`, suggestions like ``Set symbol to `<name>`.``), `ambiguous_symbol` (parameter `file`, a suggestion only when a path filter would select one definition), `invalid_argument` for an empty symbol, and `index_missing`/`index_corrupt`/`index_io` for index failures.
 
 ### Changed-files impact
 
@@ -239,9 +249,11 @@ ripseek pack --query "auth middleware" --max-tokens 512 --json
 
 ### Behavior
 
-- Selects the highest-value, non-redundant code snippets within `--max-tokens`. When `.ripseek/index.bin` is fresh and valid, it uses lexical seeding, graph expansion, Heat Kernel diffusion, and QUBO + greedy/2-opt optimization over the indexed graph. When the index is missing, stale, or corrupt, it falls back to scanning the workspace directly with Tree-sitter symbol extraction and file-path keyword scoring without creating an index.
-- Keeps full bodies for hot targets and signatures for other candidates, and drops generated/boilerplate code and near-duplicates using the same density/clone heuristics; the strict rendered token cap is enforced on both paths.
-- An existing index is optional. Invalid `--max-tokens` values, an empty or stopword-only query, or a missing root exit `2`; a missing/corrupt index does not cause an error because `pack` falls back to disk scoring. A budget too small for even the rendered envelope yields empty output and exits `0`.
+- Selects the highest-value, non-redundant code snippets within `--max-tokens`. When `.ripseek/index.bin` is fresh and valid for the workspace root, it uses lexical seeding, bounded graph expansion, Heat Kernel diffusion, and QUBO + greedy/2-opt optimization over the indexed graph. When the index is missing, stale, corrupt, or out of scope, it falls back to scanning the workspace directly with Tree-sitter symbol extraction and file-path/body keyword scoring without creating an index.
+- **Indexed path bounds:** file-path and import-signature token sets are built once per file, lexical hits are normalized by the global maximum, and the top 8 non-generated lexical symbols seed bounded graph expansion and up to 3 `hk-relax` diffusions. Roles are grouped by path and read through a one-file source cache; generated/boilerplate snippets and clones are dropped, the candidate pool is capped at 260 roles and 200 QUBO candidates, and source reads are capped at 2 MiB.
+- **Fallback path bounds:** uses the same ignore-aware walker and full hard-skip directory list as `index` builds. It retains the top 3 lexical seeds plus a bounded min-max heap of up to 200 signature-scored candidates; if the heap overflows and the final lexical maximum differs from the initial normalizer, it replays the scan once at the exact scale. Generated/boilerplate snippets and clones are dropped, and the fallback reuses the same QUBO/selection/render pipeline without writing an index.
+- Keeps full bodies for hot targets and signatures for other candidates, and drops generated/boilerplate code and near-duplicates using the same density/clone heuristics; the strict rendered token cap is enforced on both paths by dropping trailing selected snippets until the rendered envelope fits (or returning empty output).
+- An existing index is optional. Invalid `--max-tokens` values, an empty or stopword-only query, or a missing root exit `2`; a missing/corrupt index does not cause an error because `pack` falls back to disk scoring. A budget too small for even the rendered envelope yields empty output and exits `0`. The JSON `stats.diffusion` block reports iterations, visited nodes, and whether diffusion truncated; fallback reports zero diffusion work and its own bounded candidate/drop counts.
 
 ## Architecture flow diagram
 
@@ -255,17 +267,23 @@ ripseek index .                        ripseek impact <SYMBOL> [--json]         
 scan files                                     ▼                                   ├─ yes: mmap index → lexical seed →
   │  (skip .git, target,                load + validate                                   hk-relax → QUBO/greedy/2-opt
   │   node_modules, build,              .ripseek/index.bin                           └─ no: disk Tree-sitter symbols +
-  │   .gradle, .ripseek;                (explicit valid index required;                     path keyword scoring
-  │   incremental SHA-256 reuse)         git diff for --changed/test)                            │
-      ▼                                        │                                            ▼
-build .ripseek/index.bin                        ▼                             snippets (full/signature) within strict
-  (rkyv + memmap2, CSR graph)          impact report / linked test commands    --max-tokens; boilerplate/clones dropped;
-      │                                (test runs Cargo unless --dry-run)     never writes .ripseek/index.bin
+  │   .gradle, .ripseek, dist,          (explicit valid index required;                     path/body keyword scoring
+  │   .next, venv, .venv,               git diff for --changed/test)                            │
+  │   __pycache__, vendor;                                                                    ▼
+  │   incremental SHA-256 reuse;        output + recovery metadata               snippets (full/signature) within strict
+  │   unchanged archive/sidecars        impact report / linked test commands      --max-tokens; boilerplate/clones dropped;
+  │   kept without rewriting)           (test runs Cargo unless --dry-run)         never writes .ripseek/index.bin
+      ▼
+build .ripseek/index.bin
+  (rkyv + memmap2, CSR graph,
+   schema v2 sorted name postings)
       │
-      └── LOC separately: index --loc / -c PATTERN --loc scan live; --loc-refresh writes .ripseek/loc-v1.json
+      └── LOC separately: index --loc / -c PATTERN --loc scan live; --loc-refresh writes .ripseek/loc-v1.json;
+          --loc-cached reuses a valid snapshot, warns + live-scans and seeds a missing one, and leaves an
+          existing invalid snapshot untouched
 ```
 
-**MCP (`serve --mcp`) architecture.** One warm lazy validated index cache per workspace backs `impact`, `pack`, `sym`, `map`, `search --shape`, and `edit`. `impact` requires a valid index and returns the `ripseek index` / `--rebuild` hint when it is missing or corrupt; `pack` uses a fresh index when available and otherwise falls back to disk scoring without creating one; reuse tools (`sym`, `map`, `search --shape`, `edit`) fall back to disk parsing. `index` builds invalidate the cache before and after rebuilding, and `index` also exposes `loc`/`loc_cached`/`loc_refresh` for LOC reports and snapshots. The server never auto-builds the index and never downloads/installs optional grammar packs; grammar lookups refresh per request. `test`, `err`, `setup`, `lang`, and `update` are CLI-only.
+**MCP (`serve --mcp`) architecture.** One warm lazy validated index cache per workspace backs `impact`, `pack`, `sym`, `map`, `search --shape`, and `edit`. Cache hits recheck the index file stamp (length + mtime); on load, stamp-before/stamp-after checks retry a concurrently rebuilt file up to four times so a stale mapping is never cached, and load errors invalidate the entry. `impact` uses an inline fast path only when the cache is already warm with a matching stamp and otherwise runs on the CPU bridge; it requires a valid index and returns structured recovery metadata (`index_missing`, `index_corrupt`, or `index_io`, with `next_call` for missing/corrupt) plus the appropriate hint. `pack` uses a fresh index when available and otherwise falls back to disk scoring without creating one; reuse tools (`sym`, `map`, `search --shape`, `edit`) fall back to disk parsing. `index` builds invalidate the cache before and after rebuilding. The `index` tool also exposes `loc`/`loc_cached`/`loc_refresh` for LOC reports and snapshots: snapshot-reading/writing modes validate the `.ripseek/loc-v1.json` path stays confined, return warnings in a separate content block, and leave the graph cache warm. The server never auto-builds the index and never downloads/installs optional grammar packs; grammar lookups refresh per request. `test`, `err`, `setup`, `lang`, and `update` are CLI-only.
 
 ## Honesty note: syntax-level, not a compiler or LSP
 
@@ -273,9 +291,10 @@ build .ripseek/index.bin                        ▼                             
 
 ## Warnings, error cases & exit codes
 
-- Exit `0`: index build/stats/`--check fresh`/`--loc` succeeded; `impact` (symbol or `--changed`) completed; `test --dry-run`, empty test selection, or passing targets; `pack` completed, including zero-index disk fallback and a too-small token budget.
+- Exit `0`: index build/stats/`--check fresh`/`--loc` succeeded; `impact` (symbol or `--changed`) completed; `test --dry-run`, empty test selection, or passing targets; `pack` completed, including zero-index disk fallback and a too-small token budget. An unchanged-archive index build succeeds with all files reused and no rewrite.
 - Exit `2`: missing/corrupt index where required (`index --stats`/`--check`, `impact`, `test`) or git failure (`impact --changed`, `test`); unknown/ambiguous symbol (`impact`); invalid `--depth`/`--time`/`--epsilon` (`impact`) or `--loc-*` (`index`); empty/stopword-only query, `--max-tokens 0`, or missing/invalid root (`pack`); invalid size/threads values; or spawn failure (`test`). A missing/corrupt index is not an exit-`2` condition for `pack`, which falls back to disk scoring.
-- `test` returns the first failing selected Cargo target's exit code; `index --stats` and `--check` load read-only and exit `2` instead of overwriting; run a default build to repair a stale/corrupt index.
+- `index --check` exits `2` on missing, stale, or corrupt indexes and prints ``Hint: Run `ripseek index` for the same project root.`` (or `--rebuild` for corrupt) to stderr; MCP equivalents return a tool error with category `index_missing`, `index_stale`, or `index_corrupt` and, when actionable, `next_call` (`{"name":"index","arguments":{}}` or `{"rebuild":true}`). `index --stats` loads read-only and exits `2` only when loading fails (missing/corrupt/IO), without overwriting or checking source freshness; `--check` performs the source freshness check.
+- `test` returns the first failing selected Cargo target's exit code.
 
 ## When to use this vs...
 
