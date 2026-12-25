@@ -360,7 +360,7 @@ fn neighbor_slice<'a>(
                 direction,
                 DiffusionDirection::Callers | DiffusionDirection::Both
             ) {
-                if let Some(callers) = index.callers(node as usize) {
+                if let Some(callers) = index.callers_iter(node as usize) {
                     neighbors.extend(callers);
                 }
             }
@@ -368,7 +368,7 @@ fn neighbor_slice<'a>(
                 direction,
                 DiffusionDirection::Callees | DiffusionDirection::Both
             ) {
-                if let Some(callees) = index.callees(node as usize) {
+                if let Some(callees) = index.callees_iter(node as usize) {
                     neighbors.extend(callees);
                 }
             }

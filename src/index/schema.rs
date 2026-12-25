@@ -11,7 +11,7 @@ use rkyv::{Archive, Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
 /// Current on-disk schema version (stored in the binary header).
-pub const SCHEMA_VERSION: u32 = 1;
+pub const SCHEMA_VERSION: u32 = 2;
 
 /// Cross-file names defined more often than this are treated as ambiguous
 /// generic names (`get`, `new`, `run`, ...) and only linked to files that the
@@ -89,6 +89,8 @@ pub struct ImportEntry {
 pub struct Index {
     pub files: Vec<FileEntry>,
     pub symbols: Vec<SymbolEntry>,
+    /// Symbol IDs sorted by name, then by ID; names stay in the symbol table.
+    pub symbol_ids_by_name: Vec<u32>,
     pub imports: Vec<ImportEntry>,
     /// CSR row offsets into [`Index::raw_call_names`], one row per symbol.
     pub raw_call_offsets: Vec<u32>,
@@ -105,7 +107,7 @@ pub struct Index {
 }
 
 impl Index {
-    /// Construct an index from tables and raw calls; CSR edges start empty.
+    /// Construct an index from tables and raw calls; derived tables start empty.
     pub fn new(
         files: Vec<FileEntry>,
         symbols: Vec<SymbolEntry>,
@@ -116,6 +118,7 @@ impl Index {
         Self {
             files,
             symbols,
+            symbol_ids_by_name: Vec::new(),
             imports,
             raw_call_offsets,
             raw_call_names,
@@ -161,7 +164,7 @@ impl Index {
         )
     }
 
-    /// Resolve raw call names to symbol IDs and rebuild both CSR directions.
+    /// Rebuild the name postings and resolve raw calls into both CSR directions.
     ///
     /// Resolution is best-effort and deterministic: an identifier resolves to
     /// same-file definitions when any exist. Otherwise names defined in at
@@ -289,6 +292,11 @@ impl Index {
             }
         }
 
+        let mut symbol_ids_by_name: Vec<u32> = (0..symbol_count as u32).collect();
+        symbol_ids_by_name
+            .sort_unstable_by_key(|&id| (self.symbols[id as usize].name.as_str(), id));
+
+        self.symbol_ids_by_name = symbol_ids_by_name;
         self.callee_offsets = callee_offsets;
         self.callee_targets = callee_targets;
         self.caller_offsets = caller_offsets;
@@ -345,6 +353,13 @@ impl Index {
                 ));
             }
         }
+
+        validate_name_postings(
+            self.symbol_ids_by_name.iter().copied(),
+            self.symbol_ids_by_name.len(),
+            symbol_count,
+            |id| self.symbols.get(id).map(|symbol| symbol.name.as_str()),
+        )?;
 
         for (index, import) in self.imports.iter().enumerate() {
             let Some(file) = self.files.get(import.file_id as usize) else {
@@ -411,7 +426,7 @@ impl Index {
     }
 }
 
-/// Convenience zero-copy adjacency helpers on the validated archived schema.
+/// Convenience zero-copy lookup and adjacency helpers on the validated archive.
 impl ArchivedIndex {
     pub fn file_count(&self) -> usize {
         self.files.len()
@@ -433,45 +448,51 @@ impl ArchivedIndex {
         self.callee_targets.len()
     }
 
+    /// Exact name matches in symbol-table order, including duplicate names.
+    pub fn symbols_named(&self, name: &str) -> impl ExactSizeIterator<Item = &ArchivedSymbolEntry> {
+        let symbols = self.symbols.as_slice();
+        let postings = self.symbol_ids_by_name.as_slice();
+        let symbol = move |id: &rkyv::Archived<u32>| &symbols[id.to_native() as usize];
+        let start = postings.partition_point(|id| symbol(id).name.as_str() < name);
+        let len = postings[start..].partition_point(|id| symbol(id).name.as_str() == name);
+        postings[start..start + len].iter().map(symbol)
+    }
+
     /// Forward adjacency (`callees`) for a symbol ID.
     pub fn callees(&self, symbol_id: usize) -> Option<Vec<u32>> {
-        if symbol_id.checked_add(1)? >= self.callee_offsets.len() {
-            return None;
-        }
-        let offsets = self.callee_offsets.as_slice();
-        let start = offsets[symbol_id].to_native() as usize;
-        let end = offsets[symbol_id + 1].to_native() as usize;
-        let targets = self.callee_targets.as_slice();
-        if start > end || end > targets.len() {
-            return None;
-        }
-        Some(
-            targets[start..end]
-                .iter()
-                .map(|id| id.to_native())
-                .collect(),
-        )
+        self.callees_iter(symbol_id).map(Iterator::collect)
     }
 
     /// Reverse adjacency (`callers`) for a symbol ID.
     pub fn callers(&self, symbol_id: usize) -> Option<Vec<u32>> {
-        if symbol_id.checked_add(1)? >= self.caller_offsets.len() {
-            return None;
-        }
-        let offsets = self.caller_offsets.as_slice();
-        let start = offsets[symbol_id].to_native() as usize;
-        let end = offsets[symbol_id + 1].to_native() as usize;
-        let sources = self.caller_sources.as_slice();
-        if start > end || end > sources.len() {
-            return None;
-        }
-        Some(
-            sources[start..end]
-                .iter()
-                .map(|id| id.to_native())
-                .collect(),
-        )
+        self.callers_iter(symbol_id).map(Iterator::collect)
     }
+
+    /// Iterate forward adjacency directly from the archived row.
+    pub fn callees_iter(
+        &self,
+        symbol_id: usize,
+    ) -> Option<impl ExactSizeIterator<Item = u32> + '_> {
+        archived_edges(&self.callee_offsets, &self.callee_targets, symbol_id)
+    }
+
+    /// Iterate reverse adjacency directly from the archived row.
+    pub fn callers_iter(
+        &self,
+        symbol_id: usize,
+    ) -> Option<impl ExactSizeIterator<Item = u32> + '_> {
+        archived_edges(&self.caller_offsets, &self.caller_sources, symbol_id)
+    }
+}
+
+fn archived_edges<'a>(
+    offsets: &[rkyv::Archived<u32>],
+    edges: &'a [rkyv::Archived<u32>],
+    symbol_id: usize,
+) -> Option<impl ExactSizeIterator<Item = u32> + 'a> {
+    let start = offsets.get(symbol_id)?.to_native() as usize;
+    let end = offsets.get(symbol_id + 1)?.to_native() as usize;
+    Some(edges.get(start..end)?.iter().map(|id| id.to_native()))
 }
 
 fn raw_call_slice<'a>(
@@ -587,6 +608,33 @@ where
     Ok(())
 }
 
+fn validate_name_postings<'a>(
+    ids: impl IntoIterator<Item = u32>,
+    posting_count: usize,
+    symbol_count: usize,
+    name_at: impl Fn(usize) -> Option<&'a str>,
+) -> Result<(), String> {
+    if posting_count != symbol_count {
+        return Err(format!(
+            "expected {symbol_count} symbol name postings, found {posting_count}"
+        ));
+    }
+    // Strict ordering and one in-bounds posting per row also prove completeness.
+    let mut previous = None;
+    for id in ids {
+        let name = name_at(id as usize)
+            .ok_or_else(|| format!("symbol name posting {id} is out of bounds"))?;
+        let key = (name, id);
+        if previous.is_some_and(|previous| previous >= key) {
+            return Err(format!(
+                "symbol name posting {id} is out of order or duplicated"
+            ));
+        }
+        previous = Some(key);
+    }
+    Ok(())
+}
+
 /// Validate the archived schema after safe `bytecheck` validation.
 pub fn validate_archived(index: &ArchivedIndex) -> Result<(), String> {
     let file_count = index.files.len();
@@ -647,6 +695,13 @@ pub fn validate_archived(index: &ArchivedIndex) -> Result<(), String> {
             ));
         }
     }
+
+    validate_name_postings(
+        index.symbol_ids_by_name.iter().map(|id| id.to_native()),
+        index.symbol_ids_by_name.len(),
+        symbol_count,
+        |id| symbols.get(id).map(|symbol| symbol.name.as_str()),
+    )?;
 
     for (import_index, import) in index.imports.as_slice().iter().enumerate() {
         let file_id = import.file_id.to_native() as usize;
@@ -794,6 +849,90 @@ mod tests {
         assert_eq!(index.callers(usize::MAX), None);
         assert_eq!(index.raw_calls(2).expect("raw calls"), ["helper", "main"]);
         assert!(index.validate().is_ok());
+    }
+
+    #[test]
+    fn archived_name_postings_preserve_duplicates_and_filter_impact_by_file() {
+        let index = build_test_index(
+            vec![file("z.rs", 20), file("src/a.rs", 20)],
+            vec![
+                symbol(0, 0, "same", 1, 1),
+                symbol(1, 0, "zebra", 5, 5),
+                symbol(2, 1, "same", 4, 4),
+                symbol(3, 1, "alpha", 10, 10),
+                symbol(4, 1, "same", 9, 9),
+            ],
+            vec![vec![]; 5],
+        );
+        assert_eq!(index.symbol_ids_by_name, [3, 0, 2, 4, 1]);
+        let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&index).unwrap();
+        let archived = rkyv::access::<ArchivedIndex, rkyv::rancor::Error>(&bytes).unwrap();
+        validate_archived(archived).unwrap();
+
+        let ids: Vec<_> = archived
+            .symbols_named("same")
+            .map(|s| s.id.to_native())
+            .collect();
+        assert_eq!(ids, [0, 2, 4]);
+        assert_eq!(archived.symbols_named("sam").len(), 0);
+        assert_eq!(
+            archived
+                .symbols_named("alpha")
+                .next()
+                .unwrap()
+                .id
+                .to_native(),
+            3
+        );
+        assert_eq!(
+            archived
+                .symbols_named("zebra")
+                .next()
+                .unwrap()
+                .id
+                .to_native(),
+            1
+        );
+
+        use crate::index::graph::resolve_symbol;
+        assert_eq!(resolve_symbol(archived, "same", Some("./z.rs")), Ok(0));
+        assert_eq!(
+            resolve_symbol(archived, "same", None).unwrap_err(),
+            "symbol 'same' is ambiguous; use --file <PATH> (matches: src/a.rs:4, src/a.rs:9, z.rs:1)"
+        );
+        assert_eq!(
+            resolve_symbol(archived, "same", Some("a.rs")).unwrap_err(),
+            "symbol 'same' is still ambiguous (src/a.rs:4, src/a.rs:9)"
+        );
+    }
+
+    #[test]
+    fn rejects_incomplete_duplicate_unsorted_and_out_of_bounds_name_postings() {
+        let mut index = build_test_index(
+            vec![file("lib.rs", 3)],
+            vec![
+                symbol(0, 0, "same", 1, 1),
+                symbol(1, 0, "same", 2, 2),
+                symbol(2, 0, "alpha", 3, 3),
+            ],
+            vec![vec![]; 3],
+        );
+        for postings in [
+            vec![2, 0],
+            vec![2, 0, 0],
+            vec![2, 1, 0],
+            vec![0, 1, 2],
+            vec![2, 0, 3],
+        ] {
+            index.symbol_ids_by_name = postings;
+            assert!(index.validate().unwrap_err().contains("name posting"));
+
+            let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&index).unwrap();
+            let archived = rkyv::access::<ArchivedIndex, rkyv::rancor::Error>(&bytes).unwrap();
+            assert!(validate_archived(archived)
+                .unwrap_err()
+                .contains("name posting"));
+        }
     }
 
     #[test]

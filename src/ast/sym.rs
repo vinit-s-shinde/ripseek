@@ -170,11 +170,11 @@ fn find_indexed_matches(
     let files = archived.files.as_slice();
     let mut matches = Vec::new();
 
-    for symbol in archived.symbols.as_slice() {
+    for symbol in archived.symbols_named(name) {
         let kind = symbol.kind.as_str();
         // `impl` blocks have synthetic names derived from their signature;
         // never match them as user-requested symbols.
-        if kind == "impl" || symbol.name.as_str() != name {
+        if kind == "impl" {
             continue;
         }
         let file_id = symbol.file_id.to_native() as usize;
@@ -629,6 +629,41 @@ mod tests {
         assert!(output.contains("function alpha"), "{output}");
         assert!(output.contains("function beta"), "{output}");
         assert_eq!(output.matches("== ").count(), 2, "{output}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn indexed_name_postings_match_disk_for_duplicate_batched_and_scoped_queries() {
+        let dir = temp_dir("index-postings");
+        write_file(&dir, "z.rs", "pub fn shared() {}\npub fn other() {}\n");
+        write_file(&dir, "src/a.rs", "pub fn shared() {}\n\nfn shared() {}\n");
+        let scopes = [dir.clone(), dir.join("src"), dir.join("src/a.rs")];
+        let names = ["shared", "qwertyuiopasdf", "other", "shared"].map(str::to_owned);
+        let outputs = || {
+            let mut outputs = Vec::new();
+            for root in &scopes {
+                for json in [false, true] {
+                    for signature_only in [false, true] {
+                        outputs.push(sym_text_many(root, &names, json, signature_only).unwrap());
+                        outputs.push(sym_text(root, "shared", json, signature_only).unwrap());
+                    }
+                }
+            }
+            outputs
+        };
+        let disk = outputs();
+        crate::index::build_index(&dir, false).unwrap();
+        for root in &scopes {
+            assert!(FreshIndex::open(root, None).is_some(), "{root:?}");
+        }
+        assert_eq!(outputs(), disk);
+
+        let path = crate::index::store::index_path(&dir);
+        let mut bytes = fs::read(&path).unwrap();
+        bytes[8..12].copy_from_slice(&(crate::index::SCHEMA_VERSION - 1).to_le_bytes());
+        fs::write(&path, bytes).unwrap();
+        assert!(FreshIndex::open(&dir, None).is_none());
+        assert_eq!(outputs(), disk);
         let _ = fs::remove_dir_all(&dir);
     }
 

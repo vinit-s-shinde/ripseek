@@ -82,7 +82,7 @@ fn build_indexes_supported_sources_with_skip_rules_and_compact_summary() {
     assert_eq!(record["imports"], 0);
     assert_eq!(record["edges"], 2);
     assert_eq!(record["index_size"], index_file_size(&dir));
-    assert_eq!(record["schema_version"], 1);
+    assert_eq!(record["schema_version"], ripseek::index::SCHEMA_VERSION);
     assert_eq!(record["rebuilt"], false);
     assert_eq!(record["full_rebuild"], false);
     assert!(record["elapsed_ms"].is_number(), "{record}");
@@ -200,7 +200,13 @@ fn stats_reports_counts_schema_version_and_size_without_rebuilding() {
     assert!(text.contains("symbols 4"), "{text}");
     assert!(text.contains("imports 0"), "{text}");
     assert!(text.contains("edges 2"), "{text}");
-    assert!(text.contains("schema version 1"), "{text}");
+    assert!(
+        text.contains(&format!(
+            "schema version {}",
+            ripseek::index::SCHEMA_VERSION
+        )),
+        "{text}"
+    );
     assert!(text.contains(&format!("size {size} bytes")), "{text}");
 
     let json = ripseek(dir.path(), &["index", "--stats", "--json"]);
@@ -212,7 +218,7 @@ fn stats_reports_counts_schema_version_and_size_without_rebuilding() {
     assert_eq!(record["imports"], 0);
     assert_eq!(record["raw_calls"], 2);
     assert_eq!(record["edges"], 2);
-    assert_eq!(record["schema_version"], 1);
+    assert_eq!(record["schema_version"], ripseek::index::SCHEMA_VERSION);
     assert_eq!(record["index_size"], size);
     assert!(record["raw_calls"].is_u64());
 
@@ -266,7 +272,7 @@ fn check_reports_missing_fresh_stale_corrupt_and_old_schema_without_writing() {
     assert_eq!(record["modified"], 0);
     assert_eq!(record["removed"], 0);
     assert_eq!(record["files_total"], 2);
-    assert_eq!(record["schema_version"], 1);
+    assert_eq!(record["schema_version"], ripseek::index::SCHEMA_VERSION);
     assert_eq!(record["index_size"], size);
     assert!(record["message"].is_null());
 
@@ -274,7 +280,13 @@ fn check_reports_missing_fresh_stale_corrupt_and_old_schema_without_writing() {
     assert_eq!(fresh_human.status.code(), Some(0));
     let text = stdout(&fresh_human);
     assert!(text.contains("index: fresh"), "{text}");
-    assert!(text.contains("schema version 1"), "{text}");
+    assert!(
+        text.contains(&format!(
+            "schema version {}",
+            ripseek::index::SCHEMA_VERSION
+        )),
+        "{text}"
+    );
 
     // Change one file, add one, delete one; --check must not rewrite the index.
     dir.write(
@@ -292,7 +304,7 @@ fn check_reports_missing_fresh_stale_corrupt_and_old_schema_without_writing() {
     assert_eq!(record["modified"], 1);
     assert_eq!(record["removed"], 1);
     assert_eq!(record["files_total"], 2);
-    assert_eq!(record["schema_version"], 1);
+    assert_eq!(record["schema_version"], ripseek::index::SCHEMA_VERSION);
     assert_eq!(
         fs::read(dir.path().join(".ripseek").join("index.bin")).unwrap(),
         valid_bytes,

@@ -234,20 +234,10 @@ fn analyze_changed_with_index(
                         && symbol.end_line.to_native() >= range.start_line
                 })
         }) {
-            if let Some(meta) = index_graph::symbol_meta(index, symbol.id.to_native()) {
-                let public = index_graph::is_public_symbol(&meta);
+            if let Some(meta) = index_graph::symbol_meta_ref(index, symbol.id.to_native()) {
                 changed_symbols
                     .entry(meta.id)
-                    .or_insert_with(|| ImpactTarget {
-                        id: meta.id,
-                        name: meta.name,
-                        kind: meta.kind,
-                        path: meta.path,
-                        line: meta.start_line,
-                        end_line: meta.end_line,
-                        signature: meta.signature,
-                        public,
-                    });
+                    .or_insert_with(|| impact_target(&meta));
             }
         }
     }
@@ -409,27 +399,18 @@ pub fn analyze_impact_id(
     if options.depth == 0 {
         return Err("depth must be at least 1".to_string());
     }
-    let Some(target_meta) = index_graph::symbol_meta(index, target_id) else {
+    let Some(target_meta) = index_graph::symbol_meta_ref(index, target_id) else {
         return Err(format!(
             "target symbol {target_id} is missing from the index"
         ));
     };
-    let target = ImpactTarget {
-        id: target_meta.id,
-        name: target_meta.name.clone(),
-        kind: target_meta.kind.clone(),
-        path: target_meta.path.clone(),
-        line: target_meta.start_line,
-        end_line: target_meta.end_line,
-        signature: target_meta.signature.clone(),
-        public: index_graph::is_public_symbol(&target_meta),
-    };
+    let target = impact_target(&target_meta);
 
     let caller_distances = traverse(target_id, options.depth, |node| {
-        index.callers(node as usize).unwrap_or_default()
+        index.callers_iter(node as usize).into_iter().flatten()
     });
     let callee_distances = traverse(target_id, options.depth, |node| {
-        index.callees(node as usize).unwrap_or_default()
+        index.callees_iter(node as usize).into_iter().flatten()
     });
 
     let config = DiffusionConfig::new(DiffusionDirection::Both)
@@ -527,13 +508,25 @@ pub fn analyze_impact_named(
     analyze_impact_id(index, target_id, options)
 }
 
-fn traverse<F>(start: u32, depth: usize, mut neighbors: F) -> BTreeMap<u32, usize>
-where
-    F: FnMut(u32) -> Vec<u32>,
-{
+fn impact_target(meta: &index_graph::SymbolMetaRef<'_>) -> ImpactTarget {
+    ImpactTarget {
+        id: meta.id,
+        name: meta.name.to_owned(),
+        kind: meta.kind.to_owned(),
+        path: meta.path.to_owned(),
+        line: meta.start_line,
+        end_line: meta.end_line,
+        signature: meta.signature.to_owned(),
+        public: meta.is_public(),
+    }
+}
+
+fn traverse<I: Iterator<Item = u32>>(
+    start: u32,
+    depth: usize,
+    mut neighbors: impl FnMut(u32) -> I,
+) -> BTreeMap<u32, usize> {
     let mut distances = BTreeMap::new();
-    let mut seen = BTreeSet::new();
-    seen.insert(start);
     let mut queue = VecDeque::new();
     queue.push_back((start, 0usize));
     while let Some((node, distance)) = queue.pop_front() {
@@ -541,12 +534,14 @@ where
             continue;
         }
         for next in neighbors(node) {
-            if !seen.insert(next) {
+            if next == start {
                 continue;
             }
-            let next_distance = distance + 1;
-            distances.insert(next, next_distance);
-            queue.push_back((next, next_distance));
+            if let std::collections::btree_map::Entry::Vacant(entry) = distances.entry(next) {
+                let next_distance = distance + 1;
+                entry.insert(next_distance);
+                queue.push_back((next, next_distance));
+            }
         }
     }
     distances
@@ -577,14 +572,14 @@ fn split_nodes(
     let mut direct = Vec::new();
     let mut transitive = Vec::new();
     for (&id, &distance) in distances {
-        let Some(meta) = index_graph::symbol_meta(index, id) else {
+        let Some(meta) = index_graph::symbol_meta_ref(index, id) else {
             continue;
         };
         let node = ImpactNode {
             id,
-            name: meta.name,
-            kind: meta.kind,
-            path: meta.path,
+            name: meta.name.to_owned(),
+            kind: meta.kind.to_owned(),
+            path: meta.path.to_owned(),
             line: meta.start_line,
             end_line: meta.end_line,
             distance,
@@ -619,21 +614,21 @@ fn round_score(score: f64) -> f64 {
 
 fn collect_contracts(
     index: &ArchivedIndex,
-    target: &index_graph::SymbolMeta,
+    target: &index_graph::SymbolMetaRef<'_>,
     blast_ids: &BTreeSet<u32>,
 ) -> Vec<ImpactContract> {
-    let mut contracts: BTreeMap<(String, String, u32, String), ImpactContract> = BTreeMap::new();
-    for meta in index_graph::collect_symbol_meta(index) {
-        let public = index_graph::is_public_symbol(&meta);
-        let type_decl = index_graph::is_type_declaration(&meta.kind);
-        if !public && !type_decl {
+    let mut contracts = BTreeMap::new();
+    let symbols =
+        (0..index.symbol_count()).filter_map(|id| index_graph::symbol_meta_ref(index, id as u32));
+    for meta in symbols {
+        let type_decl = index_graph::is_type_declaration(meta.kind);
+        if !type_decl && !meta.is_public() {
             continue;
         }
-        let in_blast = blast_ids.contains(&meta.id) || meta.id == target.id;
-        let references_target = index_graph::contains_identifier(&meta.signature, &target.name);
-        let target_references_type =
-            type_decl && index_graph::contains_identifier(&target.signature, &meta.name);
-        if !in_blast && !references_target && !target_references_type {
+        if !blast_ids.contains(&meta.id)
+            && !index_graph::contains_identifier(meta.signature, target.name)
+            && !(type_decl && index_graph::contains_identifier(target.signature, meta.name))
+        {
             continue;
         }
         let kind = if type_decl {
@@ -641,45 +636,26 @@ fn collect_contracts(
         } else {
             "public_api"
         };
-        let contract = ImpactContract {
-            kind: kind.to_string(),
-            name: Some(meta.name.clone()),
-            path: meta.path.clone(),
-            line: meta.start_line,
-            signature: meta.signature.clone(),
-        };
         contracts
-            .entry((
-                contract.kind.clone(),
-                contract.path.clone(),
-                contract.line,
-                contract.signature.clone(),
-            ))
-            .or_insert(contract);
+            .entry((kind, meta.path, meta.start_line, meta.signature))
+            .or_insert(Some(meta.name));
     }
     for import in index.imports.as_slice() {
-        if !index_graph::contains_identifier(import.signature.as_str(), &target.name) {
+        if !index_graph::contains_identifier(import.signature.as_str(), target.name) {
             continue;
         }
         let file_id = import.file_id.to_native() as usize;
         let Some(file) = index.files.as_slice().get(file_id) else {
             continue;
         };
-        let contract = ImpactContract {
-            kind: "import".to_string(),
-            name: None,
-            path: file.path.as_str().to_string(),
-            line: import.line.to_native(),
-            signature: import.signature.as_str().to_string(),
-        };
         contracts
             .entry((
-                contract.kind.clone(),
-                contract.path.clone(),
-                contract.line,
-                contract.signature.clone(),
+                "import",
+                file.path.as_str(),
+                import.line.to_native(),
+                import.signature.as_str(),
             ))
-            .or_insert(contract);
+            .or_insert(None);
     }
     let rank = |kind: &str| match kind {
         "public_api" => 0,
@@ -687,7 +663,16 @@ fn collect_contracts(
         "import" => 2,
         _ => 3,
     };
-    let mut list: Vec<ImpactContract> = contracts.into_values().collect();
+    let mut list: Vec<_> = contracts
+        .into_iter()
+        .map(|((kind, path, line, signature), name)| ImpactContract {
+            kind: kind.to_owned(),
+            name: name.map(str::to_owned),
+            path: path.to_owned(),
+            line,
+            signature: signature.to_owned(),
+        })
+        .collect();
     list.sort_by(|left, right| {
         (
             rank(&left.kind),
@@ -1010,6 +995,134 @@ mod tests {
         .expect("modify source");
         crate::index::build_index(&root, true).expect("build index");
         root
+    }
+
+    #[test]
+    fn contracts_and_cyclic_traversal_ignore_unrelated_archived_symbols() {
+        use crate::index::{FileEntry, ImportEntry, Index, SymbolEntry};
+
+        fn report_with_irrelevant_symbols(irrelevant_count: usize) -> ImpactReport {
+            let rows = [
+                (
+                    "function",
+                    "target",
+                    "pub fn target() -> Payload",
+                    &["helper"][..],
+                ),
+                ("function", "helper", "fn helper()", &["target"][..]),
+                ("function", "caller", "fn caller()", &["target"][..]),
+                ("function", "upper", "fn upper()", &["caller"][..]),
+                ("struct", "Payload", "struct Payload", &[][..]),
+                (
+                    "function",
+                    "reference",
+                    "pub fn reference(target: u32)",
+                    &[][..],
+                ),
+                (
+                    "function",
+                    "duplicate",
+                    "pub fn reference(target: u32)",
+                    &[][..],
+                ),
+            ];
+            let mut symbols = Vec::new();
+            let mut offsets = vec![0];
+            let mut names = Vec::new();
+            for (id, (kind, name, signature, calls)) in rows.into_iter().enumerate() {
+                // The last two rows share one rendered contract key. Keep the first name.
+                let line = (id + 1).min(6) as u32;
+                symbols.push(SymbolEntry {
+                    id: id as u32,
+                    file_id: 0,
+                    kind: kind.to_owned(),
+                    name: name.to_owned(),
+                    signature: signature.to_owned(),
+                    start_line: line,
+                    end_line: line,
+                });
+                names.extend(calls.iter().map(|call| (*call).to_owned()));
+                offsets.push(names.len() as u32);
+            }
+            for number in 0..irrelevant_count {
+                let name = format!("unrelated_{number}");
+                symbols.push(SymbolEntry {
+                    id: symbols.len() as u32,
+                    file_id: 0,
+                    kind: "function".to_owned(),
+                    signature: format!("pub fn {name}()"),
+                    name,
+                    start_line: 9,
+                    end_line: 9,
+                });
+                offsets.push(names.len() as u32);
+            }
+            let mut index = Index::new(
+                vec![FileEntry {
+                    path: "src/lib.rs".to_owned(),
+                    language: "rust".to_owned(),
+                    line_count: 10,
+                    hash: "a".repeat(64),
+                }],
+                symbols,
+                vec![ImportEntry {
+                    file_id: 0,
+                    line: 8,
+                    signature: "use example::target;".to_owned(),
+                }],
+                offsets,
+                names,
+            );
+            index.rebuild_edges().unwrap();
+            let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&index).unwrap();
+            let archived = rkyv::access::<ArchivedIndex, rkyv::rancor::Error>(&bytes).unwrap();
+            crate::index::schema::validate_archived(archived).unwrap();
+            analyze_impact_named(
+                archived,
+                "target",
+                &ImpactOptions {
+                    file: None,
+                    depth: 2,
+                    time: 2.0,
+                    epsilon: 0.0001,
+                },
+            )
+            .unwrap()
+        }
+
+        let small = report_with_irrelevant_symbols(0);
+        let large = report_with_irrelevant_symbols(4096);
+        for json in [false, true] {
+            assert_eq!(render_report(&large, json), render_report(&small, json));
+        }
+        assert_eq!(
+            large.callees.iter().map(|node| node.id).collect::<Vec<_>>(),
+            [1]
+        );
+        assert!(large.transitive_callees.is_empty());
+        assert_eq!(large.direct_callers.len(), 2);
+        assert_eq!(large.transitive_callers.len(), 1);
+        assert_eq!(
+            (
+                large.transitive_callers[0].id,
+                large.transitive_callers[0].distance
+            ),
+            (3, 2)
+        );
+        let contracts: Vec<_> = large
+            .contracts
+            .iter()
+            .map(|c| (c.kind.as_str(), c.name.as_deref()))
+            .collect();
+        assert_eq!(
+            contracts,
+            [
+                ("public_api", Some("target")),
+                ("public_api", Some("reference")),
+                ("type_declaration", Some("Payload")),
+                ("import", None),
+            ]
+        );
     }
 
     #[test]

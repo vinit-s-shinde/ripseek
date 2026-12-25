@@ -313,7 +313,7 @@ mod tests {
         assert_eq!(code, 0);
         let record: Value = serde_json::from_str(String::from_utf8(out).unwrap().trim()).unwrap();
         assert_eq!(record["type"], "index_stats");
-        assert_eq!(record["schema_version"], 1);
+        assert_eq!(record["schema_version"], SCHEMA_VERSION);
 
         let mut out = Vec::new();
         let code = run_at(&root, false, false, true, true, &mut out).unwrap();

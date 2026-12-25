@@ -181,15 +181,7 @@ impl ExistingCache {
     /// Reuse a stub without reading the file when the metadata sidecar proves
     /// the path, size, mtime, and content hash all still match the index.
     fn reusable_without_read(&self, candidate: &CandidateMeta) -> Option<(FileStub, String)> {
-        let meta = self.meta.as_ref()?;
-        let entry = meta.file(&candidate.path)?;
-        if entry.grammar.as_deref() != candidate.language.pack_digest()
-            || entry.size != candidate.size
-            || entry.mtime_ns == 0
-            || entry.mtime_ns != candidate.mtime_ns
-        {
-            return None;
-        }
+        let entry = matching_file_meta(self.meta.as_ref()?, candidate)?;
         self.stub_for_hash(candidate, &entry.hash)
             .map(|stub| (stub, entry.hash.clone()))
     }
@@ -264,6 +256,60 @@ impl ExistingCache {
     }
 }
 
+fn matching_file_meta<'a>(
+    meta: &'a IndexMeta,
+    candidate: &CandidateMeta,
+) -> Option<&'a IndexedFileMeta> {
+    let entry = meta.file(&candidate.path)?;
+    (entry.grammar.as_deref() == candidate.language.pack_digest()
+        && entry.size == candidate.size
+        && entry.mtime_ns != 0
+        && entry.mtime_ns == candidate.mtime_ns)
+        .then_some(entry)
+}
+
+fn unchanged_summary(
+    mapped: &MappedIndex,
+    meta: &IndexMeta,
+    candidates: &[CandidateMeta],
+    started: Instant,
+) -> Option<BuildSummary> {
+    let archived = mapped.archived_validated();
+    let files = archived.files.as_slice();
+    // The walker and builder order rows by path. Require an exact one-to-one
+    // match before reusing the archive and its sidecars as-is.
+    if candidates.len() != files.len()
+        || candidates.len() != meta.files().len()
+        || !candidates
+            .windows(2)
+            .all(|pair| pair[0].path < pair[1].path)
+        || !candidates.iter().zip(files).all(|(candidate, file)| {
+            candidate.path == file.path.as_str()
+                && candidate.language.name() == file.language.as_str()
+                && matching_file_meta(meta, candidate)
+                    .is_some_and(|entry| entry.hash == file.hash.as_str())
+        })
+    {
+        return None;
+    }
+
+    Some(BuildSummary {
+        files_indexed: 0,
+        files_reused: files.len(),
+        files_removed: 0,
+        files_total: files.len(),
+        files_added: 0,
+        files_modified: 0,
+        symbols: archived.symbol_count(),
+        imports: archived.import_count(),
+        edges: archived.edge_count(),
+        index_size: mapped.disk_size(),
+        elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
+        schema_version: mapped.schema_version(),
+        rebuilt: false,
+    })
+}
+
 struct ReadOutcome {
     stub: FileStub,
     meta: IndexedFileMeta,
@@ -288,7 +334,19 @@ pub fn build_index(root: &Path, rebuild: bool) -> Result<BuildSummary, String> {
     let cache = if rebuild {
         None
     } else {
-        load_existing_cache(root)
+        let index_path = store::index_path(root);
+        if let Ok(mapped) = store::load_index(&index_path) {
+            let meta = store::load_index_meta(&index_path, &mapped);
+            if let Some(summary) = meta
+                .as_ref()
+                .and_then(|meta| unchanged_summary(&mapped, meta, &candidates, started))
+            {
+                return Ok(summary);
+            }
+            Some(ExistingCache::new(mapped, meta))
+        } else {
+            None
+        }
     };
     let full_rebuild = cache.is_none();
     let mut outcomes: Vec<Option<ReadOutcome>> = (0..candidates.len()).map(|_| None).collect();
@@ -643,13 +701,6 @@ fn valid_project_hashes(root: &Path) -> Result<Vec<(String, String)>, String> {
         .collect())
 }
 
-fn load_existing_cache(root: &Path) -> Option<ExistingCache> {
-    let index_path = store::index_path(root);
-    let mapped = store::load_index(&index_path).ok()?;
-    let meta = store::load_index_meta(&index_path, &mapped);
-    Some(ExistingCache::new(mapped, meta))
-}
-
 pub(crate) fn collect_metadata_candidates(root: &Path) -> Result<Vec<CandidateMeta>, String> {
     let canonical_root = fs::canonicalize(root).ok();
     let mut builder = WalkBuilder::new(root);
@@ -899,6 +950,77 @@ mod tests {
         assert_eq!(third.files_total, 3);
         assert!(!third.rebuilt);
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn unchanged_index_preserves_archive_sidecars_and_summary_counts() {
+        let root = temp_root();
+        fs::write(
+            root.join("lib.rs"),
+            "use crate::dep;\nfn helper() {}\nfn main() { helper(); }\n",
+        )
+        .unwrap();
+        let first = build_index(&root, false).unwrap();
+        let path = store::index_path(&root);
+        let before = stats_index(&root).unwrap();
+        let saved: Vec<_> = [
+            path.clone(),
+            path.with_file_name("index.stamp"),
+            store::index_meta_path(&path),
+        ]
+        .into_iter()
+        .map(|path| {
+            let file = fs::OpenOptions::new().write(true).open(&path).unwrap();
+            let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+            file.set_modified(old).unwrap();
+            drop(file);
+            let modified = fs::metadata(&path).unwrap().modified().unwrap();
+            let bytes = fs::read(&path).unwrap();
+            (path, modified, bytes)
+        })
+        .collect();
+
+        let second = build_index(&root, false).unwrap();
+        assert_eq!(
+            (
+                second.files_indexed,
+                second.files_added,
+                second.files_modified,
+                second.files_removed
+            ),
+            (0, 0, 0, 0)
+        );
+        assert_eq!(
+            (second.files_reused, second.files_total),
+            (first.files_total, first.files_total)
+        );
+        assert_eq!(
+            (second.symbols, second.imports, second.edges),
+            (first.symbols, first.imports, first.edges)
+        );
+        assert_eq!(
+            (second.index_size, second.schema_version),
+            (first.index_size, first.schema_version)
+        );
+        assert!(!second.rebuilt);
+        for (path, modified, bytes) in saved {
+            assert_eq!(
+                fs::metadata(&path).unwrap().modified().unwrap(),
+                modified,
+                "{path:?}"
+            );
+            assert_eq!(fs::read(&path).unwrap(), bytes, "{path:?}");
+        }
+        assert_eq!(stats_index(&root).unwrap(), before);
+        assert_eq!(check_index(&root).unwrap().status, CheckStatus::Fresh);
+
+        // Source metadata and the sidecars still exist, but the archive is invalid.
+        fs::write(&path, b"invalid").unwrap();
+        let repaired = build_index(&root, false).unwrap();
+        assert!(repaired.rebuilt);
+        assert_eq!((repaired.files_reused, repaired.files_indexed), (0, 1));
+        assert_eq!(stats_index(&root).unwrap(), before);
         let _ = fs::remove_dir_all(&root);
     }
 

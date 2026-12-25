@@ -18,21 +18,55 @@ pub struct SymbolMeta {
     pub end_line: u32,
 }
 
-/// Resolve archived symbol metadata by zero-based symbol ID.
-pub fn symbol_meta(index: &ArchivedIndex, id: u32) -> Option<SymbolMeta> {
+/// Symbol and file metadata borrowed from the archive.
+pub(crate) struct SymbolMetaRef<'a> {
+    pub id: u32,
+    pub file_id: u32,
+    pub name: &'a str,
+    pub kind: &'a str,
+    pub signature: &'a str,
+    pub path: &'a str,
+    pub language: &'a str,
+    pub start_line: u32,
+    pub end_line: u32,
+}
+
+impl SymbolMetaRef<'_> {
+    pub(crate) fn is_public(&self) -> bool {
+        is_public_declaration(self.language, self.name, self.signature)
+    }
+}
+
+pub(crate) fn symbol_meta_ref(index: &ArchivedIndex, id: u32) -> Option<SymbolMetaRef<'_>> {
     let symbol = index.symbols.as_slice().get(id as usize)?;
     let file_id = symbol.file_id.to_native();
     let file = index.files.as_slice().get(file_id as usize)?;
-    Some(SymbolMeta {
+    Some(SymbolMetaRef {
         id: symbol.id.to_native(),
         file_id,
-        name: symbol.name.as_str().to_string(),
-        kind: symbol.kind.as_str().to_string(),
-        signature: symbol.signature.as_str().to_string(),
-        path: file.path.as_str().to_string(),
-        language: file.language.as_str().to_string(),
+        name: symbol.name.as_str(),
+        kind: symbol.kind.as_str(),
+        signature: symbol.signature.as_str(),
+        path: file.path.as_str(),
+        language: file.language.as_str(),
         start_line: symbol.start_line.to_native(),
         end_line: symbol.end_line.to_native(),
+    })
+}
+
+/// Resolve owned symbol metadata by zero-based symbol ID.
+pub fn symbol_meta(index: &ArchivedIndex, id: u32) -> Option<SymbolMeta> {
+    let meta = symbol_meta_ref(index, id)?;
+    Some(SymbolMeta {
+        id: meta.id,
+        file_id: meta.file_id,
+        name: meta.name.to_owned(),
+        kind: meta.kind.to_owned(),
+        signature: meta.signature.to_owned(),
+        path: meta.path.to_owned(),
+        language: meta.language.to_owned(),
+        start_line: meta.start_line,
+        end_line: meta.end_line,
     })
 }
 
@@ -59,10 +93,7 @@ pub fn resolve_symbol(
     let filter = file.map(normalize_path_filter);
     let mut matches = Vec::new();
     let files = index.files.as_slice();
-    for (idx, symbol) in index.symbols.as_slice().iter().enumerate() {
-        if symbol.name.as_str() != trimmed {
-            continue;
-        }
+    for symbol in index.symbols_named(trimmed) {
         let file_id = symbol.file_id.to_native() as usize;
         let Some(entry) = files.get(file_id) else {
             continue;
@@ -73,11 +104,7 @@ pub fn resolve_symbol(
                 continue;
             }
         }
-        matches.push((
-            u32::try_from(idx).unwrap_or(u32::MAX),
-            path.to_string(),
-            symbol.start_line.to_native(),
-        ));
+        matches.push((symbol.id.to_native(), path, symbol.start_line.to_native()));
     }
     match matches.len() {
         0 => {
@@ -116,9 +143,7 @@ pub fn resolve_symbol(
         }
         1 => Ok(matches[0].0),
         _ => {
-            matches.sort_by(|left, right| {
-                (left.1.as_str(), left.2, left.0).cmp(&(right.1.as_str(), right.2, right.0))
-            });
+            matches.sort_by_key(|&(id, path, line)| (path, line, id));
             let locations = matches
                 .iter()
                 .map(|(_, path, line)| format!("{path}:{line}"))
@@ -231,13 +256,17 @@ fn path_matches_filter(path: &str, filter: &str) -> bool {
 
 /// True when a declaration is part of the externally visible API surface.
 pub fn is_public_symbol(meta: &SymbolMeta) -> bool {
-    let signature = meta.signature.trim_start();
-    match meta.language.as_str() {
+    is_public_declaration(&meta.language, &meta.name, &meta.signature)
+}
+
+fn is_public_declaration(language: &str, name: &str, signature: &str) -> bool {
+    let signature = signature.trim_start();
+    match language {
         "rust" => contains_identifier(signature, "pub"),
-        "python" => !meta.name.starts_with('_'),
+        "python" => !name.starts_with('_'),
         "java" => contains_identifier(signature, "public"),
         "typescript" | "tsx" | "javascript" => contains_identifier(signature, "export"),
-        "go" => meta.name.chars().next().is_some_and(char::is_uppercase),
+        "go" => name.chars().next().is_some_and(char::is_uppercase),
         "c" => !contains_identifier(signature, "static"),
         "php" => {
             !contains_identifier(signature, "private")

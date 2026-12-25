@@ -636,22 +636,22 @@ mod tests {
         assert!(matches!(load_index(&path), Err(StoreError::BadMagic)));
 
         let mut old_schema = original.clone();
-        old_schema[8..12].copy_from_slice(&0u32.to_le_bytes());
+        old_schema[8..12].copy_from_slice(&(SCHEMA_VERSION - 1).to_le_bytes());
         fs::write(&path, old_schema).unwrap();
         assert!(matches!(
             load_index(&path),
             Err(StoreError::UnsupportedVersion {
-                found: 0,
-                expected: 1
-            })
+                found,
+                expected: SCHEMA_VERSION,
+            }) if found == SCHEMA_VERSION - 1
         ));
 
         let mut new_schema = original;
-        new_schema[8..12].copy_from_slice(&2u32.to_le_bytes());
+        new_schema[8..12].copy_from_slice(&(SCHEMA_VERSION + 1).to_le_bytes());
         fs::write(&path, new_schema).unwrap();
         assert!(matches!(
             load_index(&path),
-            Err(StoreError::UnsupportedVersion { found: 2, .. })
+            Err(StoreError::UnsupportedVersion { found, .. }) if found == SCHEMA_VERSION + 1
         ));
 
         let _ = fs::remove_dir_all(&root);

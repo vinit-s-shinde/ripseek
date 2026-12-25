@@ -96,7 +96,9 @@ ripseek index --stats --json
 
 ### `.ripseek/index.bin` format
 
-- **64-byte header:** magic `RIPIDX\0\0`, schema version `1`, flags `0`, payload length, reserved `0`, SHA-256 checksum.
+Version 2 adds a sorted symbol ID table for exact name lookups. Run `ripseek index` to rebuild a version 1 archive from source. An unchanged version 2 index keeps its archive and sidecars when all file metadata matches.
+
+- **64-byte header:** magic `RIPIDX\0\0`, schema version `2`, flags `0`, payload length, reserved `0`, SHA-256 checksum.
 - **Payload:** zero-copy `rkyv`-archived symbol and CSR (Compressed Sparse Row) call-graph data, mapped via `memmap2` so the OS page cache handles paging outside heap RSS.
 - **Sidecars (`index.stamp` / `index.meta`):** best-effort JSON sidecars let `ripseek` skip re-hashing unchanged index payloads and run metadata-first freshness checks before reading bytes from disk; `index.meta` also records per-file grammar-pack digests so cached files are re-extracted after a pack changes.
 - **Bounded edge fanout:** symbols with `<= 32` definitions (`MAX_CROSS_FILE_FANOUT = 32`) link across all matching files; high-fanout generic names link only **same-file** and **imported-file** definitions to prevent `O(N²)` edge/size/RAM blow-ups on large repos.

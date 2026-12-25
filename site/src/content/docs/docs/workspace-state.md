@@ -21,7 +21,7 @@ Optional repo-local state and configuration lives explicitly under `.ripseek/`. 
 
 ### `.ripseek/index.bin`
 
-- **64-byte header:** magic `RIPIDX\0\0`, schema version `1`, flags `0`, payload length, reserved `0`, SHA-256 checksum.
+- **64-byte header:** magic `RIPIDX\0\0`, schema version `2`, flags `0`, payload length, reserved `0`, SHA-256 checksum.
 - **Payload:** zero-copy `rkyv`-archived symbol and CSR call-graph data, mapped via `memmap2` so the OS page cache handles paging outside heap RSS.
 - **Incremental builds:** unchanged files are reused by SHA-256 content hash and metadata; `index.meta` records per-file grammar-pack digests so installing, updating, or removing an optional pack re-extracts affected files instead of reusing stale spans.
 - **Consumers:** `impact`, `impact --changed`, and `test` require a valid index; `pack` uses a fresh validated index when available and otherwise falls back to Tree-sitter/file-path scoring from disk without creating one; `sym`, `map`, `search --shape`, and `edit` reuse it best-effort and silently fall back to disk.

@@ -237,7 +237,7 @@ On success, changed files print a compact unified diff to stdout; unchanged file
 
 ## Workspace state & config files (`.ripseek/`)
 
-- **`.ripseek/index.bin`:** 64-byte binary header (`RIPIDX\0\0` magic, schema version `1`, flags `0`, payload length, reserved `0`, SHA-256 checksum) followed by a zero-copy `rkyv`-archived symbol and CSR call-graph payload mapped via `memmap2`.
+- **`.ripseek/index.bin`:** 64-byte binary header (`RIPIDX\0\0` magic, schema version `2`, flags `0`, payload length, reserved `0`, SHA-256 checksum) followed by a zero-copy `rkyv`-archived symbol and CSR call-graph payload mapped via `memmap2`.
 - **`.ripseek/index.stamp` / `.ripseek/index.meta`:** best-effort sidecars that skip re-hashing unchanged index payloads and enable metadata-first freshness checks; `index.meta` records per-file size/mtime/hash metadata and optional grammar-pack digests so cached files are re-extracted when a pack changes.
 - **`.ripseek/loc-v1.json`:** JSON object mapping lowercase extensions (plus `(no extension)`) to `{ "files": number, "code": number, "blank": number, "total": number }` from the last explicit LOC refresh.
 - **`.ripseek/hooks.json`:** `{ "rollback_on_fail": false, "max_output_chars": 2000, "pre": [...], "post": [...] }` where each hook object is `{ "name"?: string, "command": string | string[], "strict"?: true }`. `max_output_chars` allows `1..=1,000,000`.
