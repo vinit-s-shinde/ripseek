@@ -791,3 +791,144 @@ fn new_grammars_are_available_through_mcp_before_and_after_indexing() {
         client.close();
     }
 }
+
+fn recovery(result: &Value) -> &Value {
+    &result["_meta"]["ripseek/recovery"]
+}
+
+#[test]
+fn search_explains_zero_results_only_when_requested() {
+    let dir = TestDir::new();
+    dir.write("src/demo.rs", "pub fn demo() {}\n");
+    let mut client = McpClient::spawn_default(dir.path());
+    client.handshake();
+
+    let legacy = client.call_tool("search", json!({"pattern": "absent", "paths": ["src"]}));
+    assert!(assert_tool_ok(&legacy, "legacy no-match search").is_empty());
+    assert!(legacy.get("structuredContent").is_none());
+
+    let miss = client.call_tool(
+        "search",
+        json!({
+            "pattern": "absent",
+            "paths": ["./src"],
+            "mode": "file_names",
+            "globs": ["*.rs"],
+            "fixed_strings": true,
+            "explain_no_match": true
+        }),
+    );
+    assert_tool_ok(&miss, "opt-in no-match search");
+    let record = &miss["structuredContent"];
+    assert_eq!(record["type"], "search_no_match");
+    assert_eq!(record["results"], 0);
+    assert_eq!(record["scope"]["paths"], json!(["src"]));
+    assert!(std::path::Path::new(record["scope"]["base"].as_str().unwrap()).is_absolute());
+    assert_eq!(record["mode"], "file_names");
+    assert_eq!(record["pattern_mode"], "literal");
+    assert_eq!(record["filters"]["globs"], json!(["*.rs"]));
+
+    for (args, category) in [
+        (
+            json!({"pattern": "[", "explain_no_match": true}),
+            "invalid_pattern",
+        ),
+        (
+            json!({"pattern": "absent", "paths": ["missing"], "explain_no_match": true}),
+            "invalid_path",
+        ),
+        (
+            json!({"pattern": "absent", "paths": ["../outside"], "explain_no_match": true}),
+            "invalid_path",
+        ),
+    ] {
+        let error = client.call_tool("search", args);
+        assert_tool_error(&error, category);
+        assert_eq!(recovery(&error)["category"], category);
+        assert!(error.get("structuredContent").is_none());
+    }
+    assert!(client.close().is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn search_explanation_distinguishes_traversal_failure() {
+    let dir = TestDir::new();
+    std::os::unix::fs::symlink(".", dir.path().join("loop")).unwrap();
+    let mut client = McpClient::spawn_default(dir.path());
+    client.handshake();
+    let error = client.call_tool(
+        "search",
+        json!({
+            "pattern": "absent", "follow": true, "explain_no_match": true
+        }),
+    );
+    assert_tool_error(&error, "failed traversal");
+    assert_eq!(recovery(&error)["category"], "search_execution");
+    assert!(error.get("structuredContent").is_none());
+    assert!(client.close().is_empty());
+}
+
+#[test]
+fn mcp_recovery_identifies_schema_index_and_symbol_failures() {
+    let dir = TestDir::new();
+    dir.write("src/demo.rs", "pub fn helper() {}\n");
+    let mut client = McpClient::spawn_default(dir.path());
+    client.handshake();
+
+    let typo = client.call_tool_raw("serch", json!({}));
+    assert_eq!(typo["error"]["code"], -32602);
+    let metadata = &typo["error"]["data"]["ripseek/recovery"];
+    assert_eq!(metadata["category"], "unknown_tool");
+    assert_eq!(metadata["suggestions"], json!(["Use tool `search`."]));
+
+    let missing = client.call_tool("search", json!({}));
+    assert_tool_error(&missing, "missing pattern");
+    assert_eq!(recovery(&missing)["category"], "missing_argument");
+    assert_eq!(recovery(&missing)["parameter"], "pattern");
+
+    let invalid = client.call_tool("search", json!({"pattern": 42}));
+    assert_tool_error(&invalid, "wrong pattern type");
+    assert_eq!(recovery(&invalid)["parameter"], "pattern");
+    assert!(recovery(&invalid)["suggestions"][0]
+        .as_str()
+        .unwrap()
+        .contains("string"));
+
+    let missing_index = client.call_tool("impact", json!({"symbol": "helper"}));
+    assert_tool_error(&missing_index, "missing index");
+    assert_eq!(recovery(&missing_index)["category"], "index_missing");
+    assert_eq!(
+        recovery(&missing_index)["next_call"],
+        json!({"name": "index", "arguments": {}})
+    );
+
+    let built = client.call_tool("index", json!({}));
+    assert_tool_ok(&built, "index build");
+    let impact = client.call_tool("impact", json!({"symbol": "helpr"}));
+    assert!(assert_tool_error(&impact, "unknown symbol").contains("Did you mean"));
+    assert_eq!(recovery(&impact)["parameter"], "symbol");
+    assert_eq!(recovery(&impact)["category"], "symbol_not_found");
+    assert_eq!(
+        recovery(&impact)["suggestions"],
+        json!(["Set symbol to `helper`."])
+    );
+
+    let sym = client.call_tool("sym", json!({"name": "helpr", "json": true}));
+    let text = assert_tool_ok(&sym, "existing sym hints");
+    assert_eq!(
+        serde_json::from_str::<Value>(text.trim()).unwrap()["type"],
+        "symbol_not_found"
+    );
+    assert_eq!(recovery(&sym)["parameter"], "name");
+
+    dir.write("src/extra.rs", "pub fn extra() {}\n");
+    let stale = client.call_tool("index", json!({"check": true, "json": true}));
+    assert_tool_error(&stale, "stale index");
+    assert_eq!(recovery(&stale)["category"], "index_stale");
+    assert_eq!(
+        recovery(&stale)["next_call"],
+        json!({"name": "index", "arguments": {}})
+    );
+    assert!(client.close().is_empty());
+}

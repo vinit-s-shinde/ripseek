@@ -383,11 +383,7 @@ fn parse_hunk_range(range: &str, prefix: u8) -> Option<(u32, u32)> {
 }
 
 fn load_error(err: store::StoreError) -> String {
-    if err.is_missing() {
-        format!("{err} (run 'ripseek index' to build it)")
-    } else {
-        format!("{err} (run 'ripseek index --rebuild' to rebuild it)")
-    }
+    super::load_failure(err).with_hint()
 }
 
 /// Analyze the blast radius for an explicit symbol ID.

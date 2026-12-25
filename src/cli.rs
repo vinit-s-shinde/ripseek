@@ -4,6 +4,7 @@ use std::path::PathBuf;
 /// High-performance, multi-core CLI code and file searcher.
 #[derive(Parser, Debug)]
 #[command(
+    group(clap::ArgGroup::new("machine_output").args(["json", "agent"]).multiple(true)),
     name = "ripseek",
     version,
     about,
@@ -129,6 +130,14 @@ pub struct Cli {
     #[arg(long = "json")]
     pub json: bool,
 
+    /// Report a completed search with no results in --json or --agent output
+    #[arg(
+        long = "explain-no-match",
+        requires = "machine_output",
+        conflicts_with = "loc"
+    )]
+    pub explain_no_match: bool,
+
     /// Skip files larger than SIZE (e.g. 500K, 1M, 2G)
     #[arg(
         long = "max-filesize",
@@ -179,6 +188,100 @@ pub struct Cli {
     /// AI-agent toolkit subcommand
     #[command(subcommand)]
     pub command: Option<Commands>,
+}
+
+/// Parse process arguments, preserving Clap's usage, streams, and exit codes.
+pub fn parse_for_process() -> Cli {
+    let args: Vec<_> = std::env::args_os().collect();
+    match Cli::try_parse_from(&args) {
+        Ok(cli) => cli,
+        Err(error) => {
+            if let Some(hint) = parse_hint(&error, &args) {
+                let _ = error.print();
+                eprintln!("Hint: {hint}");
+                std::process::exit(error.exit_code());
+            }
+            error.exit();
+        }
+    }
+}
+
+fn parse_hint(error: &clap::Error, args: &[std::ffi::OsString]) -> Option<String> {
+    use clap::error::{ContextKind, ContextValue, ErrorKind};
+    use clap::CommandFactory;
+
+    let current = |key| error.get(key).map(ToString::to_string);
+    let root = Cli::command();
+    let mut command = &root;
+    let mut invocation = String::from("ripseek");
+    for arg in args.iter().skip(1) {
+        let Some(subcommand) = arg.to_str().and_then(|arg| command.find_subcommand(arg)) else {
+            break;
+        };
+        command = subcommand;
+        invocation.push(' ');
+        invocation.push_str(subcommand.get_name());
+    }
+
+    match error.kind() {
+        ErrorKind::UnknownArgument => {
+            let invalid = current(ContextKind::InvalidArg)?;
+            let name = invalid.strip_prefix("--")?.split('=').next()?;
+            let correction = crate::recovery::unique_correction(
+                name,
+                command.get_arguments().filter_map(clap::Arg::get_long),
+            )?;
+            Some(format!(
+                "Use `--{correction}` instead of `--{name}` with `{invocation}`."
+            ))
+        }
+        ErrorKind::InvalidSubcommand => {
+            let invalid = current(ContextKind::InvalidSubcommand)?;
+            let correction = crate::recovery::unique_correction(
+                &invalid,
+                command.get_subcommands().map(clap::Command::get_name),
+            )?;
+            Some(format!("Use `{invocation} {correction}`."))
+        }
+        ErrorKind::MissingRequiredArgument => {
+            let ContextValue::Strings(missing) = error.get(ContextKind::InvalidArg)? else {
+                return None;
+            };
+            Some(format!(
+                "Supply {} with `{invocation}`.",
+                missing.join(" and ")
+            ))
+        }
+        ErrorKind::ArgumentConflict => {
+            let item = current(ContextKind::InvalidArg)?;
+            let other = current(ContextKind::PriorArg)?;
+            Some(format!(
+                "Use only one of {item} and {other} with `{invocation}`."
+            ))
+        }
+        ErrorKind::InvalidValue | ErrorKind::ValueValidation => {
+            let arg = current(ContextKind::InvalidArg)?;
+            if let Some(ContextValue::Strings(values)) = error.get(ContextKind::ValidValue) {
+                if !values.is_empty() {
+                    return Some(format!("Use one of {} for `{arg}`.", values.join(", ")));
+                }
+            }
+            let (flag, example) = match (command.get_name(), arg.split_whitespace().next()?) {
+                (_, "--threads") => ("--threads", "2"),
+                (_, "--max-filesize") => ("--max-filesize", "512K"),
+                ("read", "--lines") => ("--lines", "1-10"),
+                ("impact", "--depth") => ("--depth", "4"),
+                ("impact", "--time") => ("--time", "2.0"),
+                ("impact", "--epsilon") => ("--epsilon", "0.0001"),
+                ("pack", "--max-tokens") => ("--max-tokens", "4000"),
+                _ => return None,
+            };
+            Some(format!(
+                "Supply a valid value for `{flag}`, for example `{flag} {example}`."
+            ))
+        }
+        _ => None,
+    }
 }
 
 /// AI-agent toolkit subcommands.

@@ -22,16 +22,18 @@ use crate::cli::{
 use crate::index::impact::{self, ImpactOptions};
 use crate::index::store::MappedIndex;
 use crate::index::{self, pack};
+use crate::recovery::{unique_correction, Failure, Recovery};
 use crate::tools::report::REPORT_ERROR_HINT;
 use crate::tools::{edit, git, memory, read, report, undo};
 use crate::SearchRequest;
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{
-    CallToolResult, ContentBlock, ErrorData as McpError, Implementation, ServerCapabilities,
-    ServerConfig,
+    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, ErrorData as McpError,
+    Implementation, MetaObject, ServerCapabilities, ServerConfig,
 };
 use rmcp::{tool, tool_handler, tool_router, ServerHandler};
+use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -60,26 +62,20 @@ impl RipseekServer {
 
     /// Run one engine closure on the CPU pool, mapping tool errors to MCP tool
     /// results and bridge failures to protocol errors.
-    async fn run_cpu<F>(&self, work: F) -> Result<CallToolResult, McpError>
+    async fn run_cpu<F, E>(&self, work: F) -> Result<CallToolResult, McpError>
     where
-        F: FnOnce() -> Result<String, String> + Send + 'static,
+        F: FnOnce() -> Result<String, E> + Send + 'static,
+        E: Into<Failure> + Send + 'static,
     {
         crate::lang::begin_request();
-        match self.bridge.run(work).await? {
-            Ok(output) => Ok(CallToolResult::success(vec![ContentBlock::text(output)])),
-            Err(message) => Ok(CallToolResult::error(vec![ContentBlock::text(
-                with_report_hint(message),
-            )])),
-        }
+        Ok(Self::inline_result(self.bridge.run(work).await?))
     }
 
     /// Map an inline tool result to the MCP success/error shape.
-    fn inline_result(result: Result<String, String>) -> CallToolResult {
+    fn inline_result<E: Into<Failure>>(result: Result<String, E>) -> CallToolResult {
         match result {
             Ok(output) => CallToolResult::success(vec![ContentBlock::text(output)]),
-            Err(message) => {
-                CallToolResult::error(vec![ContentBlock::text(with_report_hint(message))])
-            }
+            Err(error) => tool_error(error.into()),
         }
     }
 }
@@ -88,12 +84,34 @@ fn with_report_hint(message: String) -> String {
     format!("{message}\n{REPORT_ERROR_HINT}")
 }
 
+fn set_recovery(result: &mut CallToolResult, recovery: &Recovery) {
+    result
+        .meta
+        .get_or_insert_with(MetaObject::default)
+        .0
+        .insert("ripseek/recovery".to_string(), json!(recovery));
+}
+
+fn tool_error(error: Failure) -> CallToolResult {
+    let mut result =
+        CallToolResult::error(vec![ContentBlock::text(with_report_hint(error.message))]);
+    if let Some(recovery) = error.recovery {
+        if let Some(hint) = recovery.suggestions.first() {
+            result
+                .content
+                .push(ContentBlock::text(format!("Hint: {hint}")));
+        }
+        set_recovery(&mut result, &recovery);
+    }
+    result
+}
+
 #[tool_router]
 impl RipseekServer {
     /// Search files and contents with the same engine and options as the CLI.
     #[tool(
         name = "search",
-        description = "Search file contents or file names inside the workspace. Supports regex or literal patterns, language/extension filters, globs, context lines, agent/JSON output, outlines, shapes, and deduplication.",
+        description = "Search file contents or file names inside the workspace. Supports regex or literal patterns, filters, context, outlines, shapes, deduplication, and opt-in structured no-match results.",
         annotations(
             title = "Search",
             read_only_hint = true,
@@ -108,8 +126,22 @@ impl RipseekServer {
     ) -> Result<CallToolResult, McpError> {
         let workspace = Arc::clone(&self.workspace);
         let cache = Arc::clone(&self.cache);
-        self.run_cpu(move || search_impl(&workspace, &cache, params))
-            .await
+        crate::lang::begin_request();
+        match self
+            .bridge
+            .run(move || search_impl(&workspace, &cache, params))
+            .await?
+        {
+            Ok((text, no_match)) => {
+                let mut result = CallToolResult::success(vec![ContentBlock::text(text)]);
+                if let Some(record) = no_match {
+                    result.content.push(ContentBlock::text(record.to_string()));
+                    result.structured_content = Some(record);
+                }
+                Ok(result)
+            }
+            Err(error) => Ok(tool_error(error)),
+        }
     }
 
     /// Read one or more files or line ranges, with optional delta sessions.
@@ -176,13 +208,17 @@ impl RipseekServer {
                 if Path::new(&resolved).is_file() {
                     crate::lang::begin_request();
                     let result = sym_impl(&workspace, &self.cache, params);
-                    return Ok(Self::inline_result(result));
+                    return Ok(result.unwrap_or_else(tool_error));
                 }
             }
         }
         let cache = Arc::clone(&self.cache);
-        self.run_cpu(move || sym_impl(&workspace, &cache, params))
-            .await
+        crate::lang::begin_request();
+        Ok(self
+            .bridge
+            .run(move || sym_impl(&workspace, &cache, params))
+            .await?
+            .unwrap_or_else(tool_error))
     }
 
     /// Apply validated atomic search/replace edits.
@@ -397,11 +433,138 @@ impl RipseekServer {
 
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for RipseekServer {
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        context: rmcp::service::RequestContext<rmcp::RoleServer>,
+    ) -> Result<CallToolResponse, McpError> {
+        let Some(tool) = self.tool_router.get(&request.name) else {
+            let tools = self.tool_router.list_all();
+            let recovery =
+                unique_correction(&request.name, tools.iter().map(|tool| tool.name.as_ref()))
+                    .map(|name| {
+                        Recovery::new("unknown_tool", "name", format!("Use tool `{name}`."))
+                    })
+                    .unwrap_or_else(|| Recovery::none("unknown_tool", "name"));
+            return Err(McpError::invalid_params(
+                "tool not found",
+                Some(json!({"ripseek/recovery": recovery})),
+            ));
+        };
+        let recovery = argument_recovery(&tool.input_schema, request.arguments.as_ref());
+        let call = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
+        let mut response = self.tool_router.call(call).await?;
+        // rmcp keeps deserialization failures at the tool-result level.
+        if let CallToolResponse::Complete(result) = &mut response {
+            if result.is_error == Some(true)
+                && result
+                    .content
+                    .first()
+                    .and_then(ContentBlock::as_text)
+                    .is_some_and(|content| {
+                        content
+                            .text
+                            .starts_with("failed to deserialize parameters:")
+                    })
+            {
+                let recovery =
+                    recovery.unwrap_or_else(|| Recovery::none("invalid_argument", "arguments"));
+                if let Some(hint) = recovery.suggestions.first() {
+                    result
+                        .content
+                        .push(ContentBlock::text(format!("Hint: {hint}")));
+                }
+                set_recovery(result, &recovery);
+            }
+        }
+        Ok(response)
+    }
+
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new("ripseek", env!("CARGO_PKG_VERSION")))
             .with_instructions(INSTRUCTIONS)
     }
+}
+
+/// Find a unique, actionable mismatch using the same schema sent by tools/list.
+fn argument_recovery(
+    schema: &rmcp::model::JsonObject,
+    arguments: Option<&rmcp::model::JsonObject>,
+) -> Option<Recovery> {
+    let mut candidates = Vec::new();
+    if let Some(required) = schema.get("required").and_then(Value::as_array) {
+        for name in required.iter().filter_map(Value::as_str) {
+            if !arguments.is_some_and(|args| args.contains_key(name)) {
+                candidates.push(Recovery::new(
+                    "missing_argument",
+                    name,
+                    format!("Supply the required `{name}` argument."),
+                ));
+                if candidates.len() > 1 {
+                    return None;
+                }
+            }
+        }
+    }
+    if let Some(arguments) = arguments {
+        let properties = schema.get("properties")?.as_object()?;
+        for (name, value) in arguments {
+            let Some(property) = properties.get(name) else {
+                continue;
+            };
+            let property = property
+                .get("$ref")
+                .and_then(Value::as_str)
+                .and_then(|reference| reference.strip_prefix("#/$defs/"))
+                .and_then(|name| schema.get("$defs")?.get(name))
+                .unwrap_or(property);
+            let enum_values = property
+                .get("enum")
+                .and_then(Value::as_array)
+                .map(|values| values.iter().collect::<Vec<_>>())
+                .or_else(|| {
+                    property
+                        .get("oneOf")?
+                        .as_array()?
+                        .iter()
+                        .map(|variant| variant.get("const"))
+                        .collect()
+                });
+            let hint = if let Some(values) = enum_values {
+                (!values.contains(&value)).then(|| {
+                    format!(
+                        "Use one of {} for `{name}`.",
+                        values
+                            .into_iter()
+                            .map(Value::to_string)
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    )
+                })
+            } else if let Some(expected) = property.get("type").and_then(Value::as_str) {
+                let valid = match expected {
+                    "string" => value.is_string(),
+                    "boolean" => value.is_boolean(),
+                    "array" => value.is_array(),
+                    "object" => value.is_object(),
+                    "number" => value.is_number(),
+                    "integer" => value.is_i64() || value.is_u64(),
+                    _ => true,
+                };
+                (!valid).then(|| format!("Supply a JSON value of type `{expected}` for `{name}`."))
+            } else {
+                None
+            };
+            if let Some(hint) = hint {
+                candidates.push(Recovery::new("invalid_argument", name.as_str(), hint));
+                if candidates.len() > 1 {
+                    return None;
+                }
+            }
+        }
+    }
+    candidates.pop()
 }
 
 fn push_line(output: &mut String, line: &str) {
@@ -422,15 +585,19 @@ fn search_impl(
     workspace: &Workspace,
     cache: &IndexCache,
     params: SearchParams,
-) -> Result<String, String> {
-    params.validate()?;
+) -> Result<(String, Option<Value>), Failure> {
+    params.validate_recovery()?;
     let roots = if params.paths.is_empty() {
         vec![PathBuf::from(".")]
     } else {
         params
             .paths
             .iter()
-            .map(|path| workspace.resolve(path).map(PathBuf::from))
+            .map(|path| {
+                workspace
+                    .resolve_parameter(path, "paths")
+                    .map(PathBuf::from)
+            })
             .collect::<Result<Vec<_>, _>>()?
     };
     let request = SearchRequest {
@@ -462,12 +629,13 @@ fn search_impl(
         dedup: params.dedup,
         stats: params.stats,
     };
-    let output = crate::search_text_with_provider(&request, Some(cache))?;
+    let (output, no_match) =
+        crate::search_text_with_provider(&request, Some(cache), params.explain_no_match)?;
     let mut text = output.rendered;
     if let Some(stats) = output.stats {
         push_line(&mut text, stats.trim_end());
     }
-    Ok(text)
+    Ok((text, no_match))
 }
 
 /// Split a read target into its path portion and optional range suffix while
@@ -524,9 +692,9 @@ fn map_impl(
     workspace: &Workspace,
     cache: &IndexCache,
     params: MapParams,
-) -> Result<String, String> {
+) -> Result<String, Failure> {
     let path = match params.path.as_deref() {
-        Some(raw) => workspace.resolve(raw)?,
+        Some(raw) => workspace.resolve_parameter(raw, "path")?,
         None => ".".to_string(),
     };
     map::map_text_with_provider(
@@ -537,29 +705,62 @@ fn map_impl(
         params.json,
         Some(cache),
     )
+    .map_err(existing_path_failure)
 }
 
 fn sym_impl(
     workspace: &Workspace,
     cache: &IndexCache,
     params: SymParams,
-) -> Result<String, String> {
-    params.validate()?;
+) -> Result<CallToolResult, Failure> {
+    params.validate().map_err(|_| {
+        Failure::invalid(
+            "name",
+            "symbol name must not be empty",
+            "Supply an exact symbol name in name.",
+        )
+    })?;
     let path = match params.path.as_deref() {
-        Some(raw) => workspace.resolve(raw)?,
+        Some(raw) => workspace.resolve_parameter(raw, "path")?,
         None => ".".to_string(),
     };
-    let rendered = sym::sym_text_with_provider(
+    let (rendered, suggestions) = sym::sym_text_with_suggestions(
         Path::new(&path),
         &params.name,
         params.json,
         params.signature_only,
-        Some(cache),
-    )?;
+        cache,
+    )
+    .map_err(existing_path_failure)?;
     if rendered.trim().is_empty() {
-        return Err(format!("no symbol named '{}' found", params.name.trim()));
+        return Err(Failure::with(
+            format!("no symbol named '{}' found", params.name.trim()),
+            Recovery::none("symbol_not_found", "name"),
+        ));
     }
-    Ok(rendered)
+    let mut result = CallToolResult::success(vec![ContentBlock::text(rendered)]);
+    if !suggestions.is_empty() {
+        set_recovery(
+            &mut result,
+            &index::graph::symbol_recovery("name", &suggestions),
+        );
+    }
+    Ok(result)
+}
+
+fn existing_path_failure(message: String) -> Failure {
+    if message.starts_with("path does not exist: ") {
+        Failure::with(
+            message,
+            Recovery::new(
+                "invalid_path",
+                "path",
+                "Use an existing workspace-relative file or directory in path.",
+            ),
+        )
+    } else {
+        message.into()
+    }
 }
 
 fn edit_impl(
@@ -626,9 +827,9 @@ fn impact_impl(
     workspace: &Workspace,
     cache: &IndexCache,
     params: ImpactParams,
-) -> Result<String, String> {
+) -> Result<String, Failure> {
     let options = impact_options(workspace, &params)?;
-    let mapped = cache.get()?;
+    let mapped = cache.get_detailed()?;
     render_impact(&mapped, &params.symbol, options, params.json)
 }
 
@@ -636,15 +837,15 @@ fn impact_with_mapped(
     workspace: &Workspace,
     mapped: &MappedIndex,
     params: ImpactParams,
-) -> Result<String, String> {
+) -> Result<String, Failure> {
     let options = impact_options(workspace, &params)?;
     render_impact(mapped, &params.symbol, options, params.json)
 }
 
-fn impact_options(workspace: &Workspace, params: &ImpactParams) -> Result<ImpactOptions, String> {
-    params.validate()?;
+fn impact_options(workspace: &Workspace, params: &ImpactParams) -> Result<ImpactOptions, Failure> {
+    params.validate_recovery()?;
     let file = match params.file.as_deref() {
-        Some(raw) => Some(workspace.resolve(raw)?),
+        Some(raw) => Some(workspace.resolve_parameter(raw, "file")?),
         None => None,
     };
     Ok(ImpactOptions {
@@ -660,9 +861,10 @@ fn render_impact(
     symbol: &str,
     options: ImpactOptions,
     json: bool,
-) -> Result<String, String> {
+) -> Result<String, Failure> {
     let archived = mapped.archived_validated();
-    let report = impact::analyze_impact_named(archived, symbol, &options)?;
+    let target = index::graph::resolve_symbol_detailed(archived, symbol, options.file.as_deref())?;
+    let report = impact::analyze_impact_id(archived, target, &options)?;
     Ok(impact::render_report(&report, json))
 }
 
@@ -705,14 +907,14 @@ fn index_impl(
     workspace: &Workspace,
     cache: &IndexCache,
     params: IndexParams,
-) -> Result<String, String> {
+) -> Result<String, Failure> {
     params.validate()?;
     let is_build = !params.stats && !params.check;
     if is_build {
         cache.invalidate();
     }
     let mut out = Vec::new();
-    let result = index::run_at(
+    let result = index::run_detailed(
         workspace.root(),
         params.rebuild,
         params.stats,
@@ -725,23 +927,22 @@ fn index_impl(
     }
     let output = utf8_output(out, "index")?;
     match result {
-        Ok(0) => Ok(output),
-        Ok(code) => {
-            if output.trim().is_empty() {
-                Err(format!("index exited with status {code}"))
-            } else {
-                Err(format!(
-                    "{}\nindex exited with status {code}",
-                    output.trim_end()
+        Ok(status) => {
+            if let Some(recovery) = status.and_then(index::status_recovery) {
+                let code = status.expect("failing check has a status").exit_code();
+                Err(Failure::with(
+                    format!("{}\nindex exited with status {code}", output.trim_end()),
+                    recovery,
                 ))
+            } else {
+                Ok(output)
             }
         }
-        Err(err) => {
-            if output.trim().is_empty() {
-                Err(err)
-            } else {
-                Err(format!("{}\n{err}", output.trim_end()))
+        Err(mut error) => {
+            if !output.trim().is_empty() {
+                error.message = format!("{}\n{}", output.trim_end(), error.message);
             }
+            Err(error)
         }
     }
 }
@@ -971,6 +1172,6 @@ mod tests {
             signature_only: false,
         };
         let err = sym_impl(&workspace, &cache, params).unwrap_err();
-        assert!(err.contains("no symbol named"), "{err}");
+        assert!(err.message.contains("no symbol named"), "{err:?}");
     }
 }

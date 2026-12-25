@@ -70,6 +70,7 @@ pub fn sym_text_many(
 }
 
 /// Render symbol matches, optionally reusing a validated `.ripseek/index.bin`.
+#[cfg(test)]
 pub(crate) fn sym_text_with_provider(
     root: &Path,
     name: &str,
@@ -80,12 +81,44 @@ pub(crate) fn sym_text_with_provider(
     sym_text_many_with_provider(root, &[name.to_string()], json, signature_only, provider)
 }
 
-pub(crate) fn sym_text_many_with_provider(
+pub(crate) fn sym_text_with_suggestions(
+    root: &Path,
+    name: &str,
+    json: bool,
+    signature_only: bool,
+    provider: &dyn WarmIndexProvider,
+) -> Result<(String, Vec<String>), String> {
+    let mut suggestions = Vec::new();
+    let rendered = render_symbols(
+        root,
+        &[name.to_string()],
+        json,
+        signature_only,
+        Some(provider),
+        |names| {
+            suggestions.extend_from_slice(names);
+        },
+    )?;
+    Ok((rendered, suggestions))
+}
+
+fn sym_text_many_with_provider(
     root: &Path,
     names: &[String],
     json: bool,
     signature_only: bool,
     provider: Option<&dyn WarmIndexProvider>,
+) -> Result<String, String> {
+    render_symbols(root, names, json, signature_only, provider, |_| {})
+}
+
+fn render_symbols(
+    root: &Path,
+    names: &[String],
+    json: bool,
+    signature_only: bool,
+    provider: Option<&dyn WarmIndexProvider>,
+    mut on_suggestions: impl FnMut(&[String]),
 ) -> Result<String, String> {
     if names.is_empty() {
         return Err("at least one symbol name is required".to_string());
@@ -148,6 +181,7 @@ pub(crate) fn sym_text_many_with_provider(
                         writeln!(out).map_err(|err| format!("failed to write output: {err}"))?;
                     }
                     write_missing_hint(name, &suggestions, json, &mut out)?;
+                    on_suggestions(&suggestions);
                 }
             }
             continue;

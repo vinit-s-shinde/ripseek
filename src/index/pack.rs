@@ -699,14 +699,6 @@ pub(crate) fn pack_text_with_provider(
     fallback_pack_output(root, query, &tokens, max_tokens, json_output)
 }
 
-pub(crate) fn load_error(err: store::StoreError) -> String {
-    if err.is_missing() {
-        format!("{err} (run 'ripseek index' to build it)")
-    } else {
-        format!("{err} (run 'ripseek index --rebuild' to rebuild it)")
-    }
-}
-
 pub(crate) fn pack_output(
     index: &ArchivedIndex,
     root: &Path,

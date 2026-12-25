@@ -2,6 +2,7 @@
 //! validated archived call-graph index.
 
 use crate::index::schema::ArchivedIndex;
+use crate::recovery::{Failure, Recovery};
 use std::collections::HashMap;
 
 /// Owned metadata for one indexed symbol.
@@ -86,9 +87,21 @@ pub fn resolve_symbol(
     name: &str,
     file: Option<&str>,
 ) -> Result<u32, String> {
+    resolve_symbol_detailed(index, name, file).map_err(|error| error.message)
+}
+
+pub(crate) fn resolve_symbol_detailed(
+    index: &ArchivedIndex,
+    name: &str,
+    file: Option<&str>,
+) -> Result<u32, Failure> {
     let trimmed = name.trim();
     if trimmed.is_empty() {
-        return Err("symbol name must not be empty".to_string());
+        return Err(Failure::invalid(
+            "symbol",
+            "symbol name must not be empty",
+            "Supply an exact symbol name.",
+        ));
     }
     let filter = file.map(normalize_path_filter);
     let mut matches = Vec::new();
@@ -128,18 +141,22 @@ pub fn resolve_symbol(
                 }
                 None => format!("symbol '{trimmed}' not found in index"),
             };
-            if suggestions.is_empty() {
-                Err(message)
+            let message = if suggestions.is_empty() {
+                message
             } else {
-                Err(format!(
+                format!(
                     "{message}. Did you mean: {}?",
                     suggestions
                         .iter()
                         .map(|name| format!("`{name}`"))
                         .collect::<Vec<_>>()
                         .join(", ")
-                ))
-            }
+                )
+            };
+            Err(Failure::with(
+                message,
+                symbol_recovery("symbol", &suggestions),
+            ))
         }
         1 => Ok(matches[0].0),
         _ => {
@@ -149,17 +166,36 @@ pub fn resolve_symbol(
                 .map(|(_, path, line)| format!("{path}:{line}"))
                 .collect::<Vec<_>>()
                 .join(", ");
-            if filter.is_some() {
-                Err(format!(
-                    "symbol '{trimmed}' is still ambiguous ({locations})"
-                ))
+            let message = if filter.is_some() {
+                format!("symbol '{trimmed}' is still ambiguous ({locations})")
             } else {
-                Err(format!(
-                    "symbol '{trimmed}' is ambiguous; use --file <PATH> (matches: {locations})"
-                ))
+                format!("symbol '{trimmed}' is ambiguous; use --file <PATH> (matches: {locations})")
+            };
+            let mut recovery = Recovery::none("ambiguous_symbol", "file");
+            // A file argument only helps if its path filter selects one definition.
+            let (_, path, _) = &matches[0];
+            if matches
+                .iter()
+                .filter(|(_, other, _)| path_matches_filter(other, path))
+                .count()
+                == 1
+            {
+                recovery
+                    .suggestions
+                    .push(format!("Set file to `{path}` to select that definition."));
             }
+            Err(Failure::with(message, recovery))
         }
     }
+}
+
+pub(crate) fn symbol_recovery(parameter: &'static str, names: &[String]) -> Recovery {
+    let mut recovery = Recovery::none("symbol_not_found", parameter);
+    recovery.suggestions = names
+        .iter()
+        .map(|name| format!("Set {parameter} to `{name}`."))
+        .collect();
+    recovery
 }
 
 /// Return up to three deterministic, close matches for a symbol-name miss.

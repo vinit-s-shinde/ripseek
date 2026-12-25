@@ -629,3 +629,161 @@ fn root_search_accepts_multiple_files_and_directories() {
     );
     assert!(!outlined_out.contains("ignored.rs"), "{outlined_out}");
 }
+
+#[test]
+fn explain_no_match_reports_the_effective_search_and_preserves_default_output() {
+    let dir = TestDir::new();
+    dir.write("src/demo.rs", "pub fn demo() {}\n");
+    assert!(stdout(&ripseek(dir.path(), &["--json", "absent", "src"])).is_empty());
+    assert!(stdout(&ripseek(dir.path(), &["-a", "absent", "src"])).is_empty());
+
+    let output = ripseek(
+        dir.path(),
+        &[
+            "--json",
+            "--explain-no-match",
+            "-F",
+            "-t",
+            "rust",
+            "-e",
+            ".RS",
+            "--hidden",
+            "absent",
+            "src",
+        ],
+    );
+    assert!(output.status.success(), "{}", stderr(&output));
+    let records = json_lines(&output);
+    assert_eq!(records.len(), 1);
+    let record = &records[0];
+    assert_eq!(record["type"], "search_no_match");
+    assert_eq!(record["results"], 0);
+    assert_eq!(record["scope"]["paths"], serde_json::json!(["src"]));
+    assert!(std::path::Path::new(record["scope"]["base"].as_str().unwrap()).is_absolute());
+    assert_eq!(record["mode"], "content");
+    assert_eq!(record["pattern_mode"], "literal");
+    assert_eq!(record["case_insensitive"], true);
+    assert_eq!(record["filters"]["ext"], "rs");
+    assert_eq!(record["filters"]["types"], serde_json::json!(["rust"]));
+    assert_eq!(record["filters"]["hidden"], true);
+    assert_eq!(record["files_scanned"], 1);
+
+    let agent = ripseek(
+        dir.path(),
+        &["-a", "-f", "--explain-no-match", "absent", "src"],
+    );
+    assert!(agent.status.success(), "{}", stderr(&agent));
+    let text = stdout(&agent);
+    let payload = text
+        .strip_prefix("search_no_match\t")
+        .expect("agent marker");
+    let record: serde_json::Value = serde_json::from_str(payload).expect("agent JSON payload");
+    assert_eq!(record["mode"], "file_names");
+
+    let hit = ripseek(dir.path(), &["--json", "--explain-no-match", "demo", "src"]);
+    assert!(hit.status.success(), "{}", stderr(&hit));
+    let records = json_lines(&hit);
+    assert_eq!(records.len(), 1);
+    assert_ne!(records[0]["type"], "search_no_match");
+
+    for limit in [
+        ["--max-results", "0"],
+        ["--max-count", "0"],
+        ["--max-tokens", "0"],
+    ] {
+        let limited = ripseek(
+            dir.path(),
+            &[
+                "--json",
+                "--explain-no-match",
+                limit[0],
+                limit[1],
+                "demo",
+                "src",
+            ],
+        );
+        assert!(limited.status.success(), "{}", stderr(&limited));
+        assert!(!stdout(&limited).contains("search_no_match"));
+    }
+}
+
+#[test]
+fn no_match_record_is_absent_for_invalid_requests() {
+    let dir = TestDir::new();
+    for mode in ["--json", "--agent"] {
+        let bad_regex = ripseek(dir.path(), &[mode, "--explain-no-match", "[", "."]);
+        assert_eq!(bad_regex.status.code(), Some(2));
+        assert!(stdout(&bad_regex).is_empty());
+        assert!(
+            stderr(&bad_regex).contains("--fixed-strings"),
+            "{}",
+            stderr(&bad_regex)
+        );
+
+        let bad_path = ripseek(
+            dir.path(),
+            &[mode, "--explain-no-match", "needle", "missing"],
+        );
+        assert_eq!(bad_path.status.code(), Some(2));
+        assert!(stdout(&bad_path).is_empty());
+        assert!(
+            stderr(&bad_path).contains("existing file or directory"),
+            "{}",
+            stderr(&bad_path)
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn no_match_record_is_absent_when_traversal_fails() {
+    let dir = TestDir::new();
+    std::os::unix::fs::symlink(".", dir.path().join("loop")).unwrap();
+    for mode in ["--json", "--agent"] {
+        let output = ripseek(
+            dir.path(),
+            &[mode, "--explain-no-match", "--follow", "needle", "."],
+        );
+        assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
+        assert!(stdout(&output).is_empty());
+        assert!(stderr(&output).contains("could not read one or more entries"));
+    }
+}
+
+#[test]
+fn cli_recovery_uses_the_selected_command_and_preserves_stdout() {
+    let dir = TestDir::new();
+    for (args, hint) in [
+        (&["map", "--max-line", "7", "."][..], "Use `--max-lines`"),
+        (
+            &["map", "missing", "--json"][..],
+            "existing file or directory",
+        ),
+        (&["impact", "symbol", "--depth", "0"][..], "--depth 4"),
+    ] {
+        let output = ripseek(dir.path(), args);
+        assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
+        assert!(stdout(&output).is_empty());
+        assert!(stderr(&output).contains(hint), "{}", stderr(&output));
+    }
+
+    let unrelated = ripseek(dir.path(), &["map", "--zzzzzz"]);
+    assert_eq!(unrelated.status.code(), Some(2));
+    assert!(!stderr(&unrelated).contains("Hint:"));
+}
+
+#[test]
+fn stale_index_check_keeps_jsonl_and_puts_recovery_on_stderr() {
+    let dir = TestDir::new();
+    dir.write("src/demo.rs", "pub fn demo() {}\n");
+    let built = ripseek(dir.path(), &["index", "."]);
+    assert!(built.status.success(), "{}", stderr(&built));
+    dir.write("src/extra.rs", "pub fn extra() {}\n");
+
+    let output = ripseek(dir.path(), &["index", "--check", "--json"]);
+    assert_eq!(output.status.code(), Some(2));
+    let records = json_lines(&output);
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0]["status"], "stale");
+    assert!(stderr(&output).contains("ripseek index"));
+}

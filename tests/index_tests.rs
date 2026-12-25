@@ -244,7 +244,11 @@ fn check_reports_missing_fresh_stale_corrupt_and_old_schema_without_writing() {
 
     let missing = ripseek(dir.path(), &["index", "--check", "--json"]);
     assert_eq!(missing.status.code(), Some(2));
-    assert!(stderr(&missing).is_empty(), "{}", stderr(&missing));
+    assert!(
+        stderr(&missing).contains("ripseek index"),
+        "{}",
+        stderr(&missing)
+    );
     let record = assert_single_json(&missing);
     assert_eq!(record["type"], "index_check");
     assert_eq!(record["status"], "missing");

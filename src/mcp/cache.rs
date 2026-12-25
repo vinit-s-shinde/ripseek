@@ -7,8 +7,8 @@
 //! before and after mapping so a concurrently rebuilt index is never cached
 //! under a stale stamp.
 
-use crate::index::pack;
 use crate::index::store::{self, MappedIndex};
+use crate::recovery::Failure;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, PoisonError, RwLock};
@@ -74,6 +74,10 @@ impl IndexCache {
     /// Return the warm index, loading and validating it on first use or after
     /// the on-disk file changes.
     pub fn get(&self) -> Result<Arc<MappedIndex>, String> {
+        self.get_detailed().map_err(Failure::with_hint)
+    }
+
+    pub(crate) fn get_detailed(&self) -> Result<Arc<MappedIndex>, Failure> {
         {
             let entry = self.entry.read().unwrap_or_else(PoisonError::into_inner);
             if let Some(cached) = entry.as_ref() {
@@ -99,14 +103,14 @@ impl IndexCache {
             .map(|metadata| FileStamp::from_metadata(&metadata))
     }
 
-    fn load_and_cache(&self) -> Result<Arc<MappedIndex>, String> {
+    fn load_and_cache(&self) -> Result<Arc<MappedIndex>, Failure> {
         for attempt in 0..LOAD_ATTEMPTS {
             let before = self.current_stamp();
             let mapped = match store::load_index(&self.path) {
                 Ok(mapped) => mapped,
                 Err(err) => {
                     self.invalidate();
-                    return Err(pack::load_error(err));
+                    return Err(crate::index::load_failure(err));
                 }
             };
             let after = self.current_stamp();
@@ -142,7 +146,7 @@ impl crate::index::reuse::WarmIndexProvider for IndexCache {
         if canonical != self_root {
             return ProviderIndex::NotOwned;
         }
-        match self.get() {
+        match self.get_detailed() {
             Ok(mapped) => ProviderIndex::Loaded(mapped),
             Err(_) => ProviderIndex::Unavailable,
         }

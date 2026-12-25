@@ -296,7 +296,7 @@ impl<W: Write> Renderer<W> {
 
     /// Write a complete record only if it fits the remaining budget. Records
     /// are never split, so JSONL and line-oriented output stay parseable.
-    fn write_record(&mut self, record: &str) -> bool {
+    pub(crate) fn write_record(&mut self, record: &str) -> bool {
         if self.stopped {
             return false;
         }

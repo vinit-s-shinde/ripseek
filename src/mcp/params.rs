@@ -4,6 +4,7 @@
 //! become JSON Schema descriptions, so MCP clients see the same option names
 //! and validation rules as the CLI.
 
+use crate::recovery::Failure;
 use crate::search::searcher::SearchMode;
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -96,6 +97,9 @@ pub struct SearchParams {
     /// Emit newline-delimited JSON records.
     #[serde(default)]
     pub json: bool,
+    /// Include a structured result when a completed search returns no results.
+    #[serde(default)]
+    pub explain_no_match: bool,
     /// Estimated output token budget; output stops cleanly when reached.
     pub max_tokens: Option<usize>,
     /// Show only common symbol definitions (a quick codebase outline).
@@ -154,20 +158,44 @@ fn default_true() -> bool {
 impl SearchParams {
     /// Validate option combinations before invoking the search engine.
     pub fn validate(&self) -> Result<(), String> {
+        self.validate_recovery().map_err(|error| error.message)
+    }
+
+    pub(crate) fn validate_recovery(&self) -> Result<(), Failure> {
         if self.pattern.trim().is_empty() && !self.outline {
-            return Err("pattern must not be empty unless outline is true".to_string());
+            return Err(Failure::invalid(
+                "pattern",
+                "pattern must not be empty unless outline is true",
+                "Provide a non-empty pattern.",
+            ));
         }
         if self.ignore_case && self.case_sensitive {
-            return Err("ignore_case and case_sensitive cannot both be true".to_string());
+            return Err(Failure::invalid(
+                "ignore_case",
+                "ignore_case and case_sensitive cannot both be true",
+                "Set only one of ignore_case and case_sensitive to true.",
+            ));
         }
         if self.outline && self.mode == SearchModeParam::FileNames {
-            return Err("outline cannot be combined with file_names mode".to_string());
+            return Err(Failure::invalid(
+                "outline",
+                "outline cannot be combined with file_names mode",
+                "Set outline to false for file_names mode.",
+            ));
         }
         if (self.shape || self.dedup) && self.mode != SearchModeParam::Content {
-            return Err("shape and dedup are only supported in content mode".to_string());
+            return Err(Failure::invalid(
+                "mode",
+                "shape and dedup are only supported in content mode",
+                "Use mode `content` with shape or dedup, or disable those options.",
+            ));
         }
         if self.threads == Some(0) {
-            return Err("threads must be at least 1".to_string());
+            return Err(Failure::invalid(
+                "threads",
+                "threads must be at least 1",
+                "Omit threads to use the default, or set it to an integer of at least 1.",
+            ));
         }
         Ok(())
     }
@@ -299,17 +327,37 @@ pub struct ImpactParams {
 impl ImpactParams {
     /// Validate symbol, depth, and diffusion parameters.
     pub fn validate(&self) -> Result<(), String> {
+        self.validate_recovery().map_err(|error| error.message)
+    }
+
+    pub(crate) fn validate_recovery(&self) -> Result<(), Failure> {
         if self.symbol.trim().is_empty() {
-            return Err("symbol must not be empty".to_string());
+            return Err(Failure::invalid(
+                "symbol",
+                "symbol must not be empty",
+                "Supply an exact symbol name.",
+            ));
         }
         if self.depth == 0 || self.depth > 64 {
-            return Err("depth must be between 1 and 64".to_string());
+            return Err(Failure::invalid(
+                "depth",
+                "depth must be between 1 and 64",
+                "Set depth to an integer from 1 through 64, or omit it for the default.",
+            ));
         }
         if !self.time.is_finite() || self.time <= 0.0 {
-            return Err("time must be positive and finite".to_string());
+            return Err(Failure::invalid(
+                "time",
+                "time must be positive and finite",
+                "Set time to a positive finite number, or omit it for the default.",
+            ));
         }
         if !self.epsilon.is_finite() || self.epsilon <= 0.0 {
-            return Err("epsilon must be positive and finite".to_string());
+            return Err(Failure::invalid(
+                "epsilon",
+                "epsilon must be positive and finite",
+                "Set epsilon to a positive finite number, or omit it for the default.",
+            ));
         }
         Ok(())
     }

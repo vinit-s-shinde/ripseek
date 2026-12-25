@@ -291,6 +291,8 @@ ripseek -a -c --max-count 5 -t java "catch" .
 
 `--max-count` stops scanning a file after `N` matching lines and moves to the next file. It applies to content and count modes; `-l` and `--files-without-match` already stop at their first match. `--max-count 0` suppresses content and count results.
 
+Use `--explain-no-match` with `--json` or `--agent` to report a completed search that returned zero results in the selected mode. JSON output emits one `search_no_match` record. Agent output emits one line starting with `search_no_match` and a tab, followed by the same JSON object. The record includes the base directory, effective paths, search mode, literal or regex matching, effective case sensitivity, and filters. Searches with matches keep their existing output. A zero result or per-file match limit cannot establish a miss, so it produces no record. If an opt-in search reaches zero results after a traversal or read error, it reports an error instead of a miss. The record follows the normal token budget.
+
 ### Cap output by token budget
 
 ```powershell
@@ -525,7 +527,7 @@ The server advertises 13 tools. Each tool accepts one typed JSON object whose sc
 
 | Tool | CLI equivalent | Annotations |
 | --- | --- | --- |
-| `search` | flat search (`pattern`, `paths`, filters, context, `outline`, `shape`, `dedup`, `json`, `max_tokens`, `stats`) | read-only |
+| `search` | flat search (`pattern`, `paths`, filters, context, `outline`, `shape`, `dedup`, `json`, `max_tokens`, `stats`, `explain_no_match`) | read-only |
 | `read` | `ripseek read` (`targets`, `skip`/`limit`/`lines`, `json`, `session`, `delta`) | non-read-only (may write session state) |
 | `map` | `ripseek map` (`path`, `max_lines`, `max_filesize`, `max_per_file`, `json`) | read-only |
 | `sym` | `ripseek sym` (`name`, `path`, `json`, `signature_only`) | read-only |
@@ -538,6 +540,8 @@ The server advertises 13 tools. Each tool accepts one typed JSON object whose sc
 | `memory` | `ripseek memory` (`action`: `add`/`list`/`check`, `glob`, `fact`, `paths`, `json`) | non-read-only (writes facts on `add`) |
 | `report` | `ripseek report` (`command`, `error`, `notes`, `json`) | read-only |
 | `undo` | `ripseek undo` (`list`, `id`, `dry_run`) | destructive |
+
+Set `explain_no_match: true` on the MCP `search` tool to receive the same record in `structuredContent` and a JSON text block. Recoverable tool results may include `_meta["ripseek/recovery"]` with a `category`, `parameter`, and `suggestions`. Index failures can also provide a `next_call` with the tool name and arguments. Unknown tool names use the same recovery metadata inside JSON-RPC `error.data`. CLI recovery hints go to stderr so existing JSONL records remain intact.
 
 The repository also uses the native MCP server in its [weekly scout and PR review workflows](.github/AI_AUTOMATION.md). The guide covers configuration, dry runs, and publication limits.
 

@@ -100,6 +100,7 @@ ripseek -a --max-tokens 2000 'unwrap()' src
 | `-s, --case-sensitive` | off | — | `-i, --ignore-case` | Force case-sensitive matching, disabling smart-case. |
 | `-C, --context <N>` | `0` | — | — | Show `N` lines before and after each match (content mode). |
 | `--json` | off | — | — | Emit newline-delimited JSON records; suppresses the human footer. |
+| `--explain-no-match` | off | `--json` or `--agent` | `--loc` | Emit a zero-result record with the scope, search mode, and filters. |
 | `--max-filesize <SIZE>` | none | `--max-file-size` | — | Skip files larger than `SIZE`. Size grammar: `B`/`K`/`M`/`G` (binary units; also `KB`/`KiB`/`MB`/`MiB`/`GB`/`GiB`). |
 | `-g, --glob <GLOB>` | none | — | — | Gitignore-style include/exclude glob; prefix with `!` to exclude. Repeatable. |
 | `--hidden` | off | — | — | Include hidden files and directories. |

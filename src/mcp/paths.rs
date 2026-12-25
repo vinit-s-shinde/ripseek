@@ -5,6 +5,7 @@
 //! cannot escape the workspace. Engine calls receive normalized root-relative
 //! paths using `/` separators (`.` for the workspace root itself).
 
+use crate::recovery::{Failure, Recovery};
 use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
@@ -39,11 +40,26 @@ impl Workspace {
     /// Rejects empty paths and paths whose existing target (or nearest existing
     /// ancestor for new paths) escapes the canonical workspace root.
     pub fn resolve(&self, raw: &str) -> Result<String, String> {
+        self.resolve_parameter(raw, "path")
+            .map_err(|error| error.message)
+    }
+
+    pub(crate) fn resolve_parameter(&self, raw: &str, parameter: &str) -> Result<String, Failure> {
+        let invalid_path = |message: String| {
+            Failure::with(
+                message,
+                Recovery::new(
+                    "invalid_path",
+                    parameter,
+                    format!("Use a non-empty workspace-relative path in `{parameter}`."),
+                ),
+            )
+        };
         if raw.is_empty() || raw.trim().is_empty() {
-            return Err("path must not be empty".to_string());
+            return Err(invalid_path("path must not be empty".to_string()));
         }
         if raw.contains('\0') {
-            return Err("path must not contain a NUL byte".to_string());
+            return Err(invalid_path("path must not contain a NUL byte".to_string()));
         }
 
         let input = Path::new(raw);
@@ -60,7 +76,7 @@ impl Workspace {
                     format!("failed to resolve path '{}': {err}", normalized.display())
                 })?;
                 self.relative_path(&canonical)
-                    .ok_or_else(|| self.escape_error(raw))
+                    .ok_or_else(|| invalid_path(self.escape_error(raw)))
             }
             Err(err) if err.kind() == io::ErrorKind::NotFound => {
                 let (ancestor, suffix) = self.nearest_existing_ancestor(&normalized, raw)?;
@@ -69,7 +85,7 @@ impl Workspace {
                 })?;
                 let base = self
                     .relative_path(&canonical_ancestor)
-                    .ok_or_else(|| self.escape_error(raw))?;
+                    .ok_or_else(|| invalid_path(self.escape_error(raw)))?;
                 let mut parts = Vec::new();
                 if base != "." {
                     parts.push(base);
@@ -83,10 +99,9 @@ impl Workspace {
                     Ok(parts.join("/"))
                 }
             }
-            Err(err) => Err(format!(
-                "failed to inspect path '{}': {err}",
-                normalized.display()
-            )),
+            Err(err) => {
+                Err(format!("failed to inspect path '{}': {err}", normalized.display()).into())
+            }
         }
     }
 

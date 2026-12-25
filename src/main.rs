@@ -1,9 +1,8 @@
-use clap::Parser;
 use std::io::Write;
 
 fn main() {
     install_panic_hint();
-    let cli = ripseek::Cli::parse();
+    let cli = ripseek::cli::parse_for_process();
     match ripseek::execute(cli) {
         Ok(0) => {}
         Ok(code) => std::process::exit(code),

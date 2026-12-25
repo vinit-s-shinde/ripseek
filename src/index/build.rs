@@ -555,7 +555,11 @@ pub fn build_index(root: &Path, rebuild: bool) -> Result<BuildSummary, String> {
 
 /// Inspect an existing index without rebuilding it.
 pub fn stats_index(root: &Path) -> Result<StatsSummary, String> {
-    let mapped = store::load_index(&store::index_path(root)).map_err(|err| err.to_string())?;
+    stats_index_detailed(root).map_err(|err| err.to_string())
+}
+
+pub(crate) fn stats_index_detailed(root: &Path) -> Result<StatsSummary, store::StoreError> {
+    let mapped = store::load_index(&store::index_path(root))?;
     let archived = mapped.archived_validated();
     Ok(StatsSummary {
         files: archived.file_count(),

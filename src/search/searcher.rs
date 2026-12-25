@@ -141,6 +141,8 @@ impl SearchHit {
 /// Per-invocation counters shared by all workers.
 #[derive(Debug, Default)]
 pub struct SearchStats {
+    track_failures: bool,
+    failed: AtomicBool,
     files_scanned: AtomicU64,
     files_matched: AtomicU64,
     total_matches: AtomicU64,
@@ -150,6 +152,23 @@ pub struct SearchStats {
 impl SearchStats {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub(crate) fn tracking_failures(track_failures: bool) -> Self {
+        Self {
+            track_failures,
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn failed(&self) -> bool {
+        self.failed.load(Ordering::Relaxed)
+    }
+
+    fn record_failure(&self) {
+        if self.track_failures {
+            self.failed.store(true, Ordering::Relaxed);
+        }
     }
 
     fn record_scanned(&self) {
@@ -237,7 +256,10 @@ pub fn process_entry(
 
     let entry = match entry {
         Ok(entry) => entry,
-        Err(_) => return WalkState::Continue,
+        Err(_) => {
+            ctx.stats.record_failure();
+            return WalkState::Continue;
+        }
     };
 
     if !entry.file_type().map(|ft| ft.is_file()).unwrap_or(false) {
@@ -253,7 +275,11 @@ pub fn process_entry(
     if let Some(max_size) = config.max_filesize {
         match entry.metadata() {
             Ok(metadata) if metadata.len() <= max_size => {}
-            _ => return WalkState::Continue,
+            Ok(_) => return WalkState::Continue,
+            Err(_) => {
+                ctx.stats.record_failure();
+                return WalkState::Continue;
+            }
         }
     }
 
@@ -286,7 +312,10 @@ pub fn process_entry(
         ctx.stop,
     ) {
         Ok(result) => finish_scan(path, result, ctx),
-        Err(_) => WalkState::Continue,
+        Err(_) => {
+            ctx.stats.record_failure();
+            WalkState::Continue
+        }
     }
 }
 

@@ -4,6 +4,7 @@ pub mod index;
 pub mod lang;
 mod loc;
 pub mod mcp;
+mod recovery;
 pub mod search;
 pub mod tools;
 
@@ -17,6 +18,7 @@ pub use search::searcher::{
     SearchConfig, SearchContext, SearchHit, SearchMode, SearchStats, StatsSnapshot,
 };
 
+use crate::recovery::{Failure, Recovery};
 use crate::search::matcher::{build_matcher, wants_case_insensitive, OUTLINE_PATTERN};
 use crate::search::output::Renderer;
 use crate::search::searcher::{process_entry, Scratch};
@@ -33,7 +35,9 @@ pub fn execute(mut cli: Cli) -> Result<i32, String> {
     if let Some(command) = cli.command.take() {
         match command {
             Commands::Map(args) => {
-                map::run(args)?;
+                map::run(args).map_err(|message| {
+                    recovery::cli_path_hint(message, "PATH", "file or directory")
+                })?;
                 Ok(0)
             }
             Commands::Read(args) => read::run(args),
@@ -51,7 +55,9 @@ pub fn execute(mut cli: Cli) -> Result<i32, String> {
                 Ok(0)
             }
             Commands::Sym(args) => {
-                sym::run(args)?;
+                sym::run(args).map_err(|message| {
+                    recovery::cli_path_hint(message, "--path", "file or directory")
+                })?;
                 Ok(0)
             }
             Commands::Diff(args) => {
@@ -70,10 +76,13 @@ pub fn execute(mut cli: Cli) -> Result<i32, String> {
                 memory::run(args)?;
                 Ok(0)
             }
-            Commands::Index(args) => index::run(args),
-            Commands::Impact(args) => index::impact::run(args),
+            Commands::Index(args) => index::run(args)
+                .map_err(|message| recovery::cli_path_hint(message, "PATH", "directory")),
+            Commands::Impact(args) => index::impact::run(args)
+                .map_err(|message| recovery::cli_path_hint(message, "PATH", "directory")),
             Commands::Test(args) => test::run(args),
-            Commands::Pack(args) => index::pack::run(args),
+            Commands::Pack(args) => index::pack::run(args)
+                .map_err(|message| recovery::cli_path_hint(message, "PATH", "directory")),
             Commands::Serve(args) => mcp::run(args),
             Commands::Lang(args) => lang::run(args),
             Commands::Update(args) => tools::update::run(args),
@@ -183,27 +192,43 @@ pub struct SearchOutput {
 /// Run one search request and capture its rendered output and statistics
 /// instead of writing to the process streams.
 pub fn search_text(request: &SearchRequest) -> Result<SearchOutput, String> {
-    search_text_with_provider(request, None)
+    search_text_with_provider(request, None, false)
+        .map(|(output, _)| output)
+        .map_err(|error| error.message)
 }
 
 /// Run one search request, optionally reusing a warm index for `--shape`.
 pub(crate) fn search_text_with_provider(
     request: &SearchRequest,
     provider: Option<&dyn crate::index::reuse::WarmIndexProvider>,
-) -> Result<SearchOutput, String> {
+    explain_no_match: bool,
+) -> Result<(SearchOutput, Option<serde_json::Value>), Failure> {
     let mut buffer = Vec::new();
-    let stats = search_with_writer(request, provider, &mut buffer, false)?;
+    let completed = search_with_writer(request, provider, &mut buffer, false, explain_no_match)?;
     let rendered = String::from_utf8(buffer)
         .map_err(|err| format!("search produced invalid UTF-8 output: {err}"))?;
-    Ok(SearchOutput { rendered, stats })
+    Ok((
+        SearchOutput {
+            rendered,
+            stats: completed.stats,
+        },
+        completed.no_match,
+    ))
+}
+
+#[derive(Debug)]
+struct SearchCompletion {
+    stats: Option<String>,
+    no_match: Option<serde_json::Value>,
 }
 
 fn search_with_writer(
     request: &SearchRequest,
     provider: Option<&dyn crate::index::reuse::WarmIndexProvider>,
     writer: impl Write,
-    skip_stdout: bool,
-) -> Result<Option<String>, String> {
+    cli_output: bool,
+    explain_no_match: bool,
+) -> Result<SearchCompletion, Failure> {
     let start = Instant::now();
     let pattern = request.pattern.as_str();
     let mut roots = request.roots.clone();
@@ -219,7 +244,10 @@ fn search_with_writer(
     );
 
     let matcher = build_matcher(pattern, request.fixed_strings, case_insensitive)
-        .map_err(|err| format!("Invalid regex pattern '{pattern}': {err}"))?;
+        .map_err(|err| search::diagnostics::pattern_error(pattern, err))?;
+    if explain_no_match {
+        search::diagnostics::check_roots(&roots)?;
+    }
     let outline = if request.outline {
         Some(
             build_matcher(OUTLINE_PATTERN, false, false)
@@ -230,7 +258,19 @@ fn search_with_writer(
     };
 
     let mode = request.mode;
-    let type_extensions = resolve_types(&request.types)?;
+    let type_extensions = resolve_types(&request.types).map_err(|message| {
+        Failure::with(
+            message,
+            Recovery::new(
+                "invalid_argument",
+                "types",
+                format!(
+                    "Choose a supported type: {}.",
+                    cli::SUPPORTED_TYPES.join(", ")
+                ),
+            ),
+        )
+    })?;
     let mut builder = build_walker(
         &roots,
         &request.globs,
@@ -277,14 +317,14 @@ fn search_with_writer(
     };
 
     let collect_hits = request.sort || request.shape || request.dedup;
-    if skip_stdout && !collect_hits && mode != SearchMode::FileNames {
+    if cli_output && !collect_hits && mode != SearchMode::FileNames {
         builder.skip_stdout(true);
     }
 
     let threads = request.threads.unwrap_or_else(default_threads);
     let sorted_walk = needs_sorted_walk(request, max_results, &roots);
     let worker_threads = if sorted_walk { 1 } else { threads };
-    let stats = SearchStats::new();
+    let stats = SearchStats::tracking_failures(explain_no_match);
     let match_count = AtomicUsize::new(0);
     let stop = AtomicBool::new(false);
     let mut renderer = Renderer::new(
@@ -302,9 +342,10 @@ fn search_with_writer(
     let (tx, rx) = mpsc::sync_channel::<Vec<SearchHit>>(queue_capacity);
     let mut hits = std::thread::scope(|scope| -> Result<Vec<SearchHit>, String> {
         let (stats, match_count, stop) = (&stats, &match_count, &stop);
+        let config = &config;
         let producer = scope.spawn(move || {
             let ctx = SearchContext {
-                config: &config,
+                config,
                 tx: &tx,
                 match_count,
                 stop,
@@ -370,13 +411,50 @@ fn search_with_writer(
             break;
         }
     }
+    let no_match = if explain_no_match && match_count.load(Ordering::Relaxed) == 0 {
+        if stats.failed() {
+            return Err(Failure::with(
+                "search could not read one or more entries",
+                Recovery::none("search_execution", "paths"),
+            ));
+        }
+        if config.max_results > 0 && config.max_count != Some(0) {
+            Some(search::diagnostics::no_match_record(
+                request,
+                &roots,
+                &config,
+                case_insensitive,
+                stats.snapshot(),
+            )?)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    if cli_output {
+        if let Some(record) = &no_match {
+            let line = if request.json {
+                record.to_string()
+            } else {
+                format!("search_no_match\t{record}")
+            };
+            renderer.write_record(&line);
+        }
+    }
     renderer
         .finish(start.elapsed().as_secs_f64() * 1000.0)
         .map_err(|err| format!("failed to write output: {err}"))?;
 
-    Ok(request.stats.then(|| {
-        crate::search::output::stats_text(&stats.snapshot(), start.elapsed().as_secs_f64() * 1000.0)
-    }))
+    Ok(SearchCompletion {
+        stats: request.stats.then(|| {
+            crate::search::output::stats_text(
+                &stats.snapshot(),
+                start.elapsed().as_secs_f64() * 1000.0,
+            )
+        }),
+        no_match,
+    })
 }
 
 fn needs_sorted_walk(request: &SearchRequest, max_results: usize, roots: &[PathBuf]) -> bool {
@@ -430,7 +508,18 @@ fn run_search(cli: &Cli) -> Result<(), String> {
     let request = SearchRequest::from_cli(cli);
     let stdout = io::stdout();
     let out = BufWriter::new(stdout.lock());
-    if let Some(stats) = search_with_writer(&request, None, out, true)? {
+    let completed = search_with_writer(&request, None, out, true, cli.explain_no_match)
+        .map_err(|mut error| {
+            if let Some(recovery) = error.recovery.as_mut() {
+                if recovery.category == "invalid_pattern" {
+                    recovery.suggestions = vec![
+                        "Correct the regex, or pass --fixed-strings (-F) to search for the pattern literally.".to_string(),
+                    ];
+                }
+            }
+            error.with_hint()
+        })?;
+    if let Some(stats) = completed.stats {
         eprint!("{stats}");
     }
     Ok(())
@@ -547,8 +636,8 @@ mod search_tests {
             );
             let request = SearchRequest::from_cli(&cli);
             let mut writer = FailOnce { writes: 0 };
-            let err = search_with_writer(&request, None, &mut writer, false).unwrap_err();
-            assert_eq!(err, "failed to write output: test pipe closed");
+            let err = search_with_writer(&request, None, &mut writer, false, false).unwrap_err();
+            assert_eq!(err.message, "failed to write output: test pipe closed");
             assert_eq!(writer.writes, 1);
         }
     }

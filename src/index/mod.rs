@@ -15,6 +15,7 @@ pub mod schema;
 pub mod store;
 
 use crate::cli::IndexArgs;
+use crate::recovery::{Failure, Recovery};
 use serde_json::{json, Value};
 use std::io::{self, BufWriter, Write};
 use std::path::Path;
@@ -40,19 +41,26 @@ pub fn run(args: IndexArgs) -> Result<i32, String> {
     }
     let stdout = io::stdout();
     let mut out = BufWriter::new(stdout.lock());
-    let exit = run_at(
+    let status = run_detailed(
         &args.path,
         args.rebuild,
         args.stats,
         args.check,
         args.json,
         &mut out,
-    )?;
+    )
+    .map_err(Failure::with_hint)?;
     out.flush()
         .map_err(|err| format!("failed to write output: {err}"))?;
-    Ok(exit)
+    if let Some(recovery) = status.and_then(status_recovery) {
+        if let Some(suggestion) = recovery.suggestions.first() {
+            eprintln!("Hint: {suggestion}");
+        }
+    }
+    Ok(status.map_or(0, CheckStatus::exit_code))
 }
 
+#[cfg(test)]
 pub(crate) fn run_at<W: Write>(
     root: &Path,
     rebuild: bool,
@@ -61,20 +69,65 @@ pub(crate) fn run_at<W: Write>(
     json: bool,
     out: &mut W,
 ) -> Result<i32, String> {
+    run_detailed(root, rebuild, stats, check, json, out)
+        .map(|status| status.map_or(0, CheckStatus::exit_code))
+        .map_err(|error| error.message)
+}
+
+pub(crate) fn run_detailed<W: Write>(
+    root: &Path,
+    rebuild: bool,
+    stats: bool,
+    check: bool,
+    json: bool,
+    out: &mut W,
+) -> Result<Option<CheckStatus>, Failure> {
     build::validate_root(root)?;
     if stats {
-        let summary = build::stats_index(root)?;
+        let summary = build::stats_index_detailed(root).map_err(load_failure)?;
         render_stats(out, json, &summary)?;
-        return Ok(0);
+        return Ok(None);
     }
     if check {
         let summary = build::check_index(root)?;
         render_check(out, json, &summary)?;
-        return Ok(summary.status.exit_code());
+        return Ok(Some(summary.status));
     }
     let summary = build::build_index(root, rebuild)?;
     render_build(out, json, &summary)?;
-    Ok(0)
+    Ok(None)
+}
+
+pub(crate) fn status_recovery(status: CheckStatus) -> Option<Recovery> {
+    let (category, command, arguments) = match status {
+        CheckStatus::Fresh => return None,
+        CheckStatus::Missing => ("index_missing", "ripseek index", json!({})),
+        CheckStatus::Stale => ("index_stale", "ripseek index", json!({})),
+        CheckStatus::Corrupt => (
+            "index_corrupt",
+            "ripseek index --rebuild",
+            json!({"rebuild": true}),
+        ),
+    };
+    let mut recovery = Recovery::new(
+        category,
+        "index",
+        format!("Run `{command}` for the same project root."),
+    );
+    recovery.next_call = Some(json!({"name": "index", "arguments": arguments}));
+    Some(recovery)
+}
+
+pub(crate) fn load_failure(error: StoreError) -> Failure {
+    let recovery = match error {
+        StoreError::Missing(_) => status_recovery(CheckStatus::Missing),
+        StoreError::Io(_) => Some(Recovery::none("index_io", "index")),
+        _ => status_recovery(CheckStatus::Corrupt),
+    };
+    Failure::with(
+        error.to_string(),
+        recovery.expect("load failure has a category"),
+    )
 }
 
 fn write_line<W: Write>(out: &mut W, line: &str) -> Result<(), String> {
