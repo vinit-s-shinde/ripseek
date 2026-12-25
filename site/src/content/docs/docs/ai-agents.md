@@ -439,7 +439,7 @@ Important rules for agent wrappers:
 - **Prefer `-F` for identifiers.** Literal search avoids regex escaping, uses the `memchr` fast path, and is safest for symbols with `.`, `(`, `[`, or `$`.
 - **Use `--max-tokens` with `-a`.** It bounds context growth and signals workers to stop once the budget is reached. Under `--sort`, the budget truncates output but scans still complete first.
 - **`--stats` goes to stderr.** It never breaks JSONL on stdout.
-- **`--sort` is deterministic but single-threaded.** Use it for snapshots/diffs; omit it for throughput.
+- **`--sort` orders output for snapshots and diffs.** Agent mode has a finite result cap by default, so sorted agent searches use one worker.
 - **Cap concurrency on shared machines.** `-j 4` limits worker threads while builds or tests run.
 - **Scope hidden/ignored overrides.** `--hidden --no-ignore` can surface secrets and dependency trees; use only when the task requires it.
 - **`map`, `sym`, and index coverage.** Eleven built-in grammar variants are parsed (Rust, Java, Python, TypeScript/TSX, JavaScript/JSX, Go, C, Bash, Ruby, and PHP), plus any of the 23 optional packs installed with `ripseek lang`; binary/unknown files are skipped, and `.toml`/`.json`/`.md`/`.astro` show only line counts in `map` until a matching pack is installed. Hard-skipped directories (`.git`, `target`, `node_modules`, `build`, `.gradle`, and `.ripseek` for indexing) are excluded.

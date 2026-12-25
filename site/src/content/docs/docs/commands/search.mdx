@@ -105,7 +105,7 @@ ripseek -a --max-tokens 2000 'unwrap()' src
 | `--hidden` | off | — | — | Include hidden files and directories. |
 | `--no-ignore` | off | — | — | Do not respect `.ignore`, `.gitignore`, global git excludes, or parent ignore files. |
 | `--follow` | off | — | — | Follow symbolic links during traversal. |
-| `--sort` | off | — | — | Sort results by path and line. Single-threaded, deterministic. |
+| `--sort` | off | — | — | Sort results by path and line. A finite result cap uses a single worker. |
 | `--shape` | off | — | `-f`, `-l`, `-c`, `--files-without-match` | Attach enclosing symbol details and group noisy test/generated matches. |
 | `--dedup` | off | — | `-f`, `-l`, `-c`, `--files-without-match` | Collapse near-duplicate matches into one canonical hit plus similar locations. |
 | `--stats` | off | — | — | Print five scan-statistic lines to stderr. |

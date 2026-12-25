@@ -65,8 +65,8 @@ A flat search (`ripseek [OPTIONS] [PATTERN] [PATH]`) runs through these stages:
 - **Reusable worker state.** Each worker owns a `Scratch` line buffer that grows to the largest line seen and is reused across files. Count, `-l`, and `--files-without-match` scans never allocate a `String` per line. Content mode validates each matching file as UTF-8 and skips NUL-containing binaries; count/list modes can scan arbitrary bytes and skip NUL binaries detected along the way.
 - **Per-file atomic output.** Hits and stats for one file accumulate before being committed. Binary detection can discard the file's output without partial records leaking, and parallel context groups never interleave.
 - **Early exits.** `-l` stops a file at the first match; `--files-without-match` stops at the first match and reports the file only if none was found; `--max-count N` stops scanning a file after `N` matching lines (content/count modes; `0` suppresses results); `--max-results` claims a slot through a shared atomic counter. Context lines never consume result slots, and after-context following the final match is still emitted.
-- **Bounded queue.** Non-sorted runs send per-file batches through a `sync_channel` with capacity `max(worker_threads * 4, 8)` to a dedicated output thread. A full-drive scan therefore does not accumulate one allocation per hit in memory.
-- **Sorted mode.** `--sort` collects all hits, sorts by path then line number, and renders after the walk. It is deterministic but single-threaded and disables early worker shutdown for `--max-tokens`.
+- **Bounded queue.** Walkers send complete file batches through a channel with room for at most eight batches. Plain CLI search writes those batches to buffered stdout as they arrive. MCP and library callers capture the rendered result.
+- **Sorted mode.** `--sort` collects all hits, sorts by path then line number, and renders after the walk. An uncapped search can scan in parallel. A finite cap uses one worker for consistent selection. `--max-tokens` limits rendering after the scan.
 
 ### Output, token budgets, and stats
 

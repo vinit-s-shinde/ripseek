@@ -14,6 +14,7 @@ pub struct Renderer<W: Write> {
     max_tokens: Option<usize>,
     tokens_used: usize,
     stopped: bool,
+    write_error: Option<io::Error>,
     matches: usize,
     files: usize,
     last_line_path: Option<PathBuf>,
@@ -37,6 +38,7 @@ impl<W: Write> Renderer<W> {
             max_tokens,
             tokens_used: 0,
             stopped: false,
+            write_error: None,
             matches: 0,
             files: 0,
             last_line_path: None,
@@ -257,6 +259,9 @@ impl<W: Write> Renderer<W> {
     }
 
     pub fn finish(&mut self, elapsed_ms: f64) -> io::Result<()> {
+        if let Some(err) = self.write_error.take() {
+            return Err(err);
+        }
         // A token budget is a hard output promise, so the human footer is
         // suppressed rather than risking an overrun.
         if !self.agent && !self.json && self.max_tokens.is_none() {
@@ -304,7 +309,8 @@ impl<W: Write> Renderer<W> {
             }
         }
 
-        if writeln!(self.out, "{record}").is_err() {
+        if let Err(err) = writeln!(self.out, "{record}") {
+            self.write_error = Some(err);
             self.stopped = true;
             return false;
         }

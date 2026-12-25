@@ -22,7 +22,7 @@ use crate::search::output::Renderer;
 use crate::search::searcher::{process_entry, Scratch};
 use crate::search::walker::{build_walker, run_walk};
 use std::io::{self, BufWriter, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::time::Instant;
@@ -191,6 +191,19 @@ pub(crate) fn search_text_with_provider(
     request: &SearchRequest,
     provider: Option<&dyn crate::index::reuse::WarmIndexProvider>,
 ) -> Result<SearchOutput, String> {
+    let mut buffer = Vec::new();
+    let stats = search_with_writer(request, provider, &mut buffer, false)?;
+    let rendered = String::from_utf8(buffer)
+        .map_err(|err| format!("search produced invalid UTF-8 output: {err}"))?;
+    Ok(SearchOutput { rendered, stats })
+}
+
+fn search_with_writer(
+    request: &SearchRequest,
+    provider: Option<&dyn crate::index::reuse::WarmIndexProvider>,
+    writer: impl Write,
+    skip_stdout: bool,
+) -> Result<Option<String>, String> {
     let start = Instant::now();
     let pattern = request.pattern.as_str();
     let mut roots = request.roots.clone();
@@ -218,7 +231,7 @@ pub(crate) fn search_text_with_provider(
 
     let mode = request.mode;
     let type_extensions = resolve_types(&request.types)?;
-    let builder = build_walker(
+    let mut builder = build_walker(
         &roots,
         &request.globs,
         request.hidden,
@@ -263,162 +276,161 @@ pub(crate) fn search_text_with_provider(
         mode,
     };
 
+    let collect_hits = request.sort || request.shape || request.dedup;
+    if skip_stdout && !collect_hits && mode != SearchMode::FileNames {
+        builder.skip_stdout(true);
+    }
+
     let threads = request.threads.unwrap_or_else(default_threads);
-    let worker_threads = if request.sort { 1 } else { threads };
+    let sorted_walk = needs_sorted_walk(request, max_results, &roots);
+    let worker_threads = if sorted_walk { 1 } else { threads };
     let stats = SearchStats::new();
     let match_count = AtomicUsize::new(0);
     let stop = AtomicBool::new(false);
+    let mut renderer = Renderer::new(
+        writer,
+        request.json,
+        request.agent,
+        mode,
+        request.max_tokens,
+    );
 
-    let rendered: Vec<u8> = if request.sort || request.shape || request.dedup {
-        // Sorting and post-processing need every hit in memory anyway, so an
-        // unbounded channel keeps this path simple without affecting the
-        // bounded parallel path used for plain searches.
-        let (tx, rx) = mpsc::channel::<Vec<SearchHit>>();
-        let ctx = SearchContext {
-            config: &config,
-            tx: &tx,
-            match_count: &match_count,
-            stop: &stop,
-            stats: &stats,
+    // Each worker publishes complete files so invalid text can be discarded
+    // and context lines from different files cannot interleave. Backpressure
+    // bounds the number of these file buffers waiting for the consumer.
+    let queue_capacity = worker_threads.clamp(1, 8);
+    let (tx, rx) = mpsc::sync_channel::<Vec<SearchHit>>(queue_capacity);
+    let mut hits = std::thread::scope(|scope| -> Result<Vec<SearchHit>, String> {
+        let (stats, match_count, stop) = (&stats, &match_count, &stop);
+        let producer = scope.spawn(move || {
+            let ctx = SearchContext {
+                config: &config,
+                tx: &tx,
+                match_count,
+                stop,
+                stats,
+            };
+            run_walk(
+                builder,
+                sorted_walk,
+                worker_threads,
+                Scratch::new,
+                |entry, scratch| process_entry(entry, &ctx, scratch),
+            );
+        });
+
+        let results = rx.into_iter().flatten();
+        let hits = if collect_hits {
+            results.collect()
+        } else {
+            for hit in results {
+                renderer.render(&hit);
+                if renderer.stopped() {
+                    stop.store(true, Ordering::Relaxed);
+                    // Dropping the receiver wakes workers blocked on a send.
+                    break;
+                }
+            }
+            Vec::new()
         };
+        producer
+            .join()
+            .map_err(|_| "search thread panicked".to_string())?;
+        Ok(hits)
+    })?;
 
-        run_walk(
-            builder,
-            request.sort,
-            worker_threads,
-            Scratch::new,
-            |entry, scratch| process_entry(entry, &ctx, scratch),
-        );
-        drop(tx);
-
-        let mut hits: Vec<SearchHit> = rx.into_iter().flatten().collect();
-        if request.sort {
-            hits.sort_by(|a, b| {
-                a.path()
-                    .cmp(b.path())
-                    .then_with(|| a.line_num().cmp(&b.line_num()))
-            });
+    if request.sort {
+        hits.sort_by(|a, b| {
+            a.path()
+                .cmp(b.path())
+                .then_with(|| a.line_num().cmp(&b.line_num()))
+        });
+    }
+    if request.dedup {
+        hits = dedup::dedup_hits(hits);
+    }
+    if request.shape {
+        for root in &roots {
+            crate::lang::require(root)?;
         }
-        if request.dedup {
-            hits = dedup::dedup_hits(hits);
-        }
-        if request.shape {
-            for root in &roots {
-                crate::lang::require(root)?;
-            }
-            if !hits
-                .iter()
-                .any(|hit| crate::syntax::LanguageId::from_path(hit.path()).is_some())
-            {
-                for hit in &hits {
-                    crate::lang::require(hit.path())?;
-                }
-            }
-            hits = shape::shape_hits_with_index(hits, &roots, provider);
-        }
-
-        let mut buffer = Vec::new();
-        let mut renderer = Renderer::new(
-            &mut buffer,
-            request.json,
-            request.agent,
-            mode,
-            request.max_tokens,
-        );
-        for hit in &hits {
-            renderer.render(hit);
-            if renderer.stopped() {
-                break;
+        if !hits
+            .iter()
+            .any(|hit| crate::syntax::LanguageId::from_path(hit.path()).is_some())
+        {
+            for hit in &hits {
+                crate::lang::require(hit.path())?;
             }
         }
-        renderer
-            .finish(start.elapsed().as_secs_f64() * 1000.0)
-            .map_err(|err| format!("failed to write output: {err}"))?;
-        buffer
-    } else {
-        // Per-file batches travel through a bounded queue while a dedicated
-        // consumer drains the output. This keeps memory flat on huge scans.
-        let queue_capacity = worker_threads.saturating_mul(4).max(8);
-        let (tx, rx) = mpsc::sync_channel::<Vec<SearchHit>>(queue_capacity);
+        hits = shape::shape_hits_with_index(hits, &roots, provider);
+    }
 
-        let json = request.json;
-        let agent = request.agent;
-        let max_tokens = request.max_tokens;
+    for hit in hits {
+        renderer.render(&hit);
+        if renderer.stopped() {
+            break;
+        }
+    }
+    renderer
+        .finish(start.elapsed().as_secs_f64() * 1000.0)
+        .map_err(|err| format!("failed to write output: {err}"))?;
 
-        std::thread::scope(|scope| -> Result<Vec<u8>, String> {
-            let stop_flag = &stop;
-            let consumer = scope.spawn(move || -> Result<Vec<u8>, String> {
-                let mut buffer = Vec::new();
-                let mut renderer = Renderer::new(&mut buffer, json, agent, mode, max_tokens);
-                for group in rx {
-                    if renderer.stopped() {
-                        continue;
-                    }
-                    for hit in &group {
-                        renderer.render(hit);
-                        if renderer.stopped() {
-                            stop_flag.store(true, Ordering::Relaxed);
-                            break;
-                        }
-                    }
-                }
-                renderer
-                    .finish(start.elapsed().as_secs_f64() * 1000.0)
-                    .map_err(|err| format!("failed to write output: {err}"))?;
-                Ok(buffer)
-            });
+    Ok(request.stats.then(|| {
+        crate::search::output::stats_text(&stats.snapshot(), start.elapsed().as_secs_f64() * 1000.0)
+    }))
+}
 
-            {
-                let ctx = SearchContext {
-                    config: &config,
-                    tx: &tx,
-                    match_count: &match_count,
-                    stop: &stop,
-                    stats: &stats,
-                };
+fn needs_sorted_walk(request: &SearchRequest, max_results: usize, roots: &[PathBuf]) -> bool {
+    if !request.sort {
+        return false;
+    }
 
-                run_walk(
-                    builder,
-                    false,
-                    worker_threads,
-                    Scratch::new,
-                    |entry, scratch| process_entry(entry, &ctx, scratch),
-                );
+    // A finite cap selects hits in traversal order. The parallel walker also
+    // handles root symlinks and symlink loops differently from the sorted walk.
+    if max_results != usize::MAX
+        || request.follow
+        || roots.iter().any(|root| {
+            std::fs::symlink_metadata(root).is_ok_and(|meta| meta.file_type().is_symlink())
+        })
+    {
+        return true;
+    }
+
+    // Path ordering normalizes separators and interior dots. When overlapping
+    // roots can produce differently spelled paths that compare equal, retain
+    // root order for the stable final sort.
+    if roots.len() < 2 {
+        return false;
+    }
+
+    let mut ordered_roots: Vec<&Path> = roots.iter().map(PathBuf::as_path).collect();
+    ordered_roots.sort_unstable();
+    let mut ancestors: Vec<&Path> = Vec::new();
+    for root in ordered_roots {
+        while let Some(&ancestor) = ancestors.last() {
+            let Ok(suffix) = root.strip_prefix(ancestor) else {
+                ancestors.pop();
+                continue;
+            };
+            let reconstructed = if suffix.as_os_str().is_empty() {
+                ancestor.to_path_buf()
+            } else {
+                ancestor.join(suffix)
+            };
+            if reconstructed.as_os_str() != root.as_os_str() {
+                return true;
             }
-            drop(tx);
-
-            consumer
-                .join()
-                .map_err(|_| "output thread panicked".to_string())?
-        })?
-    };
-
-    let stats = if request.stats {
-        Some(crate::search::output::stats_text(
-            &stats.snapshot(),
-            start.elapsed().as_secs_f64() * 1000.0,
-        ))
-    } else {
-        None
-    };
-
-    let rendered = String::from_utf8(rendered)
-        .map_err(|err| format!("search produced invalid UTF-8 output: {err}"))?;
-    Ok(SearchOutput { rendered, stats })
+            break;
+        }
+        ancestors.push(root);
+    }
+    false
 }
 
 fn run_search(cli: &Cli) -> Result<(), String> {
     let request = SearchRequest::from_cli(cli);
-    let output = search_text(&request)?;
-
     let stdout = io::stdout();
-    let mut out = BufWriter::new(stdout.lock());
-    out.write_all(output.rendered.as_bytes())
-        .map_err(|err| format!("failed to write output: {err}"))?;
-    out.flush()
-        .map_err(|err| format!("failed to write output: {err}"))?;
-
-    if let Some(stats) = output.stats {
+    let out = BufWriter::new(stdout.lock());
+    if let Some(stats) = search_with_writer(&request, None, out, true)? {
         eprint!("{stats}");
     }
     Ok(())
@@ -464,4 +476,80 @@ fn resolve_types(types: &[String]) -> Result<Option<Vec<&'static str>>, String> 
         }
     }
     Ok(Some(extensions))
+}
+
+#[cfg(test)]
+mod search_tests {
+    use super::*;
+    use clap::Parser;
+
+    #[test]
+    fn uncapped_sorted_walk_initializes_multiple_workers() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("sample.txt"), "needle\n").unwrap();
+        let roots = [dir.path().to_path_buf()];
+        let cli = Cli::parse_from(["ripseek", "--sort", "-j", "4", "needle"]);
+        let request = SearchRequest::from_cli(&cli);
+        let builder = build_walker(&roots, &[], false, false, false).unwrap();
+        let workers = AtomicUsize::new(0);
+        run_walk(
+            builder,
+            needs_sorted_walk(&request, usize::MAX, &roots),
+            request.threads.unwrap(),
+            || {
+                workers.fetch_add(1, Ordering::Relaxed);
+            },
+            |_, _| ignore::WalkState::Continue,
+        );
+        assert!(workers.load(Ordering::Relaxed) >= 4);
+        assert!(needs_sorted_walk(&request, 100, &roots));
+    }
+
+    #[test]
+    fn search_returns_record_write_errors_even_if_the_writer_recovers() {
+        struct FailOnce {
+            writes: usize,
+        }
+
+        impl Write for FailOnce {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.writes += 1;
+                if self.writes == 1 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "test pipe closed",
+                    ));
+                }
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        for index in 0..24 {
+            std::fs::write(dir.path().join(format!("{index}.txt")), "needle\n").unwrap();
+        }
+        for flags in [&[][..], &["--sort"][..]] {
+            let cli = Cli::parse_from(
+                [
+                    "ripseek",
+                    "-j",
+                    "4",
+                    "--json",
+                    "needle",
+                    dir.path().to_str().unwrap(),
+                ]
+                .into_iter()
+                .chain(flags.iter().copied()),
+            );
+            let request = SearchRequest::from_cli(&cli);
+            let mut writer = FailOnce { writes: 0 };
+            let err = search_with_writer(&request, None, &mut writer, false).unwrap_err();
+            assert_eq!(err, "failed to write output: test pipe closed");
+            assert_eq!(writer.writes, 1);
+        }
+    }
 }

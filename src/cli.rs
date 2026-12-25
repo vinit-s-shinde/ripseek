@@ -154,7 +154,7 @@ pub struct Cli {
     #[arg(long = "follow")]
     pub follow: bool,
 
-    /// Sort results by path and line (single-threaded, deterministic)
+    /// Sort results by path and line (single-threaded with a finite result cap)
     #[arg(long = "sort")]
     pub sort: bool,
 

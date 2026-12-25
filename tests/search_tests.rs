@@ -140,6 +140,98 @@ fn sort_produces_deterministic_path_order() {
 }
 
 #[test]
+fn uncapped_sorted_output_matches_serial_sorted_output() {
+    let dir = TestDir::new();
+    for index in (0..24).rev() {
+        dir.write(
+            &format!("d{}/file{index:02}.txt", index % 5),
+            "before\nneedle one\nafter\n\nneedle two\n",
+        );
+    }
+    for format in [&[][..], &["--json"][..]] {
+        // Suppress the elapsed-time footer in human output.
+        let mut args = vec![
+            "--sort",
+            "-C",
+            "1",
+            "--max-tokens",
+            "10000",
+            "-F",
+            "needle",
+            ".",
+            "-j",
+            "4",
+        ];
+        args.extend_from_slice(format);
+        let mut serial_args = args.clone();
+        // A finite cap forces the deterministic walk, even when it exceeds
+        // the number of actual matches.
+        serial_args.extend(["-m", "1000"]);
+        let serial = ripseek(dir.path(), &serial_args);
+        assert!(serial.status.success(), "{}", stderr(&serial));
+        assert!(!serial.stdout.is_empty());
+        for _ in 0..3 {
+            let parallel = ripseek(dir.path(), &args);
+            assert!(parallel.status.success(), "{}", stderr(&parallel));
+            assert_eq!(parallel.stdout, serial.stdout);
+        }
+    }
+}
+
+#[test]
+fn finite_sorted_search_keeps_the_same_subset_in_root_order() {
+    let dir = TestDir::new();
+    dir.write("a/first.txt", "needle excluded\n");
+    dir.write("z/b.txt", "needle also excluded\n");
+    dir.write("z/a.txt", "needle first\nneedle second\nneedle third\n");
+    for threads in ["1", "4"] {
+        let output = ripseek(
+            dir.path(),
+            &[
+                "--sort", "--json", "-j", threads, "-m", "2", "needle", "z", "a",
+            ],
+        );
+        assert!(output.status.success(), "{}", stderr(&output));
+        let records = json_lines(&output);
+        let text: Vec<_> = records
+            .iter()
+            .map(|record| record["text"].as_str())
+            .collect();
+        assert_eq!(text, [Some("needle first"), Some("needle second")]);
+    }
+}
+
+#[test]
+fn cli_and_captured_search_render_the_same_bytes() {
+    use clap::Parser;
+    use ripseek::{search_text, Cli, SearchRequest};
+
+    let dir = TestDir::new();
+    dir.write(
+        "sample.rs",
+        "fn demo() {\n    before();\n    needle(\"é\");\n    after();\n\n    needle(\"two\");\n}\n",
+    );
+    let path = dir.path().join("sample.rs");
+    let path = path.to_str().unwrap();
+    for flags in [
+        &[][..],
+        &["--json"][..],
+        &["--sort", "-C", "1"][..],
+        &["--sort", "--json", "-C", "1"][..],
+        &["--sort", "--shape", "--dedup", "--json"][..],
+    ] {
+        let mut args = vec!["-F", "needle", path, "--max-tokens", "1000"];
+        args.extend_from_slice(flags);
+        let output = ripseek(dir.path(), &args);
+        assert!(output.status.success(), "{}", stderr(&output));
+        let cli = Cli::parse_from(std::iter::once("ripseek").chain(args.iter().copied()));
+        let captured = search_text(&SearchRequest::from_cli(&cli)).unwrap();
+        assert!(!captured.rendered.is_empty(), "{flags:?}");
+        assert_eq!(output.stdout, captured.rendered.as_bytes(), "{flags:?}");
+    }
+}
+
+#[test]
 fn binary_files_are_skipped_without_partial_output() {
     let dir = TestDir::new();
     dir.write(

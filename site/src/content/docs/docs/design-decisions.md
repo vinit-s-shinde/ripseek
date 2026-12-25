@@ -21,13 +21,12 @@ This page records the main design choices behind `ripseek` and the trade-offs ea
 
 **Trade-off:** Output order in parallel mode is nondeterministic, because files finish in whatever order the OS and workers complete them. Scripts that need stable ordering must use `--sort` or sort the JSONL output themselves. `-j` controls concurrency, but there is no priority scheduling.
 
-## 3. `--sort` is deliberately single-threaded
+## 3. `--sort` orders results after scanning
 
-**Decision:** `--sort` forces one worker thread, collects all hits, sorts by path and line, and then renders. It ignores `-j`.
+Uncapped searches can scan in parallel and then sort hits by path and line. Sorted searches with a finite result cap use one worker so they select the same subset on repeated runs.
 
-**Why:** Deterministic output requires global ordering, which requires collecting everything before emitting anything. Running workers in parallel would only add coordination overhead and memory churn without changing the result. A single worker also makes result collection and truncation predictable.
+Sorting holds the hits until traversal completes. `--max-tokens` limits rendered output after the scan.
 
-**Trade-off:** `--sort` gives up multi-core throughput and early worker shutdown for `--max-tokens`. A token budget still truncates rendered output, but the scan has already completed, so the budget cannot save scanning work in sorted mode.
 
 ## 4. Byte-oriented matching on the hot path
 
@@ -169,7 +168,7 @@ This page records the main design choices behind `ripseek` and the trade-offs ea
 
 ## Summary of guiding principles
 
-- **Deterministic where it matters, parallel where it pays:** bounded queues and per-file atomic output by default; explicit single-threaded `--sort` when reproducibility is required.
+- **Deterministic where it matters, parallel where it pays:** bounded queues and per-file atomic output by default; a single worker for sorted searches with a finite result cap.
 - **Bytes first, text when needed:** avoid decoding and allocation on hot paths; validate UTF-8 only where text must be rendered.
 - **Bounds everywhere:** result caps, per-file caps, token budgets, file-size limits, bounded channels, capped diff matrices, and size-checked reads.
 - **Fail loudly before writing:** `edit` validates the entire batch before staging; read warnings are separated from errors; search zero matches is a successful run.

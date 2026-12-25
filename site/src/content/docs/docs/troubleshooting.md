@@ -64,7 +64,7 @@ These fail fast with exit code `2`:
 - Quote patterns for your shell (`"fn\s+main"` in PowerShell, `'fn\s+main'` in bash/zsh) or use `-F` for literal identifiers.
 - Use a valid built-in type name (`-t rust`, `-t ts`, etc.); an unknown name exits `2` and lists the valid names.
 - Sizes are unsigned integers with an optional case-insensitive suffix: `B`, `K`/`KB`/`KiB`, `M`/`MB`/`MiB`, `G`/`GB`/`GiB`. Decimals are not accepted.
-- `-j` must be a positive integer; `--sort` always runs single-threaded.
+- `-j` must be a positive integer. Sorted searches with a finite result cap use a single worker.
 
 ### Why were files in `node_modules/`, `target/`, or `dist/` skipped?
 
@@ -72,7 +72,7 @@ These fail fast with exit code `2`:
 
 ### Results are in a different order on each run
 
-Parallel searches emit results as workers finish; order is nondeterministic. Use `--sort` for deterministic path/line order. Sorting collects results and runs single-threaded, trading throughput for reproducibility.
+Parallel searches emit results as workers finish; order is nondeterministic. Use `--sort` for deterministic path/line order. Sorting collects hits before writing them. A finite result cap uses one worker to select a consistent subset.
 
 ### Lines are shortened with `...` in the output
 

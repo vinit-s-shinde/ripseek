@@ -363,7 +363,7 @@ ripseek -a --follow "needle" .
 ripseek --json --stats -F "needle" .
 ```
 
-`-j` defaults to logical CPUs and is ignored by `--sort`, which is always single-threaded. `--follow` is off by default to avoid cycles and surprising traversal outside the search root. `--stats` prints:
+`-j` defaults to logical CPUs. Sorted searches can use multiple workers when the result count is uncapped. A finite cap (including agent mode's default cap) uses a single worker for deterministic selection. `--follow` is off by default to avoid cycles and surprising traversal outside the search root. `--stats` prints:
 
 ```text
 files scanned: 76701
@@ -900,7 +900,7 @@ no-op because line numbers are always shown. `-A N` / `--after-context N` and
 | `--hidden` | off | Include hidden files and directories. |
 | `--no-ignore` | off | Do not respect `.ignore`, `.gitignore`, global git excludes, or parent ignore files. |
 | `--follow` | off | Follow symbolic links during traversal. |
-| `--sort` | off | Sort by path and line. Single-threaded, deterministic. |
+| `--sort` | off | Sort by path and line. A finite result cap selects matches using a single worker. |
 | `--stats` | off | Print scan counters to stderr. |
 | `-h, --help` | | Print help. |
 | `-V, --version` | | Print version. |
@@ -1455,7 +1455,7 @@ ripseek/
 - **Hooks are trusted workspace configuration.** Once `.ripseek/hooks.json` exists, configured commands run with your user permissions from the workspace root; use `--no-hooks` to bypass them. Rollback restores only checkpointed target files, not unrelated side effects a hook may cause. Hook output is compressed and truncated to `max_output_chars`, so important details beyond the budget may need a manual rerun.
 - **Read sessions and facts are workspace-scoped.** Sessions use full-file SHA-256 hashes and merged line-range coverage; content changes clear coverage and print the requested lines again. `--session`/`--delta` only stub when the hash matches and the requested range was already covered. Facts are single-line, matched with `*`/`?`/`**` globs (patterns without `/` match basenames at any depth), and can be added, listed, or checked via `memory`; removing or rewriting facts requires editing `.ripseek/facts.json` directly, where malformed JSON fails `memory` and warns on `read`/`edit`.
 - **`err` filters output heuristically.** It recognizes common compiler/runtime error anchors and strips common build/download/progress noise; unusual command output without recognized anchors falls back to cleaned filtered output. Use `--warnings` to keep warning blocks.
-- **`--sort` is single-threaded** by design, even when `-j` is given. Use it when determinism matters more than throughput.
+- **`--sort` buffers hits** to order them by path and line. With a finite result cap it also uses a single worker to pick a consistent subset.
 - **Stats use stderr.** `--stats` never contaminates stdout or JSONL.
 - **MCP is stdio-only and single-root.** `serve --mcp` serves one canonical `--root` per process over newline-delimited JSON-RPC `stdio` (no HTTP/SSE transport, resources, prompts, or multi-root workspaces). It exposes 13 tools and deliberately omits `err`, `setup`, `test`, `lang`, and `update` (the MCP `impact` tool is symbol-only; `impact --changed` is CLI-only). Tool outputs are captured text (plain or JSONL depending on `json`), expected misses are tool-level errors, and the index is never auto-built: `impact` requires calling the `index` tool first, while `pack` uses a fresh index when available and falls back to disk AST scoring without creating one. The `index` tool accepts `loc`, `loc_cached`, and `loc_refresh` for LOC reports/snapshots. Optional grammar lookups refresh per request, but the server never downloads or installs packs (run `ripseek lang install` or `lang add` first). `sym` remains a single-name MCP tool; `sym`, `map`, `search --shape`, and `edit` reuse a fresh index when present and silently fall back to disk otherwise. All tool paths must stay inside `--root`. Startup/transport failures exit with code `2`.
 - **Mmap assumes stable files.** Truncating or rewriting a file during a memory-mapped scan has the same undefined-read caveat as other mmap-based search tools; the same applies if `.ripseek/index.bin` is replaced or truncated while mapped by another process. The MCP cache detects metadata changes between calls, but a rebuild while a mapping is actively in use relies on the same stable-file assumption.

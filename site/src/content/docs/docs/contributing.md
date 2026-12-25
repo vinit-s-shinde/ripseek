@@ -137,7 +137,7 @@ Rules for benchmark changes:
 - **Do not hand-edit generated files.** `BENCHMARKS.md` and `site/src/data/benchmarks.json` are produced by `merge`; the site reads the JSON through `site/src/data/benchmarks.ts`. Keep the schema documented and the UI wrapper in sync.
 - **Keep historical data clearly labeled.** The old 100,000-file results live in `benches/legacy-benchmarks.json` as `Previous 100,000-file corpus (v1.0.0)` and are **not** comparable with the mixed corpus.
 - **Never fabricate missing rows.** macOS and Linux remain explicitly pending until the workflow runs and auto-commits merged results.
-- **Report methodology with results.** When claiming a performance improvement, benchmark before and after on the same machine, corpus, binary profile, and flags, and mention the limitation (for example `--sort` is single-threaded, and OS baselines are not ignore-aware).
+- **Report methodology with results.** When claiming a performance improvement, benchmark before and after on the same machine, corpus, binary profile, and flags, and mention the limitation (for example sorted search buffers its hits, and OS baselines are not ignore-aware).
 - **Watch memory and caps.** `map` streams with a size cap; `edit` diffing falls back above 250,000 LCS cells; the search queue is bounded. Performance changes should preserve these bounds or document a deliberate trade-off.
 
 ### GitHub benchmark workflow
