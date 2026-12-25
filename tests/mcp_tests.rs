@@ -505,7 +505,7 @@ fn index_tool_reports_live_and_cached_loc_without_a_graph_archive() {
         .as_str()
         .unwrap()
         .contains("scanning live files"));
-    assert!(!dir.path().join(".ripseek").exists());
+    assert!(dir.path().join(".ripseek/loc-v1.json").is_file());
 
     let refreshed = client.call_tool(
         "index",

@@ -102,7 +102,7 @@ fn cached_loc_reuses_snapshot_until_explicit_refresh() {
     let refresh = ["index", "--loc", "--loc-refresh", "--json"];
     let initial = report(&dir, &live);
     assert_eq!(report(&dir, &cached), initial);
-    assert!(!dir.path().join(".ripseek").exists());
+    assert!(dir.path().join(".ripseek/loc-v1.json").is_file());
     assert_eq!(report(&dir, &refresh), initial);
     assert!(!dir.path().join(".ripseek/index.bin").exists());
 

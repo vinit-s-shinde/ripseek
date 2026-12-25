@@ -131,15 +131,22 @@ export function helper(x) { return x; }
 
     let limited = ripseek(dir.path(), &["map", ".", "--max-lines", "2"]);
     assert!(limited.status.success(), "{}", stderr(&limited));
-    assert!(
-        stdout(&limited).lines().count() <= 2,
-        "{}",
-        stdout(&limited)
-    );
+    let limited_out = stdout(&limited);
+    assert!(limited_out.contains("Project files:"), "{limited_out}");
+    assert!(limited_out.contains("Code structure:"), "{limited_out}");
+    let limited_outline = limited_out
+        .split_once("Code structure:\n")
+        .map(|(_, outline)| outline)
+        .expect("code structure section");
+    assert!(limited_outline.lines().count() <= 2, "{limited_out}");
 
     let human = ripseek(dir.path(), &["map", "."]);
     assert!(human.status.success(), "{}", stderr(&human));
     let human_out = stdout(&human);
+    assert!(human_out.contains("Project files:\n"), "{human_out}");
+    assert!(human_out.contains("├── src/\n"), "{human_out}");
+    assert!(human_out.contains("│   └── main.rs\n"), "{human_out}");
+    assert!(human_out.contains("Code structure:\n"), "{human_out}");
     assert!(human_out.contains("main.rs (7 symbols)"), "{human_out}");
     assert!(human_out.contains("pub fn main()"), "{human_out}");
     assert!(human_out.contains("Cargo.toml (2 lines)"), "{human_out}");
@@ -271,7 +278,9 @@ fn map_handles_single_file_empty_file_empty_dir_and_missing_path() {
 
     let zero = ripseek(dir.path(), &["map", ".", "--max-lines", "0"]);
     assert!(zero.status.success(), "{}", stderr(&zero));
-    assert!(stdout(&zero).trim().is_empty(), "{}", stdout(&zero));
+    let zero_out = stdout(&zero);
+    assert!(zero_out.contains("Project files:"), "{zero_out}");
+    assert!(zero_out.ends_with("Code structure:\n"), "{zero_out}");
     let zero_json = ripseek(dir.path(), &["map", ".", "--json", "--max-lines", "0"]);
     assert!(zero_json.status.success(), "{}", stderr(&zero_json));
     assert!(
@@ -382,7 +391,11 @@ fn map_caps_symbols_per_file_and_keeps_single_file_unlimited() {
     assert!(text_out.contains("medium.rs (4 symbols)"), "{text_out}");
     assert!(text_out.contains("  ... (+2 more)"), "{text_out}");
     assert!(text_out.contains("small.rs (1 symbols)"), "{text_out}");
-    assert!(text_out.lines().count() <= 10, "{text_out}");
+    let outline = text_out
+        .split_once("Code structure:\n")
+        .map(|(_, outline)| outline)
+        .expect("code structure section");
+    assert!(outline.lines().count() <= 10, "{text_out}");
 
     let alias = ripseek(dir.path(), &["map", ".", "--max-symbols-per-file", "1"]);
     assert!(alias.status.success(), "{}", stderr(&alias));

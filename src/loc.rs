@@ -150,7 +150,9 @@ pub(crate) fn run_index_at(
 
     let walker = build_walker(&[root.to_path_buf()], &[], false, false, false)?;
     let groups = collect(walker, default_threads(), &Filters::default());
-    if refresh {
+    // A cached read that misses its snapshot has already paid for the live scan.
+    // Persist that result so the next cached invocation can use it.
+    if refresh || (cached && warning.is_some() && !path.exists()) {
         let state_dir = root.join(crate::index::STATE_DIR);
         let bytes = serde_json::to_vec(&groups)
             .map_err(|err| format!("failed to serialize LOC snapshot: {err}"))?;
@@ -331,7 +333,25 @@ fn write_report(
 
 #[cfg(test)]
 mod tests {
-    use super::count_lines;
+    use super::{count_lines, run_index_at, snapshot_path};
+    use std::fs;
+    use tempfile::tempdir;
+
+    #[test]
+    fn cached_miss_seeds_snapshot_for_the_next_read() {
+        let root = tempdir().unwrap();
+        fs::write(root.path().join("sample.rs"), b"fn main() {}\n\n").unwrap();
+
+        let mut first = Vec::new();
+        let warning = run_index_at(root.path(), true, false, true, &mut first).unwrap();
+        assert!(warning.is_some());
+        assert!(snapshot_path(root.path()).is_file());
+
+        let mut second = Vec::new();
+        let warning = run_index_at(root.path(), true, false, true, &mut second).unwrap();
+        assert!(warning.is_none());
+        assert_eq!(first, second);
+    }
 
     #[test]
     fn counts_empty_blank_crlf_and_unterminated_lines_across_chunks() {

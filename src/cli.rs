@@ -244,7 +244,7 @@ pub struct MapArgs {
     #[arg(default_value = ".")]
     pub path: PathBuf,
 
-    /// Maximum number of output lines/symbols (default 300)
+    /// Maximum number of code-outline lines/symbols (default 300)
     #[arg(long = "max-lines", value_name = "N", default_value_t = 300)]
     pub max_lines: usize,
 

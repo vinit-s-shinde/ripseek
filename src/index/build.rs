@@ -180,7 +180,7 @@ impl ExistingCache {
 
     /// Reuse a stub without reading the file when the metadata sidecar proves
     /// the path, size, mtime, and content hash all still match the index.
-    fn reusable_without_read(&self, candidate: &CandidateMeta) -> Option<FileStub> {
+    fn reusable_without_read(&self, candidate: &CandidateMeta) -> Option<(FileStub, String)> {
         let meta = self.meta.as_ref()?;
         let entry = meta.file(&candidate.path)?;
         if entry.grammar.as_deref() != candidate.language.pack_digest()
@@ -191,6 +191,7 @@ impl ExistingCache {
             return None;
         }
         self.stub_for_hash(candidate, &entry.hash)
+            .map(|stub| (stub, entry.hash.clone()))
     }
 
     /// Reuse a stub after hashing fallback confirms the source bytes still
@@ -290,34 +291,13 @@ pub fn build_index(root: &Path, rebuild: bool) -> Result<BuildSummary, String> {
         load_existing_cache(root)
     };
     let full_rebuild = cache.is_none();
-    let known_hashes: HashMap<String, String> = match cache.as_ref() {
-        Some(cache) => cache
-            .mapped
-            .archived_validated()
-            .files
-            .as_slice()
-            .iter()
-            .map(|file| {
-                (
-                    file.path.as_str().to_string(),
-                    file.hash.as_str().to_string(),
-                )
-            })
-            .collect(),
-        None => HashMap::new(),
-    };
-
     let mut outcomes: Vec<Option<ReadOutcome>> = (0..candidates.len()).map(|_| None).collect();
     let mut read_jobs = Vec::new();
     for (index, candidate) in candidates.iter().enumerate() {
-        if let Some(stub) = cache
+        if let Some((stub, hash)) = cache
             .as_ref()
             .and_then(|cache| cache.reusable_without_read(candidate))
         {
-            let hash = known_hashes
-                .get(&candidate.path)
-                .cloned()
-                .unwrap_or_default();
             outcomes[index] = Some(ReadOutcome {
                 stub,
                 meta: IndexedFileMeta {
@@ -348,8 +328,14 @@ pub fn build_index(root: &Path, rebuild: bool) -> Result<BuildSummary, String> {
                         == cache.as_ref().and_then(|c| {
                             c.meta.as_ref()?.file(&candidate.path)?.grammar.as_deref()
                         })
-                    && known_hashes
-                        .get(&candidate.path)
+                    && cache
+                        .as_ref()
+                        .and_then(|c| {
+                            c.meta
+                                .as_ref()?
+                                .file(&candidate.path)
+                                .map(|entry| &entry.hash)
+                        })
                         .is_some_and(|hash| hash == &read.hash);
                 if reuse {
                     let stub = cache

@@ -48,6 +48,16 @@ pub(crate) fn count_lines(source: &str) -> u32 {
     u32::try_from(source.lines().count()).unwrap_or(u32::MAX)
 }
 
+/// Convert tree-sitter's exclusive end position to an inclusive source line.
+/// A node ending immediately after a line break belongs to the preceding line;
+/// `str::lines` intentionally does not count the trailing empty segment.
+fn inclusive_end_line(source: &str, end_byte: usize, end_line: usize) -> usize {
+    match source.get(..end_byte) {
+        Some(text) if text.ends_with('\n') => count_lines(text) as usize,
+        _ => end_line,
+    }
+}
+
 /// Parse one source file and extract declarations, imports, and body calls.
 pub fn extract_file(source: &str, language: LanguageId, parser: &mut Parser) -> ExtractedFile {
     let line_count = count_lines(source);
@@ -99,7 +109,8 @@ pub fn extract_file(source: &str, language: LanguageId, parser: &mut Parser) -> 
             name,
             signature: symbol.signature.text.clone(),
             start_line: u32::try_from(symbol.span.start).unwrap_or(u32::MAX),
-            end_line: u32::try_from(symbol.span.end).unwrap_or(u32::MAX),
+            end_line: u32::try_from(inclusive_end_line(source, symbol.end_byte, symbol.span.end))
+                .unwrap_or(u32::MAX),
             raw_calls: Vec::new(),
         });
         declaration_ranges.insert(declaration_range);
@@ -239,6 +250,20 @@ mod tests {
             .unwrap_or_else(|| panic!("missing symbol {name}: {:?}", file.symbols))
             .raw_calls
             .as_slice()
+    }
+
+    #[test]
+    fn end_positions_after_trailing_newlines_stay_within_source_lines() {
+        let source = "last() {\n  echo done\n}\n";
+        let file = extract(source, LanguageId::Bash);
+
+        assert_eq!(file.line_count, 3);
+        assert!(!file.symbols.is_empty());
+        assert!(file
+            .symbols
+            .iter()
+            .all(|symbol| symbol.end_line <= file.line_count));
+        assert_eq!(file.symbols[0].end_line, 3);
     }
 
     #[test]

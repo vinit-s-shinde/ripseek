@@ -895,6 +895,29 @@ mod tests {
     }
 
     #[test]
+    fn validation_accepts_inclusive_last_source_line_and_rejects_the_next_line() {
+        let valid = build_test_index(
+            vec![file("src/lib.rs", 3)],
+            vec![symbol(0, 0, "last", 2, 3)],
+            vec![vec![]],
+        );
+        assert!(valid.validate().is_ok());
+
+        let invalid = build_test_index(
+            vec![file("src/lib.rs", 3)],
+            vec![symbol(0, 0, "last", 2, 4)],
+            vec![vec![]],
+        );
+        let error = invalid
+            .validate()
+            .expect_err("must reject an end line past EOF");
+        assert!(
+            error.contains("beyond file src/lib.rs line count 3"),
+            "{error}"
+        );
+    }
+
+    #[test]
     fn validation_rejects_out_of_bounds_csr_targets() {
         let mut index = build_test_index(
             vec![file("src/lib.rs", 20)],

@@ -8,6 +8,7 @@ use crate::index::store;
 use ignore::{DirEntry, ParallelVisitor, ParallelVisitorBuilder, WalkBuilder, WalkState};
 use serde::Serialize;
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
@@ -141,6 +142,11 @@ pub(crate) fn map_text_with_provider(
     if json {
         render_json(&entries, max_lines, max_per_file, &mut out)?;
     } else {
+        if !root.is_file() && !entries.is_empty() {
+            render_tree(root, &entries, &mut out)?;
+            writeln!(&mut out, "\nCode structure:")
+                .map_err(|err| format!("failed to write output: {err}"))?;
+        }
         render_text(&entries, max_lines, max_per_file, &mut out)?;
     }
     String::from_utf8(out).map_err(|err| format!("map produced invalid UTF-8 output: {err}"))
@@ -650,6 +656,73 @@ fn render_text<W: Write>(
                 .map_err(|err| format!("failed to write output: {err}"))?;
             used += 1;
         }
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+struct TreeNode {
+    directories: BTreeMap<String, TreeNode>,
+    files: BTreeMap<String, ()>,
+}
+
+fn render_tree<W: Write>(
+    root_path: &Path,
+    entries: &[MapEntry<'_>],
+    out: &mut W,
+) -> Result<(), String> {
+    let mut root = TreeNode::default();
+    for entry in entries {
+        let display_path = Path::new(entry.display());
+        let path = display_path.strip_prefix(root_path).unwrap_or(display_path);
+        let components: Vec<String> = path
+            .components()
+            .map(|part| part.as_os_str().to_string_lossy().into_owned())
+            .filter(|part| !part.is_empty() && part != ".")
+            .collect();
+        let Some((file, directories)) = components.split_last() else {
+            continue;
+        };
+        let mut node = &mut root;
+        for directory in directories {
+            node = node.directories.entry(directory.clone()).or_default();
+        }
+        node.files.insert(file.clone(), ());
+    }
+    writeln!(out, "Project files:").map_err(|err| format!("failed to write output: {err}"))?;
+    render_tree_children(&root, "", out)
+}
+
+fn render_tree_children<W: Write>(
+    node: &TreeNode,
+    prefix: &str,
+    out: &mut W,
+) -> Result<(), String> {
+    let total = node.directories.len() + node.files.len();
+    let mut index = 0;
+    for (name, child) in &node.directories {
+        index += 1;
+        let last = index == total;
+        writeln!(out, "{prefix}{}{name}/", if last { "└── " } else { "├── " })
+            .map_err(|err| format!("failed to write output: {err}"))?;
+        render_tree_children(
+            child,
+            &format!("{prefix}{}", if last { "    " } else { "│   " }),
+            out,
+        )?;
+    }
+    for name in node.files.keys() {
+        index += 1;
+        writeln!(
+            out,
+            "{prefix}{}{name}",
+            if index == total {
+                "└── "
+            } else {
+                "├── "
+            }
+        )
+        .map_err(|err| format!("failed to write output: {err}"))?;
     }
     Ok(())
 }
