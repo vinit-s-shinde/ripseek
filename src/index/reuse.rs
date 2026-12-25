@@ -43,7 +43,7 @@ pub(crate) struct FreshIndex {
     index_root: PathBuf,
     scope_prefix: String,
     scope_file: Option<String>,
-    file_ids: HashMap<String, u32>,
+    unordered_file_ids: Option<HashMap<String, u32>>,
 }
 
 impl FreshIndex {
@@ -114,11 +114,84 @@ impl FreshIndex {
         let meta = store::load_index_meta(&index_path, &mapped);
 
         let candidates = build::collect_metadata_candidates(&index_root).ok()?;
+        // Builders sort files by path. For an identical, metadata-confirmed
+        // file set, validate in table order without allocating path maps.
+        let files_sorted = archived_files
+            .windows(2)
+            .all(|pair| pair[0].path.as_str() < pair[1].path.as_str());
+        let exact_metadata_match = files_sorted
+            && candidates.len() == archived_files.len()
+            && meta.as_ref().is_some_and(|meta| {
+                meta.files().len() == archived_files.len()
+                    && candidates
+                        .iter()
+                        .zip(archived_files)
+                        .all(|(candidate, file)| {
+                            let path = file.path.as_str();
+                            candidate.path == path
+                                && meta.file(path).is_some_and(|entry| {
+                                    entry.hash == file.hash.as_str()
+                                        && entry.grammar.as_deref()
+                                            == candidate.language.pack_digest()
+                                        && entry.size == candidate.size
+                                        && entry.mtime_ns != 0
+                                        && entry.mtime_ns == candidate.mtime_ns
+                                })
+                        })
+            });
+        if !exact_metadata_match {
+            Self::validate_sources(&index_root, &candidates, archived, meta.as_ref())?;
+        }
+
+        if !scope_dir.starts_with(&index_root) {
+            return None;
+        }
+        let scope_prefix = relative_forward_slash(&index_root, scope_dir)?;
+        let unordered_file_ids = (!files_sorted).then(|| {
+            archived_files
+                .iter()
+                .enumerate()
+                .filter_map(|(file_id, file)| {
+                    u32::try_from(file_id)
+                        .ok()
+                        .map(|id| (file.path.as_str().to_string(), id))
+                })
+                .collect()
+        });
+        let scope_file = match scope_file_canonical {
+            Some(canonical_file) => {
+                let rel = relative_forward_slash(&index_root, &canonical_file)?;
+                if Self::lookup_file_id(archived, unordered_file_ids.as_ref(), &rel).is_none() {
+                    // An explicit file that is not part of the index (for
+                    // example an ignored or oversized file) must use the disk
+                    // path rather than widening the scope to its parent.
+                    return None;
+                }
+                Some(rel)
+            }
+            None => None,
+        };
+        Some(Self {
+            mapped,
+            index_root,
+            scope_prefix,
+            scope_file,
+            unordered_file_ids,
+        })
+    }
+
+    // A changed file set, missing/invalid sidecar, or metadata mismatch needs
+    // the full check. In particular, candidates omitted as binary/invalid text
+    // can become valid, so they must still be read when their path is new.
+    fn validate_sources(
+        index_root: &Path,
+        candidates: &[CandidateMeta],
+        archived: &ArchivedIndex,
+        meta: Option<&IndexMeta>,
+    ) -> Option<()> {
+        let archived_files = archived.files.as_slice();
         if candidates.iter().any(|c| {
-            c.language.pack_digest()
-                != meta
-                    .as_ref()
-                    .and_then(|m| m.file(&c.path)?.grammar.as_deref())
+            c.language.pack_digest() != meta.and_then(|m| m.file(&c.path)?.grammar.as_deref())
         }) {
             return None;
         }
@@ -134,7 +207,7 @@ impl FreshIndex {
             return None;
         }
 
-        let meta_usable = meta.as_ref().is_some_and(|meta| {
+        let meta_usable = meta.is_some_and(|meta| {
             meta.files().len() == archived_files.len()
                 && archived_files.iter().all(|file| {
                     meta.file(file.path.as_str())
@@ -143,7 +216,7 @@ impl FreshIndex {
         });
 
         if meta_usable {
-            let meta = meta.as_ref()?;
+            let meta = meta?;
             for file in archived_files {
                 let path = file.path.as_str();
                 let candidate = candidate_by_path.get(path)?;
@@ -161,7 +234,7 @@ impl FreshIndex {
             // Any new valid text source file means the index no longer
             // reflects the current workspace. Invalid/binary files are skipped
             // by both the index builder and this check.
-            for candidate in &candidates {
+            for candidate in candidates {
                 if archived_by_path.contains_key(candidate.path.as_str()) {
                     continue;
                 }
@@ -188,39 +261,23 @@ impl FreshIndex {
             }
         }
 
-        if !scope_dir.starts_with(&index_root) {
-            return None;
+        Some(())
+    }
+
+    fn lookup_file_id(
+        archived: &ArchivedIndex,
+        unordered_file_ids: Option<&HashMap<String, u32>>,
+        index_rel: &str,
+    ) -> Option<u32> {
+        if let Some(file_ids) = unordered_file_ids {
+            return file_ids.get(index_rel).copied();
         }
-        let scope_prefix = relative_forward_slash(&index_root, scope_dir)?;
-        let file_ids: HashMap<String, u32> = archived_files
-            .iter()
-            .enumerate()
-            .filter_map(|(file_id, file)| {
-                u32::try_from(file_id)
-                    .ok()
-                    .map(|id| (file.path.as_str().to_string(), id))
-            })
-            .collect();
-        let scope_file = match scope_file_canonical {
-            Some(canonical_file) => {
-                let rel = relative_forward_slash(&index_root, &canonical_file)?;
-                if !file_ids.contains_key(&rel) {
-                    // An explicit file that is not part of the index (for
-                    // example an ignored or oversized file) must use the disk
-                    // path rather than widening the scope to its parent.
-                    return None;
-                }
-                Some(rel)
-            }
-            None => None,
-        };
-        Some(Self {
-            mapped,
-            index_root,
-            scope_prefix,
-            scope_file,
-            file_ids,
-        })
+        let id = archived
+            .files
+            .as_slice()
+            .binary_search_by(|file| file.path.as_str().cmp(index_rel))
+            .ok()?;
+        u32::try_from(id).ok()
     }
 
     pub(crate) fn archived(&self) -> &ArchivedIndex {
@@ -240,11 +297,11 @@ impl FreshIndex {
     }
 
     pub(crate) fn file_id(&self, index_rel: &str) -> Option<u32> {
-        self.file_ids.get(index_rel).copied()
+        Self::lookup_file_id(self.archived(), self.unordered_file_ids.as_ref(), index_rel)
     }
 
     pub(crate) fn contains_file(&self, index_rel: &str) -> bool {
-        self.file_ids.contains_key(index_rel)
+        self.file_id(index_rel).is_some()
     }
 
     /// True when an index-relative path belongs to the requested scope.
@@ -715,6 +772,36 @@ mod tests {
         assert!(FreshIndex::open(&root, None).is_none());
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn warm_mapping_rechecks_additions_modifications_and_deletions() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("lib.rs");
+        fs::write(&source, "pub fn original() {}\n").unwrap();
+        build(root.path());
+        let root = fs::canonicalize(root.path()).unwrap();
+        let cache = IndexCache::new(root.clone());
+        let open = || FreshIndex::open(&root, Some(&cache));
+
+        let warm = open().expect("validate and warm the mapping");
+        assert!(warm.unordered_file_ids.is_none());
+        assert_eq!(warm.file_id("lib.rs"), Some(0));
+        let again = open().unwrap();
+        assert!(Arc::ptr_eq(&warm.mapped, &again.mapped));
+
+        let added = root.join("extra.rs");
+        fs::write(&added, "pub fn added() {}\n").unwrap();
+        assert!(open().is_none(), "addition must invalidate freshness");
+        fs::remove_file(added).unwrap();
+        assert!(open().is_some());
+
+        fs::write(&source, "pub fn replacement_with_different_size() {}\n").unwrap();
+        assert!(open().is_none(), "change must invalidate freshness");
+        fs::write(&source, "pub fn original() {}\n").unwrap();
+        assert!(open().is_some(), "identical bytes remain valid");
+        fs::remove_file(source).unwrap();
+        assert!(open().is_none(), "deletion must invalidate freshness");
     }
 
     #[test]

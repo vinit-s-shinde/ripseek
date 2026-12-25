@@ -326,6 +326,19 @@ def build_mcp_specs(
             },
         },
         {
+            "id": "search_shape",
+            "cli_mode": f"search -a -F --shape {TOKEN} src/rust src/java",
+            "cli_command": [b, "-a", "-F", "--shape", TOKEN, "src/rust", "src/java"],
+            "cli_note": "Fresh CLI process per run; fresh index.bin present.",
+            "mcp_tool": "search",
+            "mcp_args": {
+                "pattern": TOKEN,
+                "paths": ["src/rust", "src/java"],
+                "fixed_strings": True,
+                "shape": True,
+            },
+        },
+        {
             "id": "map",
             "cli_mode": "map --max-lines 120 --max-per-file 3",
             "cli_command": [b, "map", ".", "--max-lines", "120", "--max-per-file", "3"],
