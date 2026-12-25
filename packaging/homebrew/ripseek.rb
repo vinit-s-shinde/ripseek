@@ -1,20 +1,20 @@
 class Ripseek < Formula
   desc "Blazing-fast file, symbol, and Tree-sitter AST search & structural editing CLI for developers and AI agents"
   homepage "https://ripseek.netlify.app"
-  version "1.3.0"
+  version "1.4.0"
   license "Apache-2.0"
 
   on_macos do
     on_arm do
-      url "https://github.com/vinit-s-shinde/ripseek/releases/download/v1.3.0/ripseek-aarch64-apple-darwin.tar.gz"
-      sha256 "91afa554b334342fa9d1aa3618b6e2584f1f9faad9e10cf7633e58fc00a2ff7d"
+      url "https://github.com/vinit-s-shinde/ripseek/releases/download/v1.4.0/ripseek-aarch64-apple-darwin.tar.gz"
+      sha256 "2f55d1c933776c8b44eec19265555a0557e8a3aa08616fd9ae5699836a0e6a78"
     end
   end
 
   on_linux do
     on_intel do
-      url "https://github.com/vinit-s-shinde/ripseek/releases/download/v1.3.0/ripseek-x86_64-unknown-linux-gnu.tar.gz"
-      sha256 "1117bed7f0c28c5f3714cad5e28142b5fb842293149c3f3b17d7d4864806d986"
+      url "https://github.com/vinit-s-shinde/ripseek/releases/download/v1.4.0/ripseek-x86_64-unknown-linux-gnu.tar.gz"
+      sha256 "893d8a897ad3b87d525993de213e65d7b606f5e991467c730f87ed5caecdee32"
     end
   end
 
