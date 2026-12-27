@@ -4,11 +4,11 @@ use ignore::{DirEntry, WalkState};
 use memmap2::MmapOptions;
 use std::collections::VecDeque;
 use std::fs::File;
-use std::io::{BufRead, BufReader};
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::str;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::mpsc;
+use std::sync::{mpsc, OnceLock};
 
 /// Files at or above this size use the memory-mapped scan path by default.
 pub const MMAP_THRESHOLD: u64 = 64 * 1024;
@@ -205,10 +205,11 @@ pub struct StatsSnapshot {
     pub bytes_searched: u64,
 }
 
-/// Reusable per-worker scan state. The line buffer grows to the largest line
-/// seen by that worker and is then reused for every subsequent file.
+/// Reusable per-worker buffers for buffered scans. Only lines split across
+/// reads are copied into the line buffer.
 #[derive(Debug, Default)]
 pub struct Scratch {
+    read_buf: Vec<u8>,
     line_buf: Vec<u8>,
 }
 
@@ -232,6 +233,15 @@ impl HitSink for mpsc::Sender<Vec<SearchHit>> {
 impl HitSink for mpsc::SyncSender<Vec<SearchHit>> {
     fn send(&self, hits: Vec<SearchHit>) {
         let _ = mpsc::SyncSender::send(self, hits);
+    }
+}
+
+impl HitSink for OnceLock<Vec<SearchHit>> {
+    fn send(&self, hits: Vec<SearchHit>) {
+        assert!(
+            self.set(hits).is_ok(),
+            "single-file search published multiple result batches"
+        );
     }
 }
 
@@ -657,40 +667,67 @@ fn scan_file_contents(
             }
         }
     }
-
     if !mapped {
-        let mut reader = BufReader::with_capacity(READER_CAPACITY, file);
-        loop {
-            scratch.line_buf.clear();
-            let read = reader.read_until(b'\n', &mut scratch.line_buf)?;
-            if read == 0 {
-                break;
-            }
-
-            let mut line = &scratch.line_buf[..read];
-            if let Some(stripped) = line.strip_suffix(b"\n") {
-                line = stripped;
-            }
-            if !scanner.on_line(line) {
-                break;
-            }
-        }
+        scan_buffered(file, scratch, &mut scanner)?;
     }
 
     Ok(scanner.finish())
 }
 
+fn scan_buffered(
+    mut reader: impl Read,
+    scratch: &mut Scratch,
+    scanner: &mut FileScanner<'_>,
+) -> io::Result<()> {
+    scratch.read_buf.resize(READER_CAPACITY, 0);
+    scratch.line_buf.clear();
+    loop {
+        let read = match reader.read(&mut scratch.read_buf) {
+            Ok(0) => {
+                if !scratch.line_buf.is_empty() {
+                    scanner.on_line(&scratch.line_buf);
+                }
+                return Ok(());
+            }
+            Ok(read) => read,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        };
+        let mut chunk = &scratch.read_buf[..read];
+        if !scratch.line_buf.is_empty() {
+            let Some(newline) = memchr::memchr(b'\n', chunk) else {
+                scratch.line_buf.extend_from_slice(chunk);
+                continue;
+            };
+            scratch.line_buf.extend_from_slice(&chunk[..newline]);
+            if !scanner.on_line(&scratch.line_buf) {
+                return Ok(());
+            }
+            scratch.line_buf.clear();
+            chunk = &chunk[newline + 1..];
+        }
+        let Some(remainder) = scan_complete_lines(chunk, scanner) else {
+            return Ok(());
+        };
+        scratch.line_buf.extend_from_slice(remainder);
+    }
+}
+
 fn scan_bytes(data: &[u8], scanner: &mut FileScanner<'_>) {
+    if let Some(remainder) = scan_complete_lines(data, scanner).filter(|line| !line.is_empty()) {
+        scanner.on_line(remainder);
+    }
+}
+
+fn scan_complete_lines<'a>(data: &'a [u8], scanner: &mut FileScanner<'_>) -> Option<&'a [u8]> {
     let mut start = 0;
     for newline in memchr::memchr_iter(b'\n', data) {
         if !scanner.on_line(&data[start..newline]) {
-            return;
+            return None;
         }
         start = newline + 1;
     }
-    if start < data.len() {
-        let _ = scanner.on_line(&data[start..]);
-    }
+    Some(&data[start..])
 }
 
 /// Scan one file without traversal, used by the benchmark harness.
@@ -773,6 +810,52 @@ mod tests {
             }
         }
         scanner.finish()
+    }
+
+    #[test]
+    fn buffered_scan_preserves_split_lines_context_and_final_line() {
+        let mut config = config(None, None);
+        config.context = 1;
+        let mut input = vec![b'a'; READER_CAPACITY - 1];
+        input.extend_from_slice(b"\r\nneedle\r\n");
+        input.extend(std::iter::repeat_n(b'b', READER_CAPACITY * 2));
+        input.extend_from_slice(b"\r\nneedle");
+
+        let counter = AtomicUsize::new(0);
+        let stop = AtomicBool::new(false);
+        let mut scanner = FileScanner::new(Path::new("test.txt"), &config, &counter, &stop);
+        let mut scratch = Scratch::new();
+        scan_buffered(input.as_slice(), &mut scratch, &mut scanner).unwrap();
+        let result = scanner.finish();
+
+        assert_eq!(result.file_matches, 2);
+        assert_eq!(result.hits.len(), 4);
+        let expected = [
+            ("a".repeat(READER_CAPACITY - 1), true),
+            ("needle".to_owned(), false),
+            ("b".repeat(READER_CAPACITY * 2), true),
+            ("needle".to_owned(), false),
+        ];
+        for (i, (hit, (expected_text, expected_context))) in
+            result.hits.iter().zip(expected).enumerate()
+        {
+            let SearchHit::Line {
+                text, is_context, ..
+            } = hit
+            else {
+                panic!("expected line hit");
+            };
+            assert_eq!(hit.line_num(), i + 1);
+            assert_eq!(text, &expected_text);
+            assert_eq!(*is_context, expected_context);
+        }
+
+        let mut scanner = FileScanner::new(Path::new("next.txt"), &config, &counter, &stop);
+        scan_buffered(b"\nneedle\n".as_slice(), &mut scratch, &mut scanner).unwrap();
+        let result = scanner.finish();
+        assert_eq!(result.file_matches, 1);
+        assert_eq!(result.hits.len(), 2);
+        assert_eq!(result.hits[1].line_num(), 2);
     }
 
     #[test]
