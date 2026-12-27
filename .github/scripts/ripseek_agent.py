@@ -276,6 +276,9 @@ class Gemini:
                     raise QuotaError("Gemini quota exhausted; no findings published") from None
                 raise AgentError(f"Gemini returned HTTP {err.code}; check the Helium API key and access") from None
             except (URLError, TimeoutError, ValueError):
+                if attempt == 0:
+                    self.next_request = max(self.next_request, time.monotonic() + 3)
+                    continue
                 raise AgentError("Gemini was unreachable or returned invalid JSON") from None
 
 
@@ -520,6 +523,17 @@ def safe_code(text):
     return value[:4000]
 
 
+def review_overview(value):
+    if isinstance(value, str):
+        value = [value]
+    if not isinstance(value, list):
+        raise AgentError("Gemini returned an invalid PR overview")
+    items = [" ".join(item.split()) for item in value if isinstance(item, str) and item.strip()]
+    if not items:
+        raise AgentError("Gemini returned an invalid PR overview")
+    return items[:4]
+
+
 def review_comment(repo, number, sha, overview, findings, selected, omitted):
     footer = f"Reviewed `{sha[:12]}` with Gemini Helium and ripseek MCP. Inspected {selected} textual patch(es)."
     if omitted:
@@ -593,10 +607,7 @@ def review(repo, root, binary, gemini, event):
     raw_count = len(raw) if isinstance(raw, list) else 0
     print(f"Review suggestions: kept {len(findings)}, filtered {max(0, raw_count - len(findings))} of {raw_count}",
           file=sys.stderr)
-    overview = result.get("overview")
-    if (not isinstance(overview, list) or not 2 <= len(overview) <= 4
-            or any(not isinstance(item, str) or not item.strip() for item in overview)):
-        raise AgentError("Gemini returned an invalid PR overview")
+    overview = review_overview(result.get("overview"))
     if result["findings"] and not findings:
         raise AgentError("Gemini findings lacked valid changed-line evidence; review discarded")
     if not matches_pull(gh("api", endpoint), repo, head, base):
