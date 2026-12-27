@@ -199,6 +199,23 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(send.call_count, 2)
         self.assertEqual(sleep.call_args.args[0], agent.PACE_SECONDS)
 
+    def test_transient_gemini_timeout_retries_once(self):
+        response = io.BytesIO(b'{"status":"completed","steps":[]}')
+        gemini = agent.Gemini("fixture-key")
+        with (patch.object(agent, "urlopen", side_effect=[TimeoutError("timed out"), response]) as send,
+              patch.object(agent.time, "sleep"),
+              patch.object(agent.time, "monotonic", return_value=100.0)):
+            gemini.turn([])
+        self.assertEqual(gemini.requests, 2)
+        self.assertEqual(send.call_count, 2)
+
+    def test_review_overview_accepts_strings_and_bounds_items(self):
+        self.assertEqual(agent.review_overview("  Single summary  "), ["Single summary"])
+        self.assertEqual(agent.review_overview([" a ", "b", "c", "d", "e"]), ["a", "b", "c", "d"])
+        self.assertEqual(agent.review_overview([" ", 3, "ok"]), ["ok"])
+        with self.assertRaises(agent.AgentError):
+            agent.review_overview([])
+
     @unittest.skipUnless(os.environ.get("RIPSEEK_AGENT_TEST_BINARY"), "optional native ripseek smoke test")
     def test_native_stdio_discovery_and_read(self):
         binary = Path(os.environ["RIPSEEK_AGENT_TEST_BINARY"]).resolve()
