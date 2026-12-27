@@ -199,45 +199,33 @@ fn analyze_changed_with_index(
         return Err("depth must be at least 1".to_string());
     }
 
-    let name_args = ["--name-only", "-z", "--no-renames"];
-    let changed_paths = git_diff(root, staged, &name_args, None)?;
-    let paths: Vec<String> = changed_paths
-        .split(|byte| *byte == 0)
-        .filter(|path| !path.is_empty())
-        .map(|path| String::from_utf8_lossy(path).replace('\\', "/"))
-        .collect();
-
-    let mut files = Vec::with_capacity(paths.len());
-    for path in paths {
-        let diff_args = ["--no-ext-diff", "--unified=0", "--no-renames"];
-        let diff = git_diff(root, staged, &diff_args, Some(&path))?;
-        files.push(ChangedFile {
-            path,
-            ranges: parse_changed_ranges(&String::from_utf8_lossy(&diff)),
-        });
-    }
-    files.sort_by(|left, right| left.path.cmp(&right.path));
-
-    let archived_files = index.files.as_slice();
+    let diff = changed_diff(root, staged)?;
+    let files = parse_changed_files(&String::from_utf8_lossy(&diff));
     let mut changed_symbols = BTreeMap::<u32, ImpactTarget>::new();
-    for file in &files {
-        let Some(file_id) = archived_files
+    let ranges_by_path: HashMap<_, _> = files
+        .iter()
+        .filter(|file| !file.ranges.is_empty())
+        .map(|file| (file.path.as_str(), file.ranges.as_slice()))
+        .collect();
+    if !ranges_by_path.is_empty() {
+        let ranges_by_file: HashMap<_, _> = index
+            .files
+            .as_slice()
             .iter()
-            .position(|entry| entry.path.as_str() == file.path.as_str())
-        else {
-            continue;
-        };
-        for symbol in index.symbols.as_slice().iter().filter(|symbol| {
-            symbol.file_id.to_native() as usize == file_id
-                && file.ranges.iter().any(|range| {
-                    symbol.start_line.to_native() <= range.end_line
-                        && symbol.end_line.to_native() >= range.start_line
-                })
-        }) {
-            if let Some(meta) = index_graph::symbol_meta_ref(index, symbol.id.to_native()) {
-                changed_symbols
-                    .entry(meta.id)
-                    .or_insert_with(|| impact_target(&meta));
+            .enumerate()
+            .filter_map(|(id, file)| Some((id, *ranges_by_path.get(file.path.as_str())?)))
+            .collect();
+        for symbol in index.symbols.as_slice() {
+            let Some(ranges) = ranges_by_file.get(&(symbol.file_id.to_native() as usize)) else {
+                continue;
+            };
+            if ranges.iter().any(|range| {
+                symbol.start_line.to_native() <= range.end_line
+                    && symbol.end_line.to_native() >= range.start_line
+            }) {
+                if let Some(meta) = index_graph::symbol_meta_ref(index, symbol.id.to_native()) {
+                    changed_symbols.insert(meta.id, impact_target(&meta));
+                }
             }
         }
     }
@@ -306,24 +294,22 @@ fn analyze_changed_with_index(
     })
 }
 
-fn git_diff(
-    root: &Path,
-    staged: bool,
-    arguments: &[&str],
-    path: Option<&str>,
-) -> Result<Vec<u8>, String> {
+fn changed_diff(root: &Path, staged: bool) -> Result<Vec<u8>, String> {
     let mut command = Command::new("git");
-    command
-        .current_dir(root)
-        .arg("--literal-pathspecs")
-        .arg("diff");
+    command.current_dir(root).arg("diff");
     if staged {
         command.arg("--cached");
     }
-    command.args(arguments).arg("--");
-    if let Some(path) = path {
-        command.arg(path);
-    }
+    command.args([
+        "--patch",
+        "--no-ext-diff",
+        "--no-color",
+        "--unified=0",
+        "--no-renames",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
+        "--",
+    ]);
     let output = command
         .output()
         .map_err(|err| format!("impact --changed could not run git: {err}"))?;
@@ -338,35 +324,63 @@ fn git_diff(
     Ok(output.stdout)
 }
 
-fn parse_changed_ranges(diff: &str) -> Vec<ChangedLineRange> {
-    let mut ranges = Vec::new();
-    for line in diff.lines().filter(|line| line.starts_with("@@ ")) {
-        let Some(header) = line
-            .strip_prefix("@@ ")
-            .and_then(|header| header.split_once(" @@").map(|(range, _)| range))
-        else {
-            continue;
-        };
-        let mut sides = header.split_whitespace();
-        let (Some(old), Some(new)) = (sides.next(), sides.next()) else {
-            continue;
-        };
-        if let Some((start_line, end_line)) = parse_hunk_range(old, b'-') {
-            ranges.push(ChangedLineRange {
-                side: "old",
-                start_line,
-                end_line,
-            });
+fn parse_changed_files(diff: &str) -> Vec<ChangedFile> {
+    let mut files = BTreeMap::<String, Vec<ChangedLineRange>>::new();
+    let mut current = None;
+    for line in diff.lines() {
+        if let Some(header) = line.strip_prefix("diff --git ") {
+            current = no_rename_path(header).map(|path| files.entry(path).or_default());
+        } else if let Some(path) = line
+            .strip_prefix("diff --cc ")
+            .or_else(|| line.strip_prefix("diff --combined "))
+            .or_else(|| line.strip_prefix("* Unmerged path "))
+        {
+            current = Some(
+                files
+                    .entry(crate::tools::git::decode_patch_path(path))
+                    .or_default(),
+            );
+        } else if let Some(ranges) = current.as_deref_mut() {
+            append_hunk_ranges(line, ranges);
         }
-        if let Some((start_line, end_line)) = parse_hunk_range(new, b'+') {
+    }
+    files
+        .into_iter()
+        .map(|(path, ranges)| ChangedFile { path, ranges })
+        .collect()
+}
+
+fn no_rename_path(header: &str) -> Option<String> {
+    // Both paths have the same spelling with --no-renames, apart from their
+    // equal-width prefixes. Split at the midpoint so embedded " b/" is safe.
+    let (old, new) = header.split_at_checked(header.len() / 2)?;
+    let new = new.strip_prefix(' ')?;
+    let old_path = crate::tools::git::decode_patch_path(old);
+    let new_path = crate::tools::git::decode_patch_path(new);
+    let path = new_path.strip_prefix("b/")?;
+    (old_path.strip_prefix("a/")? == path).then(|| path.to_owned())
+}
+
+fn append_hunk_ranges(line: &str, ranges: &mut Vec<ChangedLineRange>) {
+    let Some(header) = line
+        .strip_prefix("@@ ")
+        .and_then(|header| header.split_once(" @@").map(|(range, _)| range))
+    else {
+        return;
+    };
+    let mut sides = header.split_whitespace();
+    let (Some(old), Some(new)) = (sides.next(), sides.next()) else {
+        return;
+    };
+    for (value, prefix, side) in [(old, b'-', "old"), (new, b'+', "new")] {
+        if let Some((start_line, end_line)) = parse_hunk_range(value, prefix) {
             ranges.push(ChangedLineRange {
-                side: "new",
+                side,
                 start_line,
                 end_line,
             });
         }
     }
-    ranges
 }
 
 fn parse_hunk_range(range: &str, prefix: u8) -> Option<(u32, u32)> {
@@ -1123,7 +1137,9 @@ mod tests {
 
     #[test]
     fn parses_old_and_new_diff_hunk_ranges() {
-        let ranges = parse_changed_ranges("@@ -4,2 +4,3 @@ fn greet()\n@@ -12 +13,0 @@\n");
+        let mut ranges = Vec::new();
+        append_hunk_ranges("@@ -4,2 +4,3 @@ fn greet()", &mut ranges);
+        append_hunk_ranges("@@ -12 +13,0 @@", &mut ranges);
         assert_eq!(ranges.len(), 3);
         assert_eq!(
             (ranges[0].side, ranges[0].start_line, ranges[0].end_line),
@@ -1137,6 +1153,53 @@ mod tests {
             (ranges[2].side, ranges[2].start_line, ranges[2].end_line),
             ("old", 12, 12)
         );
+    }
+
+    #[test]
+    fn one_patch_preserves_staged_unstaged_and_non_text_changes() {
+        let root = git_test_repo();
+        let spaced = "src/a b/deleted.rs";
+        let quoted = "src/caf\u{e9}.rs";
+        fs::create_dir_all(root.join("src/a b")).unwrap();
+        fs::write(root.join(spaced), "fn deleted() {}\n").unwrap();
+        fs::write(root.join(quoted), "fn first() {}\n").unwrap();
+        fs::write(root.join("image.bin"), [0, 1]).unwrap();
+        git(&root, &["add", "--", spaced, quoted, "image.bin"]);
+        git(
+            &root,
+            &[
+                "-c",
+                "user.name=Ripseek",
+                "-c",
+                "user.email=ripseek@example.invalid",
+                "commit",
+                "--quiet",
+                "-m",
+                "add fixtures",
+            ],
+        );
+        git(&root, &["config", "core.quotePath", "true"]);
+        fs::remove_file(root.join(spaced)).unwrap();
+        fs::write(root.join(quoted), "fn second() {}\n").unwrap();
+        fs::write(root.join("image.bin"), [0, 2]).unwrap();
+        git(&root, &["add", "--", spaced, "image.bin"]);
+
+        let staged = changed_diff(&root, true).unwrap();
+        let files = parse_changed_files(&String::from_utf8_lossy(&staged));
+        assert_eq!(files.len(), 2);
+        assert_eq!(files[0].path, "image.bin");
+        assert!(files[0].ranges.is_empty());
+        assert_eq!(files[1].path, spaced);
+        assert_eq!(files[1].ranges.len(), 1);
+        assert_eq!(files[1].ranges[0].side, "old");
+
+        let unstaged = changed_diff(&root, false).unwrap();
+        let files = parse_changed_files(&String::from_utf8_lossy(&unstaged));
+        assert_eq!(files.len(), 2);
+        assert_eq!(files[0].path, quoted);
+        assert_eq!(files[0].ranges.len(), 2);
+        assert_eq!(files[1].path, "src/lib.rs");
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
