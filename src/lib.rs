@@ -26,7 +26,7 @@ use crate::search::walker::{build_walker, run_walk};
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::mpsc;
+use std::sync::{mpsc, OnceLock};
 use std::time::Instant;
 
 /// Execute a parsed CLI invocation, returning the process exit code.
@@ -320,10 +320,6 @@ fn search_with_writer(
     if cli_output && !collect_hits && mode != SearchMode::FileNames {
         builder.skip_stdout(true);
     }
-
-    let threads = request.threads.unwrap_or_else(default_threads);
-    let sorted_walk = needs_sorted_walk(request, max_results, &roots);
-    let worker_threads = if sorted_walk { 1 } else { threads };
     let stats = SearchStats::tracking_failures(explain_no_match);
     let match_count = AtomicUsize::new(0);
     let stop = AtomicBool::new(false);
@@ -334,51 +330,72 @@ fn search_with_writer(
         mode,
         request.max_tokens,
     );
-
-    // Each worker publishes complete files so invalid text can be discarded
-    // and context lines from different files cannot interleave. Backpressure
-    // bounds the number of these file buffers waiting for the consumer.
-    let queue_capacity = worker_threads.clamp(1, 8);
-    let (tx, rx) = mpsc::sync_channel::<Vec<SearchHit>>(queue_capacity);
-    let mut hits = std::thread::scope(|scope| -> Result<Vec<SearchHit>, String> {
-        let (stats, match_count, stop) = (&stats, &match_count, &stop);
-        let config = &config;
-        let producer = scope.spawn(move || {
-            let ctx = SearchContext {
-                config,
-                tx: &tx,
-                match_count,
-                stop,
-                stats,
-            };
-            run_walk(
-                builder,
-                sorted_walk,
-                worker_threads,
-                Scratch::new,
-                |entry, scratch| process_entry(entry, &ctx, scratch),
-            );
-        });
-
-        let results = rx.into_iter().flatten();
-        let hits = if collect_hits {
-            results.collect()
-        } else {
-            for hit in results {
-                renderer.render(&hit);
-                if renderer.stopped() {
-                    stop.store(true, Ordering::Relaxed);
-                    // Dropping the receiver wakes workers blocked on a send.
-                    break;
-                }
-            }
-            Vec::new()
+    let explicit_file = roots.len() == 1
+        && std::fs::symlink_metadata(&roots[0]).is_ok_and(|metadata| metadata.is_file());
+    let mut hits = if explicit_file {
+        // Reuse the walker's explicit-root handling and scan its only
+        // entry on the calling thread.
+        let hits = OnceLock::new();
+        let ctx = SearchContext {
+            config: &config,
+            tx: &hits,
+            match_count: &match_count,
+            stop: &stop,
+            stats: &stats,
         };
-        producer
-            .join()
-            .map_err(|_| "search thread panicked".to_string())?;
-        Ok(hits)
-    })?;
+        if let Some(entry) = builder.build().next() {
+            process_entry(entry, &ctx, &mut Scratch::new());
+        }
+        hits.into_inner().unwrap_or_default()
+    } else {
+        let threads = request.threads.unwrap_or_else(default_threads);
+        let sorted_walk = needs_sorted_walk(request, max_results, &roots);
+        let worker_threads = if sorted_walk { 1 } else { threads };
+        // Each worker publishes complete files so invalid text can be discarded
+        // and context lines from different files cannot interleave. Backpressure
+        // bounds the number of these file buffers waiting for the consumer.
+        let queue_capacity = worker_threads.clamp(1, 8);
+        let (tx, rx) = mpsc::sync_channel::<Vec<SearchHit>>(queue_capacity);
+        std::thread::scope(|scope| -> Result<Vec<SearchHit>, String> {
+            let (stats, match_count, stop) = (&stats, &match_count, &stop);
+            let config = &config;
+            let producer = scope.spawn(move || {
+                let ctx = SearchContext {
+                    config,
+                    tx: &tx,
+                    match_count,
+                    stop,
+                    stats,
+                };
+                run_walk(
+                    builder,
+                    sorted_walk,
+                    worker_threads,
+                    Scratch::new,
+                    |entry, scratch| process_entry(entry, &ctx, scratch),
+                );
+            });
+
+            let results = rx.into_iter().flatten();
+            let hits = if collect_hits {
+                results.collect()
+            } else {
+                for hit in results {
+                    renderer.render(&hit);
+                    if renderer.stopped() {
+                        stop.store(true, Ordering::Relaxed);
+                        // Dropping the receiver wakes workers blocked on a send.
+                        break;
+                    }
+                }
+                Vec::new()
+            };
+            producer
+                .join()
+                .map_err(|_| "search thread panicked".to_string())?;
+            Ok(hits)
+        })?
+    };
 
     if request.sort {
         hits.sort_by(|a, b| {
