@@ -109,7 +109,7 @@ pub struct SearchParams {
     pub max_results: Option<usize>,
     /// Maximum matches per file (0 disables content/count hits).
     pub max_count: Option<usize>,
-    /// Worker thread count (must be at least 1).
+    /// Worker limit (at least 1). MCP traversal uses one shared-pool worker per request.
     pub threads: Option<usize>,
     /// Treat the pattern as a literal string instead of a regex.
     #[serde(default)]

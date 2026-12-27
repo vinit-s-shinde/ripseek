@@ -209,6 +209,9 @@ pub fn suggest_names<'a>(names: impl IntoIterator<Item = &'a str>, query: &str) 
     let query_chars: Vec<char> = query.chars().collect();
     let mut ranked: HashMap<&str, (u8, usize, usize)> = HashMap::new();
     for name in names {
+        if crate::work::cancelled() {
+            break;
+        }
         if name == exact_query {
             continue;
         }
