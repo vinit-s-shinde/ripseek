@@ -13,6 +13,14 @@ fn report(dir: &TestDir, args: &[&str]) -> Value {
     records.pop().unwrap()
 }
 
+fn without_load_timings(mut stats: Value) -> Value {
+    if let Some(health) = stats.get_mut("health").and_then(Value::as_object_mut) {
+        health.remove("archive_load_ms");
+        health.remove("metadata_load_ms");
+    }
+    stats
+}
+
 #[test]
 fn both_entry_points_count_live_files_without_an_index() {
     let dir = TestDir::new();
@@ -78,7 +86,7 @@ fn index_loc_leaves_existing_state_intact_and_counts_live_edits() {
     let index = dir.path().join(".ripseek/index.bin");
     let before = fs::read(&index).unwrap();
     let modified = fs::metadata(&index).unwrap().modified().unwrap();
-    let stats = report(&dir, &["index", "--stats", "--json"]);
+    let stats = without_load_timings(report(&dir, &["index", "--stats", "--json"]));
 
     dir.write("lib.rs", "fn f() {}\n\nfn g() {}\n");
     dir.write("settings.json", "{}\n");
@@ -89,7 +97,10 @@ fn index_loc_leaves_existing_state_intact_and_counts_live_edits() {
     );
     assert_eq!(fs::read(&index).unwrap(), before);
     assert_eq!(fs::metadata(&index).unwrap().modified().unwrap(), modified);
-    assert_eq!(report(&dir, &["index", "--stats", "--json"]), stats);
+    assert_eq!(
+        without_load_timings(report(&dir, &["index", "--stats", "--json"])),
+        stats
+    );
 }
 
 #[test]

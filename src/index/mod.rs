@@ -84,13 +84,13 @@ pub(crate) fn run_detailed<W: Write>(
 ) -> Result<Option<CheckStatus>, Failure> {
     build::validate_root(root)?;
     if stats {
-        let summary = build::stats_index_detailed(root).map_err(load_failure)?;
-        render_stats(out, json, &summary)?;
+        let (summary, health) = build::stats_index_detailed(root).map_err(load_failure)?;
+        render_stats(out, json, &summary, &health)?;
         return Ok(None);
     }
     if check {
-        let summary = build::check_index(root)?;
-        render_check(out, json, &summary)?;
+        let (summary, diagnostics) = build::check_index_detailed(root)?;
+        render_check(out, json, &summary, diagnostics.as_ref())?;
         return Ok(Some(summary.status));
     }
     let summary = build::build_index(root, rebuild)?;
@@ -177,6 +177,7 @@ fn render_stats<W: Write>(
     out: &mut W,
     json_output: bool,
     summary: &StatsSummary,
+    health: &build::IndexHealth,
 ) -> Result<(), String> {
     if json_output {
         let record = json!({
@@ -188,6 +189,7 @@ fn render_stats<W: Write>(
             "edges": summary.edges,
             "schema_version": summary.schema_version,
             "index_size": summary.index_size,
+            "health": health,
         });
         return write_line(out, &record.to_string());
     }
@@ -200,13 +202,30 @@ fn render_stats<W: Write>(
         summary.schema_version,
         summary.index_size,
     );
-    write_line(out, &line)
+    write_line(out, &line)?;
+    render_health(out, health)
+}
+
+fn render_health<W: Write>(out: &mut W, health: &build::IndexHealth) -> Result<(), String> {
+    write_line(
+        out,
+        &format!(
+            "index health: generation {}, stamp {}, metadata {}, archive validation {} ({:.2} ms load, {:.2} ms metadata)",
+            &health.generation[..12],
+            health.stamp_status.as_str(),
+            health.metadata_status.as_str(),
+            health.archive_validation,
+            health.archive_load_ms,
+            health.metadata_load_ms,
+        ),
+    )
 }
 
 fn render_check<W: Write>(
     out: &mut W,
     json_output: bool,
     summary: &CheckSummary,
+    diagnostics: Option<&build::CheckDiagnostics>,
 ) -> Result<(), String> {
     if json_output {
         let schema_version = summary
@@ -228,6 +247,8 @@ fn render_check<W: Write>(
             "schema_version": schema_version,
             "index_size": summary.index_size,
             "message": message,
+            "health": diagnostics.map(|diagnostics| &diagnostics.health),
+            "source_validation": diagnostics.map(|diagnostics| &diagnostics.source),
         });
         return write_line(out, &record.to_string());
     }
@@ -250,7 +271,22 @@ fn render_check<W: Write>(
             summary.message.as_deref().unwrap_or("invalid index")
         ),
     };
-    write_line(out, &line)
+    write_line(out, &line)?;
+    if let Some(build::CheckDiagnostics { health, source }) = diagnostics {
+        render_health(out, health)?;
+        write_line(
+            out,
+            &format!(
+                "source validation: {} metadata matches, {} content checks, {} skipped ({:.2} ms walk, {:.2} ms validation)",
+                source.metadata_matches,
+                source.contents_checked,
+                source.skipped_candidates,
+                source.walk_ms,
+                source.validation_ms,
+            ),
+        )?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

@@ -42,6 +42,39 @@ const META_FILE: &str = "index.meta";
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum SidecarStatus {
+    Valid,
+    Missing,
+    Unreadable,
+    Invalid,
+    Stale,
+}
+
+impl SidecarStatus {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Valid => "valid",
+            Self::Missing => "missing",
+            Self::Unreadable => "unreadable",
+            Self::Invalid => "invalid",
+            Self::Stale => "stale",
+        }
+    }
+}
+
+fn read_sidecar<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T, SidecarStatus> {
+    let bytes = fs::read(path).map_err(|err| {
+        if err.kind() == io::ErrorKind::NotFound {
+            SidecarStatus::Missing
+        } else {
+            SidecarStatus::Unreadable
+        }
+    })?;
+    serde_json::from_slice(&bytes).map_err(|_| SidecarStatus::Invalid)
+}
+
 /// Sidecar binding a saved index header to the file's size and modification time.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 struct IndexStamp {
@@ -176,6 +209,7 @@ pub struct IndexHeader {
 pub struct MappedIndex {
     mmap: memmap2::Mmap,
     header: IndexHeader,
+    pub(crate) stamp_status: SidecarStatus,
 }
 
 impl MappedIndex {
@@ -284,23 +318,31 @@ pub fn load_index(path: &Path) -> Result<MappedIndex, StoreError> {
     }
 
     let payload = &mmap[HEADER_LEN..];
-    let stamp_matches = index_mtime_ns.is_some_and(|mtime_ns| {
-        load_stamp(path).is_some_and(|stamp| {
-            stamp.version == SIDECAR_VERSION
+    let stamp_status = match read_sidecar::<IndexStamp>(&state_sibling(path, STAMP_FILE)) {
+        Ok(stamp)
+            if stamp.version == SIDECAR_VERSION
                 && stamp.schema_version == header.schema_version
                 && stamp.index_size == file_len
-                && stamp.index_mtime_ns == mtime_ns
-                && stamp.payload_digest == hex_digest(&header.digest)
-        })
-    });
-    if !stamp_matches {
+                && index_mtime_ns == Some(stamp.index_mtime_ns)
+                && stamp.payload_digest == hex_digest(&header.digest) =>
+        {
+            SidecarStatus::Valid
+        }
+        Ok(_) => SidecarStatus::Stale,
+        Err(status) => status,
+    };
+    if stamp_status != SidecarStatus::Valid {
         let digest = sha256(payload);
         if digest != header.digest {
             return Err(StoreError::ChecksumMismatch);
         }
     }
 
-    let mapped = MappedIndex { mmap, header };
+    let mapped = MappedIndex {
+        mmap,
+        header,
+        stamp_status,
+    };
     mapped.archived()?;
     Ok(mapped)
 }
@@ -312,9 +354,19 @@ pub(crate) fn index_meta_path(index_path: &Path) -> PathBuf {
 
 /// Load the per-file metadata sidecar when it is bound to `mapped`.
 pub(crate) fn load_index_meta(index_path: &Path, mapped: &MappedIndex) -> Option<IndexMeta> {
-    let bytes = fs::read(index_meta_path(index_path)).ok()?;
-    let meta: IndexMeta = serde_json::from_slice(&bytes).ok()?;
-    meta.bound_to(mapped).then_some(meta)
+    load_index_meta_detailed(index_path, mapped).ok()
+}
+
+pub(crate) fn load_index_meta_detailed(
+    index_path: &Path,
+    mapped: &MappedIndex,
+) -> Result<IndexMeta, SidecarStatus> {
+    let meta: IndexMeta = read_sidecar(&index_meta_path(index_path))?;
+    if meta.bound_to(mapped) {
+        Ok(meta)
+    } else {
+        Err(SidecarStatus::Stale)
+    }
 }
 
 /// Best-effort write of index stamp and per-file metadata sidecars.
@@ -353,6 +405,7 @@ pub(crate) fn save_index_sidecars(
     Ok(())
 }
 
+#[cfg(test)]
 fn load_stamp(index_path: &Path) -> Option<IndexStamp> {
     let bytes = fs::read(state_sibling(index_path, STAMP_FILE)).ok()?;
     let stamp: IndexStamp = serde_json::from_slice(&bytes).ok()?;
@@ -363,7 +416,7 @@ fn state_sibling(index_path: &Path, name: &str) -> PathBuf {
     index_path.with_file_name(name)
 }
 
-fn hex_digest(digest: &[u8; 32]) -> String {
+pub(crate) fn hex_digest(digest: &[u8; 32]) -> String {
     let mut hex = String::with_capacity(64);
     for byte in digest {
         use std::fmt::Write as _;
