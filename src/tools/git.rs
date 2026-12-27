@@ -396,36 +396,46 @@ fn clean_diff_path(raw: &str) -> Option<String> {
 }
 
 fn clean_quoted_path(raw: &str) -> String {
-    let trimmed = raw.trim().trim_end_matches('\r');
-    if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
-        unescape_git_quoted(&trimmed[1..trimmed.len() - 1])
-    } else {
-        trimmed.to_string()
-    }
+    decode_patch_path(raw.trim())
 }
 
-fn unescape_git_quoted(inner: &str) -> String {
-    let mut out = String::with_capacity(inner.len());
-    let mut chars = inner.chars();
-    while let Some(ch) = chars.next() {
-        if ch != '\\' {
-            out.push(ch);
+/// Decode Git's C-quoted patch path without trimming filename whitespace.
+pub(crate) fn decode_patch_path(raw: &str) -> String {
+    let Some(inner) = raw
+        .strip_prefix('"')
+        .and_then(|path| path.strip_suffix('"'))
+    else {
+        return raw.to_owned();
+    };
+    let mut decoded = Vec::with_capacity(inner.len());
+    let mut bytes = inner.as_bytes().iter();
+    while let Some(byte) = bytes.next().copied() {
+        if byte != b'\\' {
+            decoded.push(byte);
             continue;
         }
-        match chars.next() {
-            Some('n') => out.push('\n'),
-            Some('t') => out.push('\t'),
-            Some('r') => out.push('\r'),
-            Some('\\') => out.push('\\'),
-            Some('"') => out.push('"'),
-            Some(other) => {
-                out.push('\\');
-                out.push(other);
+        match bytes.next().copied() {
+            Some(b'a') => decoded.push(7),
+            Some(b'b') => decoded.push(8),
+            Some(b't') => decoded.push(b'\t'),
+            Some(b'n') => decoded.push(b'\n'),
+            Some(b'v') => decoded.push(11),
+            Some(b'f') => decoded.push(12),
+            Some(b'r') => decoded.push(b'\r'),
+            Some(byte @ (b'\\' | b'"')) => decoded.push(byte),
+            Some(first @ b'0'..=b'3') => {
+                if let [second @ b'0'..=b'7', third @ b'0'..=b'7', ..] = bytes.as_slice() {
+                    decoded.push((first - b'0') * 64 + (second - b'0') * 8 + (third - b'0'));
+                    bytes.nth(1);
+                } else {
+                    decoded.extend_from_slice(&[b'\\', first]);
+                }
             }
-            None => out.push('\\'),
+            Some(other) => decoded.extend_from_slice(&[b'\\', other]),
+            None => decoded.push(b'\\'),
         }
     }
-    out
+    String::from_utf8_lossy(&decoded).into_owned()
 }
 
 fn parse_binary_diff_path(rest: &str) -> Option<String> {
