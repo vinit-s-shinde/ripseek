@@ -175,6 +175,57 @@ fn rebuild_ignores_existing_cache_and_reports_all_current_files_indexed() {
 }
 
 #[test]
+fn index_health_reports_sidecar_fallback_without_changing_freshness() {
+    let dir = TestDir::new();
+    dir.write("src/lib.rs", "fn example() {}\n");
+    dir.write("src/binary.rs", [0, 1, 2]);
+    let build = ripseek(dir.path(), &["index"]);
+    assert!(build.status.success(), "{}", stderr(&build));
+
+    let check = |args| {
+        let output = ripseek(dir.path(), args);
+        assert!(output.status.success(), "{}", stderr(&output));
+        assert_single_json(&output)
+    };
+    let healthy = check(&["index", "--check", "--json"]);
+    assert_eq!(healthy["status"], "fresh");
+    assert_eq!(healthy["health"]["stamp_status"], "valid");
+    assert_eq!(healthy["health"]["metadata_status"], "valid");
+    assert_eq!(healthy["health"]["archive_validation"], "stamp");
+    assert_eq!(healthy["source_validation"]["metadata_matches"], 1);
+    assert_eq!(healthy["source_validation"]["contents_checked"], 0);
+    assert_eq!(healthy["source_validation"]["skipped_candidates"], 1);
+    assert!(healthy["health"]["archive_load_ms"].is_number());
+    assert!(healthy["source_validation"]["walk_ms"].is_number());
+
+    fs::remove_file(dir.path().join(".ripseek/index.stamp")).unwrap();
+    dir.write(".ripseek/index.meta", "broken JSON");
+    let fallback = check(&["index", "--check", "--json"]);
+    assert_eq!(fallback["status"], "fresh");
+    assert_eq!(
+        fallback["health"]["generation"],
+        healthy["health"]["generation"]
+    );
+    assert_eq!(fallback["health"]["stamp_status"], "missing");
+    assert_eq!(fallback["health"]["metadata_status"], "invalid");
+    assert_eq!(fallback["health"]["archive_validation"], "payload_digest");
+    assert_eq!(fallback["source_validation"]["metadata_matches"], 0);
+    assert_eq!(fallback["source_validation"]["contents_checked"], 1);
+    assert_eq!(fallback["source_validation"]["skipped_candidates"], 1);
+
+    dir.write(
+        ".ripseek/index.meta",
+        r#"{"version":1,"index_digest":"old","files":{}}"#,
+    );
+    let stats = check(&["index", "--stats", "--json"]);
+    assert_eq!(stats["health"]["metadata_status"], "stale");
+    assert_eq!(
+        stats["health"]["generation"],
+        healthy["health"]["generation"]
+    );
+}
+
+#[test]
 fn stats_reports_counts_schema_version_and_size_without_rebuilding() {
     let dir = TestDir::new();
     write_project(&dir);

@@ -10,10 +10,11 @@ use crate::index::extract::{self, ExtractedImport, ExtractedSymbol};
 use crate::index::schema::{
     ArchivedIndex, FileEntry, ImportEntry, Index, SymbolEntry, SCHEMA_VERSION,
 };
-use crate::index::store::{self, IndexMeta, IndexedFileMeta, MappedIndex};
+use crate::index::store::{self, IndexMeta, IndexedFileMeta, MappedIndex, SidecarStatus};
 use crate::tools::hash;
 use ignore::{DirEntry, ParallelVisitor, ParallelVisitorBuilder, WalkBuilder, WalkState};
 use rayon::prelude::*;
+use serde::Serialize;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::{IsTerminal, Read};
@@ -555,13 +556,80 @@ pub fn build_index(root: &Path, rebuild: bool) -> Result<BuildSummary, String> {
 
 /// Inspect an existing index without rebuilding it.
 pub fn stats_index(root: &Path) -> Result<StatsSummary, String> {
-    stats_index_detailed(root).map_err(|err| err.to_string())
+    store::load_index(&store::index_path(root))
+        .map(|mapped| archive_stats(&mapped))
+        .map_err(|err| err.to_string())
 }
 
-pub(crate) fn stats_index_detailed(root: &Path) -> Result<StatsSummary, store::StoreError> {
-    let mapped = store::load_index(&store::index_path(root))?;
+#[derive(Serialize)]
+pub(crate) struct IndexHealth {
+    pub generation: String,
+    pub stamp_status: SidecarStatus,
+    pub metadata_status: SidecarStatus,
+    pub archive_validation: &'static str,
+    pub archive_load_ms: f64,
+    pub metadata_load_ms: f64,
+}
+
+impl IndexHealth {
+    fn inspect(path: &Path, mapped: &MappedIndex, started: Instant) -> (Self, Option<IndexMeta>) {
+        let archive_load_ms = elapsed_ms(started);
+        let metadata_started = Instant::now();
+        let meta = store::load_index_meta_detailed(path, mapped);
+        let metadata_load_ms = elapsed_ms(metadata_started);
+        let metadata_status = match &meta {
+            Ok(_) => SidecarStatus::Valid,
+            Err(status) => *status,
+        };
+        let archive_validation = if mapped.stamp_status == SidecarStatus::Valid {
+            "stamp"
+        } else {
+            "payload_digest"
+        };
+        let health = Self {
+            generation: store::hex_digest(mapped.digest()),
+            stamp_status: mapped.stamp_status,
+            metadata_status,
+            archive_validation,
+            archive_load_ms,
+            metadata_load_ms,
+        };
+        (health, meta.ok())
+    }
+}
+
+#[derive(Serialize)]
+pub(crate) struct SourceValidation {
+    pub metadata_matches: usize,
+    pub contents_checked: usize,
+    pub skipped_candidates: usize,
+    pub walk_ms: f64,
+    pub validation_ms: f64,
+}
+
+pub(crate) struct CheckDiagnostics {
+    pub health: IndexHealth,
+    pub source: SourceValidation,
+}
+
+fn elapsed_ms(started: Instant) -> f64 {
+    let milliseconds = started.elapsed().as_secs_f64() * 1000.0;
+    (milliseconds * 100.0).round() / 100.0
+}
+
+pub(crate) fn stats_index_detailed(
+    root: &Path,
+) -> Result<(StatsSummary, IndexHealth), store::StoreError> {
+    let path = store::index_path(root);
+    let started = Instant::now();
+    let mapped = store::load_index(&path)?;
+    let (health, _) = IndexHealth::inspect(&path, &mapped, started);
+    Ok((archive_stats(&mapped), health))
+}
+
+fn archive_stats(mapped: &MappedIndex) -> StatsSummary {
     let archived = mapped.archived_validated();
-    Ok(StatsSummary {
+    StatsSummary {
         files: archived.file_count(),
         symbols: archived.symbol_count(),
         imports: archived.import_count(),
@@ -569,48 +637,61 @@ pub(crate) fn stats_index_detailed(root: &Path) -> Result<StatsSummary, store::S
         edges: archived.edge_count(),
         schema_version: mapped.schema_version(),
         index_size: mapped.disk_size(),
-    })
+    }
 }
 
 /// Check whether the existing index matches current file hashes without
 /// writing anything.
 pub fn check_index(root: &Path) -> Result<CheckSummary, String> {
+    check_index_detailed(root).map(|(summary, _)| summary)
+}
+
+pub(crate) fn check_index_detailed(
+    root: &Path,
+) -> Result<(CheckSummary, Option<CheckDiagnostics>), String> {
     validate_root(root)?;
     let path = store::index_path(root);
+    let started = Instant::now();
     let mapped = match store::load_index(&path) {
         Ok(mapped) => mapped,
         Err(store::StoreError::Missing(_)) => {
             let files_total = valid_project_hashes(root)?.len();
-            return Ok(CheckSummary {
-                status: CheckStatus::Missing,
-                added: files_total,
-                modified: 0,
-                removed: 0,
-                files_total,
-                schema_version: None,
-                index_size: 0,
-                message: None,
-            });
+            return Ok((
+                CheckSummary {
+                    status: CheckStatus::Missing,
+                    added: files_total,
+                    modified: 0,
+                    removed: 0,
+                    files_total,
+                    schema_version: None,
+                    index_size: 0,
+                    message: None,
+                },
+                None,
+            ));
         }
         Err(err) => {
             let files_total = valid_project_hashes(root)?.len();
             let index_size = fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
-            return Ok(CheckSummary {
-                status: CheckStatus::Corrupt,
-                added: files_total,
-                modified: 0,
-                removed: 0,
-                files_total,
-                schema_version: None,
-                index_size,
-                message: Some(err.to_string()),
-            });
+            return Ok((
+                CheckSummary {
+                    status: CheckStatus::Corrupt,
+                    added: files_total,
+                    modified: 0,
+                    removed: 0,
+                    files_total,
+                    schema_version: None,
+                    index_size,
+                    message: Some(err.to_string()),
+                },
+                None,
+            ));
         }
     };
 
     let schema_version = mapped.schema_version();
     let index_size = mapped.disk_size();
-    let meta = store::load_index_meta(&path, &mapped);
+    let (health, meta) = IndexHealth::inspect(&path, &mapped, started);
     let archived = mapped.archived_validated();
     let old_hashes: HashMap<&str, &str> = archived
         .files
@@ -619,10 +700,14 @@ pub fn check_index(root: &Path) -> Result<CheckSummary, String> {
         .map(|file| (file.path.as_str(), file.hash.as_str()))
         .collect();
 
+    let walk_started = Instant::now();
     let candidates = collect_metadata_candidates(root)?;
+    let walk_ms = elapsed_ms(walk_started);
+    let validation_started = Instant::now();
     let mut current_paths = HashSet::with_capacity(candidates.len());
     let mut added = 0usize;
     let mut modified = 0usize;
+    let mut metadata_matches = 0usize;
     let mut to_read = Vec::new();
     for (index, candidate) in candidates.iter().enumerate() {
         let old_hash = old_hashes.get(candidate.path.as_str()).copied();
@@ -646,6 +731,7 @@ pub fn check_index(root: &Path) -> Result<CheckSummary, String> {
                 && old_hash.is_some_and(|hash| hash == entry.hash)
         });
         if confirmed {
+            metadata_matches += 1;
             current_paths.insert(candidate.path.clone());
         } else {
             to_read.push(index);
@@ -660,8 +746,10 @@ pub fn check_index(root: &Path) -> Result<CheckSummary, String> {
             (candidate.path.clone(), hash)
         })
         .collect();
+    let mut skipped_candidates = 0usize;
     for (candidate_path, hash) in read_results {
         let Some(hash) = hash else {
+            skipped_candidates += 1;
             continue;
         };
         current_paths.insert(candidate_path.clone());
@@ -682,7 +770,7 @@ pub fn check_index(root: &Path) -> Result<CheckSummary, String> {
         CheckStatus::Stale
     };
 
-    Ok(CheckSummary {
+    let summary = CheckSummary {
         status,
         added,
         modified,
@@ -691,7 +779,19 @@ pub fn check_index(root: &Path) -> Result<CheckSummary, String> {
         schema_version: Some(schema_version),
         index_size,
         message: None,
-    })
+    };
+    let source_validation = SourceValidation {
+        metadata_matches,
+        contents_checked: to_read.len() - skipped_candidates,
+        skipped_candidates,
+        walk_ms,
+        validation_ms: elapsed_ms(validation_started),
+    };
+    let diagnostics = CheckDiagnostics {
+        health,
+        source: source_validation,
+    };
+    Ok((summary, Some(diagnostics)))
 }
 
 fn valid_project_hashes(root: &Path) -> Result<Vec<(String, String)>, String> {
