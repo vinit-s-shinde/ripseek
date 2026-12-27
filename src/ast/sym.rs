@@ -5,7 +5,7 @@ use crate::ast::syntax::{extract_symbols_with_parser, LanguageId, Symbol};
 use crate::cli::SymArgs;
 use crate::index::build::HARD_SKIP_DIRS;
 use crate::index::graph;
-use crate::index::reuse::{self, FreshIndex, WarmIndexProvider};
+use crate::index::reuse::{self, FreshIndex, ReuseDiagnostics, WarmIndexProvider};
 use ignore::{DirEntry, ParallelVisitor, ParallelVisitorBuilder, WalkBuilder, WalkState};
 use std::collections::HashSet;
 use std::fs::File;
@@ -31,6 +31,7 @@ pub fn run(args: SymArgs) -> Result<(), String> {
         path,
         json,
         signature_only,
+        timings,
     } = args;
     let root = path.unwrap_or_else(|| {
         if names.len() > 1 && names.last().is_some_and(|name| is_path_argument(name)) {
@@ -39,13 +40,26 @@ pub fn run(args: SymArgs) -> Result<(), String> {
             PathBuf::from(".")
         }
     });
-    let rendered = sym_text_many(&root, &names, json, signature_only)?;
+    let mut diagnostics = timings.then(|| ReuseDiagnostics::new("sym"));
+    let rendered = sym_text_many_with_diagnostics(
+        &root,
+        &names,
+        json,
+        signature_only,
+        None,
+        diagnostics.as_mut(),
+    )?;
     let stdout = io::stdout();
     let mut out = BufWriter::new(stdout.lock());
     out.write_all(rendered.as_bytes())
         .map_err(|err| format!("failed to write output: {err}"))?;
     out.flush()
-        .map_err(|err| format!("failed to write output: {err}"))
+        .map_err(|err| format!("failed to write output: {err}"))?;
+    if let Some(diagnostics) = diagnostics.as_mut() {
+        diagnostics.finish();
+        eprintln!("{}", diagnostics.to_json_line());
+    }
+    Ok(())
 }
 
 /// Render symbol matches without touching process streams.
@@ -98,6 +112,7 @@ pub(crate) fn sym_text_with_suggestions(
         |names| {
             suggestions.extend_from_slice(names);
         },
+        None,
     )?;
     Ok((rendered, suggestions))
 }
@@ -109,7 +124,26 @@ fn sym_text_many_with_provider(
     signature_only: bool,
     provider: Option<&dyn WarmIndexProvider>,
 ) -> Result<String, String> {
-    render_symbols(root, names, json, signature_only, provider, |_| {})
+    render_symbols(root, names, json, signature_only, provider, |_| {}, None)
+}
+
+fn sym_text_many_with_diagnostics(
+    root: &Path,
+    names: &[String],
+    json: bool,
+    signature_only: bool,
+    provider: Option<&dyn WarmIndexProvider>,
+    diagnostics: Option<&mut ReuseDiagnostics>,
+) -> Result<String, String> {
+    render_symbols(
+        root,
+        names,
+        json,
+        signature_only,
+        provider,
+        |_| {},
+        diagnostics,
+    )
 }
 
 fn render_symbols(
@@ -119,6 +153,7 @@ fn render_symbols(
     signature_only: bool,
     provider: Option<&dyn WarmIndexProvider>,
     mut on_suggestions: impl FnMut(&[String]),
+    mut diagnostics: Option<&mut ReuseDiagnostics>,
 ) -> Result<String, String> {
     if names.is_empty() {
         return Err("at least one symbol name is required".to_string());
@@ -132,8 +167,15 @@ fn render_symbols(
         return Err("symbol name must not be empty".to_string());
     }
     crate::lang::require(root)?;
-    let fresh_index = FreshIndex::open(root, provider);
+    let (fresh_index, open_diag) = FreshIndex::open_detailed(root, provider);
+    if let Some(diag) = diagnostics.as_deref_mut() {
+        diag.apply_open(&open_diag);
+    }
     let disk_matches = if fresh_index.is_none() {
+        if let Some(diag) = diagnostics.as_deref_mut() {
+            diag.counters.disk_parses += 1;
+            diag.counters.fallbacks += 1;
+        }
         Some(find_matches_many(root, &names)?)
     } else {
         None
@@ -142,17 +184,38 @@ fn render_symbols(
     for name in &names {
         let matches = if let Some(index) = &fresh_index {
             match find_indexed_matches(index, root, name, signature_only) {
-                Some(matches) => matches,
-                None => find_matches(root, name)?,
+                Some(matches) => {
+                    if let Some(diag) = diagnostics.as_deref_mut() {
+                        diag.counters.indexed_symbols += matches.len();
+                        diag.counters.indexed_files += matches
+                            .iter()
+                            .map(|matched| matched.path.as_str())
+                            .collect::<HashSet<_>>()
+                            .len();
+                    }
+                    matches
+                }
+                None => {
+                    if let Some(diag) = diagnostics.as_deref_mut() {
+                        diag.counters.disk_parses += 1;
+                        diag.counters.fallbacks += 1;
+                        diag.fail("source_unreadable");
+                    }
+                    find_matches(root, name)?
+                }
             }
         } else {
-            disk_matches
+            let matches: Vec<SymbolMatch> = disk_matches
                 .as_ref()
                 .expect("disk matches are loaded without a fresh index")
                 .iter()
                 .filter(|matched| matched.symbol.name.as_deref() == Some(name.as_str()))
                 .cloned()
-                .collect()
+                .collect();
+            if let Some(diag) = diagnostics.as_deref_mut() {
+                diag.counters.disk_files += matches.len();
+            }
+            matches
         };
         if matches.is_empty() {
             crate::lang::missing_scope(root)?;

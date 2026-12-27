@@ -2,10 +2,9 @@
 //! snippets with Jaccard token similarity and down-rank low-signal hits.
 
 use crate::ast::syntax::Symbol;
-use crate::search::searcher::{HitGroup, SearchHit, SimilarLocation};
+use crate::search::searcher::{HitGroup, HitPath, SearchHit, SimilarLocation};
 use crate::search::shape::is_generated_path;
 use std::collections::{BTreeSet, HashMap};
-use std::path::PathBuf;
 
 /// Minimum Jaccard similarity for two snippets to collapse together.
 pub const JACCARD_THRESHOLD: f64 = 0.6;
@@ -63,7 +62,7 @@ const STOPWORDS: &[&str] = &[
 ];
 
 struct Candidate {
-    path: PathBuf,
+    path: HitPath,
     line_num: usize,
     text: String,
     match_offset: Option<usize>,
@@ -350,7 +349,7 @@ mod tests {
 
     fn line(path: &str, line_num: usize, text: &str) -> SearchHit {
         SearchHit::Line {
-            path: PathBuf::from(path),
+            path: HitPath::from(path),
             line_num,
             text: text.to_string(),
             match_offset: Some(0),
@@ -417,7 +416,7 @@ mod tests {
         match &deduped[0] {
             SearchHit::ShapedLine { similar, .. } => {
                 assert_eq!(similar.len(), 1);
-                assert_eq!(similar[0].path, PathBuf::from("tests/b.rs"));
+                assert_eq!(similar[0].path.as_path(), Path::new("tests/b.rs"));
                 assert_eq!(similar[0].line, 4);
             }
             other => panic!("expected shaped line, got {other:?}"),

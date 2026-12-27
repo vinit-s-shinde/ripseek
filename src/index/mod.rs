@@ -47,6 +47,7 @@ pub fn run(args: IndexArgs) -> Result<i32, String> {
         args.stats,
         args.check,
         args.json,
+        args.timings,
         &mut out,
     )
     .map_err(Failure::with_hint)?;
@@ -69,7 +70,7 @@ pub(crate) fn run_at<W: Write>(
     json: bool,
     out: &mut W,
 ) -> Result<i32, String> {
-    run_detailed(root, rebuild, stats, check, json, out)
+    run_detailed(root, rebuild, stats, check, json, false, out)
         .map(|status| status.map_or(0, CheckStatus::exit_code))
         .map_err(|error| error.message)
 }
@@ -80,6 +81,7 @@ pub(crate) fn run_detailed<W: Write>(
     stats: bool,
     check: bool,
     json: bool,
+    timings: bool,
     out: &mut W,
 ) -> Result<Option<CheckStatus>, Failure> {
     build::validate_root(root)?;
@@ -93,8 +95,8 @@ pub(crate) fn run_detailed<W: Write>(
         render_check(out, json, &summary, diagnostics.as_ref())?;
         return Ok(Some(summary.status));
     }
-    let summary = build::build_index(root, rebuild)?;
-    render_build(out, json, &summary)?;
+    let (summary, diagnostics) = build::build_index_detailed(root, rebuild, timings)?;
+    render_build(out, json, &summary, &diagnostics)?;
     Ok(None)
 }
 
@@ -138,6 +140,7 @@ fn render_build<W: Write>(
     out: &mut W,
     json_output: bool,
     summary: &BuildSummary,
+    diagnostics: &build::BuildDiagnostics,
 ) -> Result<(), String> {
     if json_output {
         let elapsed_ms = (summary.elapsed_ms * 100.0).round() / 100.0;
@@ -157,6 +160,7 @@ fn render_build<W: Write>(
             "schema_version": summary.schema_version,
             "rebuilt": summary.rebuilt,
             "full_rebuild": summary.rebuilt,
+            "diagnostics": diagnostics,
         });
         return write_line(out, &record.to_string());
     }
@@ -170,7 +174,36 @@ fn render_build<W: Write>(
         summary.index_size,
         summary.elapsed_ms,
     );
-    write_line(out, &line)
+    write_line(out, &line)?;
+    write_line(
+        out,
+        &format!(
+            "index diagnostics: generation {}, stamp {}, metadata {}, skipped {}, cache reuse {} metadata/{} hash, fallback {}",
+            &diagnostics.generation[..12.min(diagnostics.generation.len())],
+            diagnostics.stamp_status.as_str(),
+            diagnostics.metadata_status.as_str(),
+            diagnostics.skipped_files,
+            diagnostics.cache_reuse.metadata,
+            diagnostics.cache_reuse.hash,
+            diagnostics.fallback_reason.unwrap_or("none"),
+        ),
+    )?;
+    if let Some(stages) = &diagnostics.stages {
+        write_line(
+            out,
+            &format!(
+                "index stages: discover {:.2} ms, load {:.2} ms, read/extract {:.2} ms, graph {:.2} ms, save index {:.2} ms, save sidecars {:.2} ms, total {:.2} ms",
+                stages.discover_ms,
+                stages.load_existing_ms,
+                stages.read_extract_ms,
+                stages.graph_ms,
+                stages.save_index_ms,
+                stages.save_sidecars_ms,
+                stages.total_ms,
+            ),
+        )?;
+    }
+    Ok(())
 }
 
 fn render_stats<W: Write>(

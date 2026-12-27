@@ -1,6 +1,6 @@
-use crate::search::searcher::{SearchHit, SearchMode, StatsSnapshot};
+use crate::search::searcher::{HitPath, SearchHit, SearchMode, StatsSnapshot};
 use std::io::{self, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 /// Agent mode shortens lines longer than this many characters around the
 /// match, so minified files cannot flood an agent's context window.
@@ -17,7 +17,7 @@ pub struct Renderer<W: Write> {
     write_error: Option<io::Error>,
     matches: usize,
     files: usize,
-    last_line_path: Option<PathBuf>,
+    last_line_path: Option<HitPath>,
     last_line_num: usize,
     wrote_line: bool,
 }

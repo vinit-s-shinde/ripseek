@@ -185,6 +185,10 @@ pub struct Cli {
     #[arg(long = "stats")]
     pub stats: bool,
 
+    /// Emit reuse diagnostics and optional stage timings to stderr (with --shape)
+    #[arg(long = "timings")]
+    pub timings: bool,
+
     /// AI-agent toolkit subcommand
     #[command(subcommand)]
     pub command: Option<Commands>,
@@ -373,6 +377,10 @@ pub struct MapArgs {
     /// Emit newline-delimited JSON records
     #[arg(long = "json")]
     pub json: bool,
+
+    /// Emit reuse diagnostics and optional stage timings to stderr
+    #[arg(long = "timings")]
+    pub timings: bool,
 }
 
 /// Arguments for `ripseek index [PATH]`.
@@ -409,6 +417,10 @@ pub struct IndexArgs {
     /// Emit a single structured JSON summary record
     #[arg(long = "json")]
     pub json: bool,
+
+    /// Include optional stage timings in build diagnostics
+    #[arg(long = "timings")]
+    pub timings: bool,
 }
 
 /// Arguments for `ripseek impact <SYMBOL> [PATH]` or `impact --changed`.
@@ -586,6 +598,10 @@ pub struct EditArgs {
     /// Restore the pre-edit checkpoint if a strict post-edit hook fails
     #[arg(long = "rollback-on-hook-fail")]
     pub rollback_on_hook_fail: bool,
+
+    /// Emit reuse diagnostics and optional stage timings to stderr
+    #[arg(long = "timings")]
+    pub timings: bool,
 }
 
 /// Arguments for `ripseek setup`.
@@ -644,6 +660,10 @@ pub struct ReportArgs {
     #[arg(long = "notes", value_name = "TEXT")]
     pub notes: Option<String>,
 
+    /// Allowlisted timing metadata: inline JSON, key=value pairs, or @FILE
+    #[arg(long = "timings", value_name = "TIMINGS")]
+    pub timings: Option<String>,
+
     /// Emit the report draft as a single JSON record
     #[arg(long = "json")]
     pub json: bool,
@@ -667,6 +687,10 @@ pub struct SymArgs {
     /// Print only the declaration signature, without the body
     #[arg(long = "signature-only")]
     pub signature_only: bool,
+
+    /// Emit reuse diagnostics and optional stage timings to stderr
+    #[arg(long = "timings")]
+    pub timings: bool,
 }
 
 /// Arguments for `ripseek diff [PATH]`.

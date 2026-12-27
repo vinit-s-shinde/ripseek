@@ -240,3 +240,185 @@ fn report_redacts_runtime_credentials_and_truncates_long_error() {
     }
     assert!(!body.contains(&long_tail), "long error was not truncated");
 }
+
+#[test]
+fn report_timings_accepts_allowlisted_json_pairs_and_file_metadata() {
+    let dir = TestDir::new();
+    let home = dir.path().join("home");
+    fs::create_dir_all(&home).expect("create fake home");
+
+    let inline = concat!(
+        r#"{"stages":{"open_ms":12.5,"graph_ms":-2,"save_index_ms":10000000000000},"#,
+        r#""counters":{"indexed_files":3},"symbols":7,"total_ms":40,"unknown":10,"#,
+        r#""leaked":"ghp_A1b2C3d4E5f6G7h8I9j0K1l2M3n4"}"#
+    );
+    let output = ripseek_with_home(
+        dir.path(),
+        &home,
+        &[
+            "report",
+            "--error",
+            "slow search",
+            "--timings",
+            inline,
+            "--json",
+        ],
+    );
+    assert!(output.status.success(), "stderr: {}", stderr(&output));
+    assert!(stderr(&output).is_empty(), "{}", stderr(&output));
+    let records = json_lines(&output);
+    assert_eq!(records.len(), 1);
+    let record = &records[0];
+    let timings = &record["timings"];
+    assert_eq!(
+        timings["stages"]["open_ms"].as_f64(),
+        Some(12.5),
+        "{timings}"
+    );
+    assert_eq!(
+        timings["stages"]["total_ms"].as_f64(),
+        Some(40.0),
+        "{timings}"
+    );
+    assert_eq!(
+        timings["counters"]["indexed_files"].as_f64(),
+        Some(3.0),
+        "{timings}"
+    );
+    assert_eq!(
+        timings["counters"]["symbols"].as_f64(),
+        Some(7.0),
+        "{timings}"
+    );
+    assert!(timings["stages"].get("graph_ms").is_none(), "{timings}");
+    assert!(
+        timings["stages"].get("save_index_ms").is_none(),
+        "{timings}"
+    );
+    assert!(timings.get("unknown").is_none(), "{timings}");
+    assert!(timings.get("leaked").is_none(), "{timings}");
+    let body = record["body"].as_str().expect("body");
+    assert!(body.contains("## Timing metadata"), "{body}");
+    assert!(body.contains("### Stages"), "{body}");
+    assert!(body.contains("### Counters"), "{body}");
+    assert!(body.contains("- open_ms: 12.5 ms"), "{body}");
+    assert!(body.contains("- total_ms: 40 ms"), "{body}");
+    assert!(body.contains("- indexed_files: 3"), "{body}");
+    assert!(body.contains("- symbols: 7"), "{body}");
+    assert!(!body.contains("unknown"), "{body}");
+    assert!(!body.contains("ghp_"), "{body}");
+    assert!(!record["url"].as_str().unwrap().contains("ghp_"));
+
+    let markdown = ripseek_with_home(
+        dir.path(),
+        &home,
+        &["report", "--error", "slow search", "--timings", inline],
+    );
+    assert!(markdown.status.success(), "stderr: {}", stderr(&markdown));
+    assert!(stderr(&markdown).is_empty(), "{}", stderr(&markdown));
+    let text = stdout(&markdown);
+    assert!(text.contains("## Timing metadata"), "{text}");
+    assert!(text.contains("### Stages"), "{text}");
+    assert!(text.contains("### Counters"), "{text}");
+    assert!(text.contains("- open_ms: 12.5 ms"), "{text}");
+    assert!(text.contains("- indexed_files: 3"), "{text}");
+    assert!(!text.contains("ghp_"), "{text}");
+
+    let pairs = concat!(
+        "open_ms=5.5ms,indexed_files=2;unknown=1;api_key=plainsecret;",
+        "disk_parses=-3;graph_ms=1e13;stages.total_ms=9ms;counters.fallbacks=1"
+    );
+    let pair_output = ripseek_with_home(
+        dir.path(),
+        &home,
+        &["report", "--error", "slow", "--timings", pairs, "--json"],
+    );
+    assert!(pair_output.status.success(), "{}", stderr(&pair_output));
+    let pair_records = json_lines(&pair_output);
+    let pair_record = &pair_records[0];
+    let timings = &pair_record["timings"];
+    assert_eq!(
+        timings["stages"]["open_ms"].as_f64(),
+        Some(5.5),
+        "{timings}"
+    );
+    assert_eq!(
+        timings["stages"]["total_ms"].as_f64(),
+        Some(9.0),
+        "{timings}"
+    );
+    assert_eq!(
+        timings["counters"]["indexed_files"].as_f64(),
+        Some(2.0),
+        "{timings}"
+    );
+    assert_eq!(
+        timings["counters"]["fallbacks"].as_f64(),
+        Some(1.0),
+        "{timings}"
+    );
+    assert!(timings["stages"].get("graph_ms").is_none(), "{timings}");
+    assert!(
+        timings["counters"].get("disk_parses").is_none(),
+        "{timings}"
+    );
+    assert!(timings.get("unknown").is_none(), "{timings}");
+    assert!(!pair_record["body"]
+        .as_str()
+        .unwrap()
+        .contains("plainsecret"));
+    assert!(!pair_record["body"].as_str().unwrap().contains("api_key"));
+
+    let timings_file = dir.path().join("timings.json");
+    fs::write(
+        &timings_file,
+        r#"{"timings":{"stages":{"work_ms":4},"counters":{"fallbacks":2}}}"#,
+    )
+    .expect("write timings file");
+    let file_arg = format!("@{}", timings_file.display());
+    let file_output = ripseek_with_home(
+        dir.path(),
+        &home,
+        &[
+            "report",
+            "--error",
+            "slow search",
+            "--timings",
+            &file_arg,
+            "--json",
+        ],
+    );
+    assert!(file_output.status.success(), "{}", stderr(&file_output));
+    let file_records = json_lines(&file_output);
+    let timings = &file_records[0]["timings"];
+    assert_eq!(
+        timings["stages"]["work_ms"].as_f64(),
+        Some(4.0),
+        "{timings}"
+    );
+    assert_eq!(
+        timings["counters"]["fallbacks"].as_f64(),
+        Some(2.0),
+        "{timings}"
+    );
+
+    let empty_output = ripseek_with_home(
+        dir.path(),
+        &home,
+        &[
+            "report",
+            "--error",
+            "ordinary report",
+            "--timings",
+            "unknown=1,secret=plainsecret",
+            "--json",
+        ],
+    );
+    assert!(empty_output.status.success(), "{}", stderr(&empty_output));
+    let empty_records = json_lines(&empty_output);
+    let empty_record = &empty_records[0];
+    assert!(empty_record.get("timings").is_none(), "{empty_record}");
+    let empty_body = empty_record["body"].as_str().unwrap();
+    assert!(!empty_body.contains("Timing metadata"), "{empty_body}");
+    assert!(!empty_body.contains("plainsecret"), "{empty_body}");
+}

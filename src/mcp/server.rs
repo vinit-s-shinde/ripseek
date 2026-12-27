@@ -628,6 +628,7 @@ fn search_impl(
         shape: params.shape,
         dedup: params.dedup,
         stats: params.stats,
+        timings: false,
     };
     let (output, no_match) =
         crate::search_text_with_provider(&request, Some(cache), params.explain_no_match)?;
@@ -920,6 +921,7 @@ fn index_impl(
         params.stats,
         params.check,
         params.json,
+        false,
         &mut out,
     );
     if is_build {
@@ -1032,10 +1034,15 @@ fn memory_impl(workspace: &Workspace, params: MemoryParams) -> Result<String, St
 }
 
 fn report_impl(params: ReportParams) -> Result<String, String> {
+    let timings = params.timings.map(|value| match value {
+        Value::String(text) => text,
+        other => other.to_string(),
+    });
     let args = ReportArgs {
         command: params.command,
         error: params.error,
         notes: params.notes,
+        timings,
         json: params.json,
     };
     Ok(report::report_text(&args))

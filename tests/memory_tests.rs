@@ -4,6 +4,7 @@ use common::{json_lines, ripseek, stderr, stdout, TestDir};
 use serde_json::{json, Value};
 use std::fs;
 use std::process::Output;
+use std::time::{Duration, UNIX_EPOCH};
 
 fn read_session_json(dir: &TestDir, session: &str) -> Value {
     let path = dir
@@ -12,6 +13,13 @@ fn read_session_json(dir: &TestDir, session: &str) -> Value {
         .join("sessions")
         .join(format!("{session}.json"));
     serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap()
+}
+
+fn session_path(dir: &TestDir, session: &str) -> std::path::PathBuf {
+    dir.path()
+        .join(".ripseek")
+        .join("sessions")
+        .join(format!("{session}.json"))
 }
 
 fn edit_files(dir: &TestDir, edits: Value) -> Output {
@@ -128,6 +136,106 @@ fn delta_uses_default_session_and_changed_files_reset_stub() {
         "{}",
         stdout(&refreshed)
     );
+}
+
+#[test]
+fn repeated_session_ranges_share_one_save_and_unchanged_reads_skip_writes() {
+    let dir = TestDir::new();
+    dir.write("lines.txt", "alpha\nbeta\ngamma\ndelta\nepsilon\n");
+
+    let first = ripseek(
+        dir.path(),
+        &[
+            "read",
+            "--session",
+            "batch",
+            "lines.txt:2-3",
+            "lines.txt:4-5",
+        ],
+    );
+    assert!(first.status.success(), "{}", stderr(&first));
+    let first_out = stdout(&first);
+    assert!(
+        first_out.contains("== lines.txt:2-3 ==\n2 | beta\n3 | gamma"),
+        "{first_out}"
+    );
+    assert!(
+        first_out.contains("== lines.txt:4-5 ==\n4 | delta\n5 | epsilon"),
+        "{first_out}"
+    );
+    assert_eq!(
+        read_session_json(&dir, "batch")["files"]["lines.txt"]["ranges"],
+        json!([[2, 5]])
+    );
+
+    let path = session_path(&dir, "batch");
+    let marker = UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+    {
+        let file = fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_modified(marker).unwrap();
+    }
+    let marker = fs::metadata(&path).unwrap().modified().unwrap();
+    let bytes_before = fs::read(&path).unwrap();
+
+    let repeated = ripseek(
+        dir.path(),
+        &[
+            "read",
+            "--session",
+            "batch",
+            "lines.txt:2-3",
+            "lines.txt:4-5",
+        ],
+    );
+    assert!(repeated.status.success(), "{}", stderr(&repeated));
+    let repeated_out = stdout(&repeated);
+    assert_eq!(
+        repeated_out.matches("unchanged @").count(),
+        2,
+        "{repeated_out}"
+    );
+    assert!(!repeated_out.contains("beta"), "{repeated_out}");
+    assert!(!repeated_out.contains("epsilon"), "{repeated_out}");
+    assert_eq!(
+        fs::metadata(&path).unwrap().modified().unwrap(),
+        marker,
+        "unchanged session read must not rewrite the session file"
+    );
+    assert_eq!(fs::read(&path).unwrap(), bytes_before);
+}
+
+#[test]
+fn read_session_detects_same_size_rewrite_with_preserved_mtime() {
+    let dir = TestDir::new();
+    dir.write("a.txt", "abc");
+
+    let first = ripseek(dir.path(), &["read", "--session", "strong", "a.txt"]);
+    assert!(first.status.success(), "{}", stderr(&first));
+    let old_session = read_session_json(&dir, "strong");
+    let old_hash = old_session["files"]["a.txt"]["hash"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let path = dir.path().join("a.txt");
+    let modified = fs::metadata(&path).unwrap().modified().unwrap();
+    fs::write(&path, "xyz").unwrap();
+    {
+        let file = fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_modified(modified).unwrap();
+    }
+
+    let second = ripseek(dir.path(), &["read", "--session", "strong", "a.txt"]);
+    assert!(second.status.success(), "{}", stderr(&second));
+    let second_out = stdout(&second);
+    assert!(second_out.contains("1 | xyz"), "{second_out}");
+    assert!(!second_out.contains("unchanged"), "{second_out}");
+    assert!(!second_out.contains("1 | abc"), "{second_out}");
+    let new_hash = read_session_json(&dir, "strong")["files"]["a.txt"]["hash"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_ne!(new_hash, old_hash);
 }
 
 #[test]
