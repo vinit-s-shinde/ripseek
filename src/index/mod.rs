@@ -10,6 +10,7 @@ pub mod graph;
 pub mod hk;
 pub mod impact;
 pub mod pack;
+pub mod references;
 pub(crate) mod reuse;
 pub mod schema;
 pub mod store;

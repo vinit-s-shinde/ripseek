@@ -1,6 +1,7 @@
 //! Per-file AST extraction for the binary index: symbols, imports, and raw
 //! call/reference identifiers from each declaration body.
 
+use super::references::{Context, Scopes};
 use crate::ast::syntax::{extract_declarations_from_tree, LanguageId};
 use crate::index::schema::SUPPORTED_SYMBOL_KINDS;
 use std::collections::{HashMap, HashSet};
@@ -32,6 +33,7 @@ pub struct ExtractedSymbol {
     pub start_line: u32,
     pub end_line: u32,
     pub raw_calls: Vec<String>,
+    pub context: Context,
 }
 
 /// Extraction result cached/reused by incremental builds.
@@ -60,6 +62,16 @@ fn inclusive_end_line(source: &str, end_byte: usize, end_line: usize) -> usize {
 
 /// Parse one source file and extract declarations, imports, and body calls.
 pub fn extract_file(source: &str, language: LanguageId, parser: &mut Parser) -> ExtractedFile {
+    extract_at("", source, language, parser)
+}
+
+pub(super) fn extract_at(
+    path: &str,
+    source: &str,
+    language: LanguageId,
+    parser: &mut Parser,
+) -> ExtractedFile {
+    let mut scopes = Scopes::new(path, matches!(language, LanguageId::Rust));
     let line_count = count_lines(source);
     let mut extracted = ExtractedFile {
         language: language.name().to_string(),
@@ -83,8 +95,13 @@ pub fn extract_file(source: &str, language: LanguageId, parser: &mut Parser) -> 
     for declaration in &declarations {
         let symbol = &declaration.symbol;
         let declaration_range = (symbol.start_byte, symbol.end_byte);
+        let node = tree
+            .root_node()
+            .named_descendant_for_byte_range(symbol.start_byte, symbol.end_byte)
+            .unwrap_or(tree.root_node());
         if symbol.is_import() {
             import_ranges.insert(declaration_range);
+            scopes.add_use(node, source);
             let signature = symbol.signature.text.trim();
             if !signature.is_empty() {
                 extracted.imports.push(ExtractedImport {
@@ -106,6 +123,7 @@ pub fn extract_file(source: &str, language: LanguageId, parser: &mut Parser) -> 
             .unwrap_or_else(|| fallback_name(symbol.kind, &symbol.signature.text));
         extracted.symbols.push(ExtractedSymbol {
             kind: symbol.kind.to_string(),
+            context: scopes.context(node, source, &name),
             name,
             signature: symbol.signature.text.clone(),
             start_line: u32::try_from(symbol.span.start).unwrap_or(u32::MAX),
@@ -122,15 +140,15 @@ pub fn extract_file(source: &str, language: LanguageId, parser: &mut Parser) -> 
     }
 
     if !extracted.symbols.is_empty() {
-        collect_symbol_calls(
-            tree.root_node(),
+        BodyVisitor {
             source,
-            None,
-            &declaration_ranges,
-            &body_ranges,
-            &import_ranges,
-            &mut extracted.symbols,
-        );
+            declarations: declaration_ranges,
+            bodies: body_ranges,
+            imports: import_ranges,
+            scopes,
+            symbols: &mut extracted.symbols,
+        }
+        .visit(tree.root_node(), None);
     }
 
     for symbol in &mut extracted.symbols {
@@ -146,74 +164,56 @@ pub fn extract_file(source: &str, language: LanguageId, parser: &mut Parser) -> 
     extracted
 }
 
-fn collect_symbol_calls(
-    node: Node<'_>,
-    source: &str,
-    owner: Option<usize>,
-    declaration_ranges: &HashSet<(usize, usize)>,
-    body_ranges: &HashMap<(usize, usize), usize>,
-    import_ranges: &HashSet<(usize, usize)>,
-    symbols: &mut [ExtractedSymbol],
-) {
-    let range = (node.start_byte(), node.end_byte());
-    if import_ranges.contains(&range) {
-        return;
-    }
+struct BodyVisitor<'a> {
+    source: &'a str,
+    declarations: HashSet<(usize, usize)>,
+    bodies: HashMap<(usize, usize), usize>,
+    imports: HashSet<(usize, usize)>,
+    scopes: Scopes,
+    symbols: &'a mut [ExtractedSymbol],
+}
 
-    if let Some(&body_owner) = body_ranges.get(&range) {
-        if is_identifier_kind(node.kind()) {
-            record_name(node, source, body_owner, symbols);
+impl BodyVisitor<'_> {
+    fn visit(&mut self, node: Node<'_>, owner: Option<usize>) {
+        let range = (node.start_byte(), node.end_byte());
+        if self.imports.contains(&range) {
+            return;
+        }
+        // Nested headers don't belong to the surrounding declaration.
+        let owner = self
+            .bodies
+            .get(&range)
+            .copied()
+            .or_else(|| owner.filter(|_| !self.declarations.contains(&range)));
+        self.scopes.observe_binding(node, self.source);
+        if let Some(id) = owner {
+            if is_identifier_kind(node.kind()) {
+                record_name(node, self.source, id, self.symbols, &self.scopes);
+            }
         }
         let mut cursor = node.walk();
         for child in node.named_children(&mut cursor) {
-            collect_symbol_calls(
-                child,
-                source,
-                Some(body_owner),
-                declaration_ranges,
-                body_ranges,
-                import_ranges,
-                symbols,
-            );
+            self.visit(child, owner);
         }
-        return;
-    }
-
-    // Entering a nested declaration suppresses the parent's ownership so
-    // method/class headers and nested bodies are attributed to the innermost
-    // symbol body only.
-    let next_owner = if declaration_ranges.contains(&range) {
-        None
-    } else {
-        owner
-    };
-    if let Some(owner_index) = next_owner {
-        if is_identifier_kind(node.kind()) {
-            record_name(node, source, owner_index, symbols);
-        }
-    }
-
-    let mut cursor = node.walk();
-    for child in node.named_children(&mut cursor) {
-        collect_symbol_calls(
-            child,
-            source,
-            next_owner,
-            declaration_ranges,
-            body_ranges,
-            import_ranges,
-            symbols,
-        );
     }
 }
 
-fn record_name(node: Node<'_>, source: &str, symbol_index: usize, symbols: &mut [ExtractedSymbol]) {
+fn record_name(
+    node: Node<'_>,
+    source: &str,
+    symbol_index: usize,
+    symbols: &mut [ExtractedSymbol],
+    scopes: &Scopes,
+) {
     let Some(text) = source.get(node.start_byte()..node.end_byte()) else {
         return;
     };
     if !text.is_empty() {
         if let Some(symbol) = symbols.get_mut(symbol_index) {
             symbol.raw_calls.push(text.to_string());
+            if let Some(reference) = scopes.reference(node, source, &symbol.context) {
+                symbol.context.references.push(reference);
+            }
         }
     }
 }

@@ -27,6 +27,7 @@ pub struct ImpactOptions {
 #[derive(Debug, Clone)]
 pub struct ImpactTarget {
     pub id: u32,
+    pub qualified: String,
     pub name: String,
     pub kind: String,
     pub path: String,
@@ -40,6 +41,8 @@ pub struct ImpactTarget {
 #[derive(Debug, Clone)]
 pub struct ImpactNode {
     pub id: u32,
+    pub qualified: String,
+    pub evidence: Option<super::references::Evidence>,
     pub name: String,
     pub kind: String,
     pub path: String,
@@ -429,8 +432,10 @@ pub fn analyze_impact_id(
     let diffusion = hk::diffuse_archived(index, target_id, &config)?;
     let scores: HashMap<u32, f64> = diffusion.scores.iter().copied().collect();
 
-    let (direct_callers, transitive_callers) = split_callers(index, &caller_distances, &scores);
-    let (callees, transitive_callees) = split_callees(index, &callee_distances, &scores);
+    let (direct_callers, transitive_callers) =
+        split_nodes(index, target_id, &caller_distances, &scores, true);
+    let (callees, transitive_callees) =
+        split_nodes(index, target_id, &callee_distances, &scores, false);
 
     let mut test_groups: BTreeMap<String, Vec<LinkedTestSymbol>> = BTreeMap::new();
     for node in direct_callers.iter().chain(transitive_callers.iter()) {
@@ -521,6 +526,7 @@ pub fn analyze_impact_named(
 fn impact_target(meta: &index_graph::SymbolMetaRef<'_>) -> ImpactTarget {
     ImpactTarget {
         id: meta.id,
+        qualified: meta.qualified.into(),
         name: meta.name.to_owned(),
         kind: meta.kind.to_owned(),
         path: meta.path.to_owned(),
@@ -557,27 +563,12 @@ fn traverse<I: Iterator<Item = u32>>(
     distances
 }
 
-fn split_callers(
-    index: &ArchivedIndex,
-    distances: &BTreeMap<u32, usize>,
-    scores: &HashMap<u32, f64>,
-) -> (Vec<ImpactNode>, Vec<ImpactNode>) {
-    split_nodes(index, distances, scores, |distance| distance == 1)
-}
-
-fn split_callees(
-    index: &ArchivedIndex,
-    distances: &BTreeMap<u32, usize>,
-    scores: &HashMap<u32, f64>,
-) -> (Vec<ImpactNode>, Vec<ImpactNode>) {
-    split_nodes(index, distances, scores, |distance| distance == 1)
-}
-
 fn split_nodes(
     index: &ArchivedIndex,
+    target_id: u32,
     distances: &BTreeMap<u32, usize>,
     scores: &HashMap<u32, f64>,
-    is_direct: impl Fn(usize) -> bool,
+    callers: bool,
 ) -> (Vec<ImpactNode>, Vec<ImpactNode>) {
     let mut direct = Vec::new();
     let mut transitive = Vec::new();
@@ -585,8 +576,34 @@ fn split_nodes(
         let Some(meta) = index_graph::symbol_meta_ref(index, id) else {
             continue;
         };
+        // For a transitive result, explain a real hop one level closer
+        // to the target. Never imply a direct link across multiple hops.
+        let closer = |neighbor: &u32| distances.get(neighbor) == Some(&(distance - 1));
+        let previous = if distance == 1 {
+            Some(target_id)
+        } else if callers {
+            index
+                .callees_iter(id as usize)
+                .into_iter()
+                .flatten()
+                .find(closer)
+        } else {
+            index
+                .callers_iter(id as usize)
+                .into_iter()
+                .flatten()
+                .find(closer)
+        };
         let node = ImpactNode {
             id,
+            qualified: meta.qualified.into(),
+            evidence: previous.and_then(|prev| {
+                if callers {
+                    index.edge_evidence(id, prev)
+                } else {
+                    index.edge_evidence(prev, id)
+                }
+            }),
             name: meta.name.to_owned(),
             kind: meta.kind.to_owned(),
             path: meta.path.to_owned(),
@@ -595,7 +612,7 @@ fn split_nodes(
             distance,
             score: round_score(scores.get(&id).copied().unwrap_or(0.0)),
         };
-        if is_direct(distance) {
+        if distance == 1 {
             direct.push(node);
         } else {
             transitive.push(node);
@@ -708,6 +725,7 @@ fn render_json(report: &ImpactReport) -> String {
         "target": {
             "id": report.target.id,
             "name": report.target.name,
+            "qualified": report.target.qualified,
             "kind": report.target.kind,
             "path": report.target.path,
             "line": report.target.line,
@@ -761,6 +779,8 @@ fn node_json(node: &ImpactNode) -> Value {
     let mut map = Map::new();
     map.insert("id".to_string(), Value::from(node.id));
     map.insert("name".to_string(), Value::from(node.name.clone()));
+    map.insert("qualified".into(), json!(node.qualified));
+    map.insert("evidence".into(), json!(node.evidence));
     map.insert("kind".to_string(), Value::from(node.kind.clone()));
     map.insert("path".to_string(), Value::from(node.path.clone()));
     map.insert("line".to_string(), Value::from(node.line));
@@ -795,6 +815,7 @@ pub fn render_changed_report(report: &ChangedImpactReport, json_output: bool) ->
             "symbols": report.symbols.iter().map(|target| json!({
                 "id": target.id,
                 "name": target.name,
+                "qualified": target.qualified,
                 "kind": target.kind,
                 "path": target.path,
                 "line": target.line,
@@ -885,6 +906,7 @@ fn render_human(report: &ImpactReport) -> String {
     if report.target.public {
         out.push_str(" public");
     }
+    out.push_str(&format!(" [{}]", report.target.qualified));
     out.push('\n');
     out.push_str(&format!(
         "diffusion: iterations {}, visited {}, truncated {} (t={}, epsilon={})\n",
@@ -933,6 +955,9 @@ fn push_node_section(out: &mut String, title: &str, nodes: &[ImpactNode]) {
             "  {} ({}) {}:{} distance {} score {:.4}\n",
             node.name, node.kind, node.path, node.line, node.distance, node.score
         ));
+        if let Some(edge) = &node.evidence {
+            out.push_str(&format!("    {edge}\n"));
+        }
     }
 }
 
