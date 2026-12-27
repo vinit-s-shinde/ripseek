@@ -25,26 +25,33 @@ on:
         type: string
 
 permissions:
-  contents: write
-  pull-requests: write
+  contents: read
 
 jobs:
   prepare:
     name: Prepare release metadata PR
     runs-on: ubuntu-latest
     env:
-      GH_TOKEN: ${{ secrets.RELEASE_PREP_TOKEN || github.token }}
       INPUT_VERSION: ${{ inputs.version }}
       RELEASE_DATE: ${{ inputs.date }}
       RELEASE_TITLE: ${{ inputs.title }}
       RELEASE_DESCRIPTION: ${{ inputs.description }}
       SINCE_REF: ${{ inputs.since_ref }}
     steps:
+      - name: Mint GitHub App token
+        id: app-token
+        uses: actions/create-github-app-token@v3
+        with:
+          app-id: ${{ secrets.APP_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+
       - name: Checkout repository
         uses: actions/checkout@v7
         with:
           fetch-depth: 0
-          token: ${{ secrets.RELEASE_PREP_TOKEN || github.token }}
+          token: ${{ steps.app-token.outputs.token }}
 
       - name: Run release metadata prep
         shell: bash
@@ -67,6 +74,8 @@ jobs:
 
       - name: Commit and open or update release prep pull request
         shell: bash
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
         run: |
           set -euo pipefail
           VERSION="${INPUT_VERSION#v}"
@@ -83,7 +92,9 @@ jobs:
 
           changed=false
           if ! git diff --cached --quiet; then
-            git commit -m "chore(release): prepare v${VERSION}"
+            git commit \
+              -m "chore(release): prepare v${VERSION}" \
+              -m "Co-authored-by: vinit-s-shinde <148773020+vinit-s-shinde@users.noreply.github.com>"
             changed=true
           fi
 

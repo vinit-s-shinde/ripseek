@@ -149,12 +149,21 @@ jobs:
     needs: benchmark
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    permissions:
-      contents: write
 
     steps:
+      - name: Mint GitHub App token
+        id: app-token
+        uses: actions/create-github-app-token@v3
+        with:
+          app-id: ${{ secrets.APP_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+
       - name: Checkout repository
         uses: actions/checkout@v7
+        with:
+          token: ${{ steps.app-token.outputs.token }}
 
       - name: Download per-OS benchmark results
         uses: actions/download-artifact@v8
@@ -184,14 +193,53 @@ jobs:
           if-no-files-found: error
 
       - name: Commit updated benchmark report and site data
+        if: github.ref == 'refs/heads/master'
         shell: bash
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
         run: |
+          set -euo pipefail
+          BRANCH="automation/benchmark-refresh"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add BENCHMARKS.md site/src/data/benchmarks.json
           if git diff --cached --quiet; then
             echo "Benchmark results are unchanged; nothing to commit."
+            exit 0
+          fi
+
+          git commit \
+            -m "chore(benchmarks): update cross-platform results" \
+            -m "Co-authored-by: vinit-s-shinde <148773020+vinit-s-shinde@users.noreply.github.com>"
+
+          remote_sha="$(git ls-remote --heads origin "refs/heads/${BRANCH}" | cut -f1)"
+          git push \
+            --force-with-lease="refs/heads/${BRANCH}:${remote_sha}" \
+            origin "HEAD:refs/heads/${BRANCH}"
+
+          body="${RUNNER_TEMP}/benchmark-refresh-pr-body.md"
+          cat > "$body" <<EOF
+          ## Benchmark report refresh
+
+          This PR updates \`BENCHMARKS.md\` and \`site/src/data/benchmarks.json\` from the cross-platform benchmark workflow.
+
+          - Workflow run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}
+          - Branch: \`${BRANCH}\`
+
+          Review the generated benchmark results before merging.
+          EOF
+
+          pr_number="$(gh pr list --repo "${GITHUB_REPOSITORY}" --head "$BRANCH" --state open --json number --jq '.[0].number // empty')"
+          if [[ -n "$pr_number" ]]; then
+            gh pr edit "$pr_number" \
+              --repo "${GITHUB_REPOSITORY}" \
+              --title "chore(benchmarks): update cross-platform results" \
+              --body-file "$body"
           else
-            git commit -m "chore(benchmarks): update cross-platform results"
-            git push origin "HEAD:${GITHUB_REF_NAME}"
+            gh pr create \
+              --repo "${GITHUB_REPOSITORY}" \
+              --base master \
+              --head "$BRANCH" \
+              --title "chore(benchmarks): update cross-platform results" \
+              --body-file "$body"
           fi
