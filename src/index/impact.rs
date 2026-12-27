@@ -520,9 +520,7 @@ fn parse_hunk_header(line: &str) -> Option<ParsedHunk> {
         .strip_prefix("@@ ")
         .and_then(|header| header.split_once(" @@").map(|(range, _)| range))?;
     let mut sides = header.split_whitespace();
-    let Some((old, new)) = sides.next().zip(sides.next()) else {
-        return None;
-    };
+    let (old, new) = sides.next().zip(sides.next())?;
     let old_range = parse_hunk_range(old, b'-');
     let new_range = parse_hunk_range(new, b'+');
     (old_range.is_some() || new_range.is_some()).then_some(ParsedHunk {
@@ -803,10 +801,12 @@ fn resolve_file_hunks(
                 reason = Some("current_unavailable");
             }
         }
-        if reason.is_none() && hunk.old_range.is_some() && !baseline_resolved {
-            if hunk.new_range.is_none() || !new_resolved || symbols.is_empty() {
-                reason = Some("baseline_unavailable");
-            }
+        if reason.is_none()
+            && hunk.old_range.is_some()
+            && !baseline_resolved
+            && (hunk.new_range.is_none() || !new_resolved || symbols.is_empty())
+        {
+            reason = Some("baseline_unavailable");
         }
 
         let status = if reason.is_some() {
