@@ -12,7 +12,7 @@ use rkyv::{Archive, Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
 /// Current on-disk schema version (stored in the binary header).
-pub const SCHEMA_VERSION: u32 = 3;
+pub const SCHEMA_VERSION: u32 = 4;
 
 /// Cross-file names defined more often than this are treated as ambiguous
 /// generic names (`get`, `new`, `run`, ...) and only linked to files that the
@@ -217,18 +217,17 @@ impl Index {
                     .iter()
                     .map(|name| Reference {
                         spelling: name.clone(),
-                        lookup: String::new(),
+                        prefix_len: 0,
+                        lookup_suffix: String::new(),
                         kind: Kind::Identifier,
                         via: Resolution::Name,
                         line: symbol.start_line,
-                        end_line: symbol.start_line,
-                        start_byte: 0,
-                        end_byte: 0,
+                        start_byte: u32::MAX,
                     })
                     .collect();
                 self.contexts.push(Context {
                     qualified: format!("{owner}::{}", symbol.name),
-                    owner,
+                    owner_len: owner.len() as u32,
                     references,
                 });
             }
@@ -272,6 +271,7 @@ impl Index {
         let mut callee_targets = Vec::new();
         callee_offsets.push(0u32);
         let mut evidence = Vec::new();
+        let mut lookup = String::new();
         let mut targets: HashMap<u32, Edge> = HashMap::new();
         for (source, context) in self.contexts.iter().enumerate() {
             let source_file = self.symbols[source].file_id;
@@ -293,8 +293,16 @@ impl Index {
                         })
                         .or_insert(edge);
                 };
-                if !reference.lookup.is_empty() {
-                    if let Some(ids) = qualified.get(&(pkg, reference.lookup.as_str())) {
+                lookup.clear();
+                lookup.push_str(
+                    context
+                        .qualified
+                        .get(..reference.prefix_len as usize)
+                        .ok_or("invalid reference prefix")?,
+                );
+                lookup.push_str(&reference.lookup_suffix);
+                if !lookup.is_empty() {
+                    if let Some(ids) = qualified.get(&(pkg, lookup.as_str())) {
                         let mut matching = ids.iter().filter(|&&id| {
                             reference
                                 .kind
@@ -530,13 +538,13 @@ impl Index {
         }
         for (id, ctx) in self.contexts.iter().enumerate() {
             let symbol = &self.symbols[id];
-            if ctx.qualified.is_empty()
+            if !valid_prefix(&ctx.qualified, ctx.owner_len as usize, false)
                 || ctx.references.iter().any(|r| {
                     r.spelling.is_empty()
+                        || !valid_prefix(&ctx.qualified, r.prefix_len as usize, true)
                         || r.line < symbol.start_line
-                        || r.end_line > symbol.end_line
-                        || r.end_line < r.line
-                        || r.end_byte < r.start_byte
+                        || super::references::span(&r.spelling, r.line, r.start_byte)
+                            .is_none_or(|(end, _, _)| end > symbol.end_line)
                 })
             {
                 return Err(format!("invalid reference metadata for symbol {id}"));
@@ -550,6 +558,14 @@ impl Index {
             }
         }
         Ok(())
+    }
+}
+
+fn valid_prefix(key: &str, len: usize, reference: bool) -> bool {
+    if reference {
+        len == 0 || key.get(..len).is_some_and(|part| part.ends_with("::"))
+    } else {
+        key.get(len..).is_some_and(|part| part.starts_with("::"))
     }
 }
 
@@ -913,15 +929,25 @@ pub fn validate_archived(index: &ArchivedIndex) -> Result<(), String> {
     }
     for (id, ctx) in index.contexts.iter().enumerate() {
         let symbol = &symbols[id];
-        if ctx.qualified.is_empty()
-            || ctx.references.iter().any(|r| {
-                r.spelling.is_empty()
-                    || r.line.to_native() < symbol.start_line.to_native()
-                    || r.end_line.to_native() > symbol.end_line.to_native()
-                    || r.end_line.to_native() < r.line.to_native()
-                    || r.end_byte.to_native() < r.start_byte.to_native()
-            })
-        {
+        if !valid_prefix(
+            ctx.qualified.as_str(),
+            ctx.owner_len.to_native() as usize,
+            false,
+        ) || ctx.references.iter().any(|r| {
+            r.spelling.is_empty()
+                || !valid_prefix(
+                    ctx.qualified.as_str(),
+                    r.prefix_len.to_native() as usize,
+                    true,
+                )
+                || r.line.to_native() < symbol.start_line.to_native()
+                || super::references::span(
+                    r.spelling.as_str(),
+                    r.line.to_native(),
+                    r.start_byte.to_native(),
+                )
+                .is_none_or(|(end, _, _)| end > symbol.end_line.to_native())
+        }) {
             return Err(format!("invalid reference metadata for symbol {id}"));
         }
         for edge in &index.evidence[index.callee_offsets[id].to_native() as usize
@@ -993,9 +1019,15 @@ mod tests {
         index.evidence[0].reference = 1;
         check(&index);
         index.evidence[0].reference = 0;
-        index.contexts[1].references[0].end_line = 5;
+        index.contexts[1].references[0].line = 5;
         check(&index);
-        index.contexts[1].references[0].end_line = 2;
+        index.contexts[1].references[0].line = 2;
+        index.contexts[1].references[0].prefix_len = u16::MAX;
+        check(&index);
+        index.contexts[1].references[0].prefix_len = 0;
+        index.contexts[1].owner_len = u32::MAX;
+        check(&index);
+        index.contexts[1].owner_len = 6;
         index.evidence.clear();
         check(&index);
     }

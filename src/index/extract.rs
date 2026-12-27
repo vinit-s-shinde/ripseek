@@ -148,7 +148,7 @@ pub(super) fn extract_at(
             scopes,
             symbols: &mut extracted.symbols,
         }
-        .visit(tree.root_node(), None);
+        .visit(tree.root_node(), None, &mut Vec::new());
     }
 
     for symbol in &mut extracted.symbols {
@@ -174,7 +174,12 @@ struct BodyVisitor<'a> {
 }
 
 impl BodyVisitor<'_> {
-    fn visit(&mut self, node: Node<'_>, owner: Option<usize>) {
+    fn visit<'tree>(
+        &mut self,
+        node: Node<'tree>,
+        owner: Option<usize>,
+        ancestors: &mut Vec<Node<'tree>>,
+    ) {
         let range = (node.start_byte(), node.end_byte());
         if self.imports.contains(&range) {
             return;
@@ -185,36 +190,27 @@ impl BodyVisitor<'_> {
             .get(&range)
             .copied()
             .or_else(|| owner.filter(|_| !self.declarations.contains(&range)));
-        self.scopes.observe_binding(node, self.source);
+        self.scopes.observe_binding(node, self.source, ancestors);
         if let Some(id) = owner {
             if is_identifier_kind(node.kind()) {
-                record_name(node, self.source, id, self.symbols, &self.scopes);
+                let symbol = &mut self.symbols[id];
+                if let Some(text) = self.source.get(node.byte_range()).filter(|s| !s.is_empty()) {
+                    symbol.raw_calls.push(text.to_owned());
+                    if let Some(site) =
+                        self.scopes
+                            .reference(node, self.source, &symbol.context, ancestors)
+                    {
+                        symbol.context.references.push(site);
+                    }
+                }
             }
         }
+        ancestors.push(node);
         let mut cursor = node.walk();
         for child in node.named_children(&mut cursor) {
-            self.visit(child, owner);
+            self.visit(child, owner, ancestors);
         }
-    }
-}
-
-fn record_name(
-    node: Node<'_>,
-    source: &str,
-    symbol_index: usize,
-    symbols: &mut [ExtractedSymbol],
-    scopes: &Scopes,
-) {
-    let Some(text) = source.get(node.start_byte()..node.end_byte()) else {
-        return;
-    };
-    if !text.is_empty() {
-        if let Some(symbol) = symbols.get_mut(symbol_index) {
-            symbol.raw_calls.push(text.to_string());
-            if let Some(reference) = scopes.reference(node, source, &symbol.context) {
-                symbol.context.references.push(reference);
-            }
-        }
+        ancestors.pop();
     }
 }
 

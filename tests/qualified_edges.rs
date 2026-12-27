@@ -81,6 +81,25 @@ fn alias_selects_only_the_imported_definition_and_survives_reindexing() {
 }
 
 #[test]
+fn compressed_keys_preserve_multiline_utf8_sites_across_reuse() {
+    let dir = TestDir::new();
+    let source="mod données {\r\n pub fn lire() {}\r\n pub fn start() { crate::données::\r\n   lire(); }\r\n}\r\n";
+    dir.write("src/lib.rs", source);
+    run(&dir, &["index", "--json"]);
+    let first = impact(&dir, "crate::données::start");
+    let edge = single_edge(&first);
+    assert_eq!(edge["line"], 3);
+    assert_eq!(edge["end_line"], 4);
+    assert_eq!(edge["target"], "crate::données::lire");
+    let start = edge["start_byte"].as_u64().unwrap() as usize;
+    let end = edge["end_byte"].as_u64().unwrap() as usize;
+    assert_eq!(&source[start..end], "crate::données::\r\n   lire");
+    dir.write("src/aaa.rs", "fn lire() {}\n");
+    run(&dir, &["index", "--json"]);
+    assert_eq!(single_edge(&impact(&dir, "crate::données::start")), edge);
+}
+
+#[test]
 fn nested_paths_import_groups_and_block_aliases_are_lexically_scoped() {
     let dir = TestDir::new();
     dir.write(

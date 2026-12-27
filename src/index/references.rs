@@ -7,9 +7,15 @@ use tree_sitter::Node;
 
 #[derive(Archive, Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Default)]
 pub struct Context {
-    pub owner: String,
+    pub owner_len: u32,
     pub qualified: String,
     pub references: Vec<Reference>,
+}
+
+impl Context {
+    pub fn owner(&self) -> &str {
+        &self.qualified[..self.owner_len as usize]
+    }
 }
 
 #[derive(Archive, Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
@@ -60,13 +66,26 @@ impl Resolution {
 #[derive(Archive, Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct Reference {
     pub spelling: String,
-    pub lookup: String,
+    /// Lookup key = prefix of Context::qualified plus lookup_suffix.
+    /// A zero prefix keeps the entire key (including empty fallback keys).
+    pub prefix_len: u16,
+    pub lookup_suffix: String,
     pub kind: Kind,
     pub via: Resolution,
     pub line: u32,
-    pub end_line: u32,
+    /// Zero-based start, or u32::MAX for raw-name-only library inputs.
     pub start_byte: u32,
-    pub end_byte: u32,
+}
+
+// The stored spelling is the exact source slice, including any line breaks.
+// Derive both endpoints without touching the working tree.
+pub(super) fn span(spelling: &str, line: u32, start: u32) -> Option<(u32, u32, u32)> {
+    if start == u32::MAX {
+        return Some((line, 0, 0));
+    }
+    let end = start.checked_add(u32::try_from(spelling.len()).ok()?)?;
+    let lines = memchr::memchr_iter(b'\n', spelling.as_bytes()).count() as u32;
+    Some((line.checked_add(lines)?, start, end))
 }
 
 #[derive(Archive, Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
@@ -133,6 +152,11 @@ impl super::schema::ArchivedIndex {
             .get(edge.reference.to_native() as usize)?;
         let resolution: Resolution =
             rkyv::deserialize::<_, rkyv::rancor::Error>(&edge.resolution).ok()?;
+        let (end_line, start_byte, end_byte) = span(
+            site.spelling.as_str(),
+            site.line.to_native(),
+            site.start_byte.to_native(),
+        )?;
         Some(Evidence {
             source: context.qualified.as_str().into(),
             target: self
@@ -150,9 +174,9 @@ impl super::schema::ArchivedIndex {
             resolution,
             heuristic: resolution.heuristic(),
             line: site.line.to_native(),
-            end_line: site.end_line.to_native(),
-            start_byte: site.start_byte.to_native(),
-            end_byte: site.end_byte.to_native(),
+            end_line,
+            start_byte,
+            end_byte,
         })
     }
 }
@@ -299,27 +323,18 @@ impl Scopes {
 
     // A parameter or a local callable hides an imported function. A let
     // binding only takes effect after its initializer has been evaluated.
-    pub fn observe_binding(&mut self, node: Node<'_>, src: &str) {
+    pub fn observe_binding(&mut self, node: Node<'_>, src: &str, ancestors: &[Node<'_>]) {
         if !self.rust {
             return;
         }
+        let mut parents = ancestors.iter().rev().copied();
+        let parent = parents.next();
+        let grandparent = parents.next();
         let (scope, pattern, start) = match node.kind() {
-            "let_declaration" => (
-                node.parent(),
-                node.child_by_field_name("pattern"),
-                node.end_byte(),
-            ),
-            "parameter" => (
-                node.parent().and_then(|p| p.parent()),
-                node.child_by_field_name("pattern"),
-                0,
-            ),
-            "identifier"
-                if node
-                    .parent()
-                    .is_some_and(|p| p.kind() == "closure_parameters") =>
-            {
-                (node.parent().and_then(|p| p.parent()), Some(node), 0)
+            "let_declaration" => (parent, node.child_by_field_name("pattern"), node.end_byte()),
+            "parameter" => (grandparent, node.child_by_field_name("pattern"), 0),
+            "identifier" if parent.is_some_and(|p| p.kind() == "closure_parameters") => {
+                (grandparent, Some(node), 0)
             }
             _ => return,
         };
@@ -386,34 +401,48 @@ impl Scopes {
         }
         Context {
             qualified,
-            owner,
+            owner_len: owner.len() as u32,
             references: Vec::new(),
         }
     }
 
-    pub fn reference(&self, node: Node<'_>, src: &str, context: &Context) -> Option<Reference> {
+    pub fn reference<'tree>(
+        &self,
+        node: Node<'tree>,
+        src: &str,
+        context: &Context,
+        mut ancestors: &[Node<'tree>],
+    ) -> Option<Reference> {
         let mut path = node;
         if self.rust {
-            while let Some(parent) = path
-                .parent()
-                .filter(|p| matches!(p.kind(), "scoped_identifier" | "scoped_type_identifier"))
-            {
+            while let Some((&parent, rest)) = ancestors.split_last() {
+                if !matches!(
+                    parent.kind(),
+                    "scoped_identifier" | "scoped_type_identifier"
+                ) {
+                    break;
+                }
                 if parent.child_by_field_name("name") != Some(path) {
                     return None;
                 }
                 path = parent;
+                ancestors = rest;
             }
         }
+        let mut parents = ancestors.iter().rev().copied();
         let mut expr = path;
-        if let Some(parent) = expr.parent().filter(|p| {
+        let mut parent = parents.next();
+        if let Some(field) = parent.filter(|p| {
             p.kind() == "field_expression" && p.child_by_field_name("field") == Some(expr)
         }) {
-            expr = parent;
+            expr = field;
+            parent = parents.next();
         }
-        if let Some(parent) = expr.parent().filter(|p| p.kind() == "generic_function") {
-            expr = parent;
+        if let Some(generic) = parent.filter(|p| p.kind() == "generic_function") {
+            expr = generic;
+            parent = parents.next();
         }
-        let call = expr.parent().is_some_and(|p| {
+        let call = parent.is_some_and(|p| {
             p.child_by_field_name("function") == Some(expr)
                 || (p.kind() == "method_invocation" && p.child_by_field_name("name") == Some(expr))
         });
@@ -425,19 +454,31 @@ impl Scopes {
         };
         let spelling = text(path, src);
         let (lookup, via) = if self.rust {
-            self.resolve(path, src, context, kind)?
+            self.resolve(path, src, context, kind, ancestors)?
         } else {
             (String::new(), Resolution::Name)
         };
+        // Share complete path components only, so the split is always UTF-8 safe.
+        let shared = lookup
+            .bytes()
+            .zip(context.qualified.bytes())
+            .take(u16::MAX as usize)
+            .take_while(|(a, b)| a == b)
+            .count();
+        let prefix_len = lookup.as_bytes()[..shared]
+            .windows(2)
+            .rposition(|s| s == b"::")
+            .map_or(0, |i| i + 2);
+        let mut lookup_suffix = lookup;
+        lookup_suffix.drain(..prefix_len);
         Some(Reference {
             spelling: spelling.into(),
-            lookup,
+            prefix_len: prefix_len as u16,
+            lookup_suffix,
             kind,
             via,
             line: path.start_position().row as u32 + 1,
-            end_line: path.end_position().row as u32 + 1,
             start_byte: path.start_byte() as u32,
-            end_byte: path.end_byte() as u32,
         })
     }
 
@@ -456,30 +497,29 @@ impl Scopes {
         src: &str,
         context: &Context,
         kind: Kind,
+        ancestors: &[Node<'_>],
     ) -> Option<(String, Resolution)> {
         let mut path: String = text(node, src).split_whitespace().collect();
         if kind == Kind::Method {
-            let receiver = node.parent()?.child_by_field_name("value")?;
+            let receiver = ancestors.last()?.child_by_field_name("value")?;
             if receiver.kind() == "self" {
-                return Some((format!("{}::{path}", context.owner), Resolution::Path));
+                return Some((format!("{}::{path}", context.owner()), Resolution::Path));
             }
             // A bare method name (e.g. Vec::push) is not evidence of a
             // connection to every unrelated implementation in the workspace.
             let name = text(receiver, src);
-            let mut scope = node.parent();
-            let annotation = loop {
-                let parent = scope?;
-                if let Some(binding) = self.local(parent, name, node.start_byte()) {
-                    break binding.annotation.as_deref()?;
-                }
-                scope = parent.parent();
-            };
+            let annotation = ancestors
+                .iter()
+                .rev()
+                .find_map(|&n| self.local(n, name, node.start_byte()))?
+                .annotation
+                .as_deref()?;
             path = format!("{annotation}::{path}");
         }
         let first = path.split("::").next()?;
         if kind == Kind::Identifier
             && !path.contains("::")
-            && !node.parent().is_some_and(|p| {
+            && !ancestors.last().is_some_and(|p| {
                 matches!(
                     p.kind(),
                     "arguments"
@@ -493,11 +533,10 @@ impl Scopes {
         {
             return None;
         }
-        let mut scope = node.parent();
         let mut modules = Vec::new();
         let mut binding = None;
         let mut in_module = true;
-        while let Some(n) = scope {
+        for &n in ancestors.iter().rev() {
             if n.kind() == "mod_item" {
                 in_module = false;
                 modules.push(text(n.child_by_field_name("name")?, src));
@@ -513,7 +552,6 @@ impl Scopes {
                     binding = Some(import.as_ref()?);
                 }
             }
-            scope = n.parent();
         }
         let module = std::iter::once(self.root.as_str())
             .chain(modules.into_iter().rev())
@@ -531,7 +569,10 @@ impl Scopes {
             return Some((canonical(&module, &path, true), via_method(*via)));
         }
         if first == "Self" {
-            return Some((format!("{}{}", context.owner, &path[4..]), Resolution::Path));
+            return Some((
+                format!("{}{}", context.owner(), &path[4..]),
+                Resolution::Path,
+            ));
         }
         if path.contains("::") {
             return Some((
