@@ -5,7 +5,7 @@
 //! out-of-scope index silently returns `None` so callers fall back to their
 //! regular disk/tree-sitter path. Nothing here writes to `.ripseek/`.
 
-use crate::ast::syntax::{LineSpan, Signature, Symbol};
+use crate::ast::syntax::{LanguageId, LineSpan, Signature, Symbol};
 use crate::index::build::{self, CandidateMeta, MAX_INDEX_FILE_BYTES};
 use crate::index::schema::{
     ArchivedImportEntry, ArchivedIndex, ArchivedSymbolEntry, SUPPORTED_SYMBOL_KINDS,
@@ -44,6 +44,130 @@ pub(crate) struct FreshIndex {
     scope_prefix: String,
     scope_file: Option<String>,
     unordered_file_ids: Option<HashMap<String, u32>>,
+    #[cfg(test)]
+    visited_files: usize,
+    #[cfg(test)]
+    sidecar_loads: usize,
+}
+
+struct ScopeInfo {
+    canonical: PathBuf,
+    is_file: bool,
+    dir: PathBuf,
+}
+
+fn inspect_scope(scope: &Path) -> Option<ScopeInfo> {
+    let canonical = fs::canonicalize(scope).ok()?;
+    let metadata = fs::metadata(&canonical).ok()?;
+    let is_file = metadata.is_file();
+    let dir = if is_file {
+        canonical.parent()?.to_path_buf()
+    } else if metadata.is_dir() {
+        canonical.clone()
+    } else {
+        return None;
+    };
+    Some(ScopeInfo {
+        canonical,
+        is_file,
+        dir,
+    })
+}
+
+fn candidate_roots(scope_dir: &Path) -> Vec<PathBuf> {
+    let mut roots: Vec<PathBuf> = Vec::new();
+    push_candidate_root(&mut roots, scope_dir.to_path_buf());
+    if let Some(cwd) = std::env::current_dir()
+        .ok()
+        .and_then(|cwd| fs::canonicalize(cwd).ok())
+    {
+        if scope_dir.starts_with(&cwd) {
+            push_candidate_root(&mut roots, cwd);
+        }
+    }
+    if let Some(ancestor) = scope_dir.ancestors().skip(1).find(|ancestor| {
+        store::index_path(ancestor).is_file() && !roots.iter().any(|root| root == *ancestor)
+    }) {
+        push_candidate_root(&mut roots, ancestor.to_path_buf());
+    }
+    roots
+}
+
+fn load_candidate_index(
+    root: &Path,
+    provider: Option<&dyn WarmIndexProvider>,
+) -> Option<Arc<MappedIndex>> {
+    let index_path = store::index_path(root);
+    if !index_path.is_file() {
+        return None;
+    }
+    match provider.map(|provider| provider.load_index(root)) {
+        Some(ProviderIndex::Loaded(mapped)) => Some(mapped),
+        Some(ProviderIndex::Unavailable) => None,
+        Some(ProviderIndex::NotOwned) | None => store::load_index(&index_path).ok().map(Arc::new),
+    }
+}
+
+fn archived_files_sorted(archived: &ArchivedIndex) -> bool {
+    archived
+        .files
+        .as_slice()
+        .windows(2)
+        .all(|pair| pair[0].path.as_str() < pair[1].path.as_str())
+}
+
+fn unordered_file_ids(archived: &ArchivedIndex) -> HashMap<String, u32> {
+    archived
+        .files
+        .as_slice()
+        .iter()
+        .enumerate()
+        .filter_map(|(file_id, file)| {
+            u32::try_from(file_id)
+                .ok()
+                .map(|id| (file.path.as_str().to_string(), id))
+        })
+        .collect()
+}
+
+fn direct_file_is_fresh(
+    canonical_path: &Path,
+    index_rel: &str,
+    archived_hash: &str,
+    language: LanguageId,
+    meta: Option<&IndexMeta>,
+) -> bool {
+    let entry = meta.and_then(|meta| meta.file(index_rel));
+    if language.pack_digest() != entry.and_then(|entry| entry.grammar.as_deref()) {
+        return false;
+    }
+    if let Some(entry) = entry {
+        if entry.hash == archived_hash && entry.grammar.as_deref() == language.pack_digest() {
+            if let Ok(metadata) = fs::metadata(canonical_path) {
+                let mtime_ns = metadata.modified().ok().and_then(store::system_time_nanos);
+                if entry.size == metadata.len()
+                    && entry.mtime_ns != 0
+                    && Some(entry.mtime_ns) == mtime_ns
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    build::read_text_candidate(canonical_path).is_some_and(|read| read.hash == archived_hash)
+}
+
+fn file_in_scope(scope_prefix: &str, scope_file: Option<&str>, index_rel: &str) -> bool {
+    if let Some(file) = scope_file {
+        return index_rel == file;
+    }
+    if scope_prefix.is_empty() {
+        return true;
+    }
+    index_rel == scope_prefix
+        || index_rel
+            .strip_prefix(scope_prefix)
+            .is_some_and(|rest| rest.starts_with('/'))
 }
 
 impl FreshIndex {
@@ -53,75 +177,188 @@ impl FreshIndex {
     /// parent directory for a file scope), the canonical current directory
     /// when it contains the scope, and the first ancestor of the scope that
     /// owns `.ripseek/index.bin`. The first fresh index wins.
+    ///
+    /// Explicit file scopes validate only that file. Directory scopes keep
+    /// full workspace discovery because added or removed files can change
+    /// their results.
     pub(crate) fn open(scope: &Path, provider: Option<&dyn WarmIndexProvider>) -> Option<Self> {
-        let canonical_scope = fs::canonicalize(scope).ok()?;
-        let metadata = fs::metadata(&canonical_scope).ok()?;
-        let scope_is_file = metadata.is_file();
-        let scope_dir = if scope_is_file {
-            canonical_scope.parent()?.to_path_buf()
-        } else if metadata.is_dir() {
-            canonical_scope.clone()
-        } else {
-            return None;
-        };
-
-        let mut roots: Vec<PathBuf> = Vec::new();
-        push_candidate_root(&mut roots, scope_dir.clone());
-        if let Some(cwd) = std::env::current_dir()
-            .ok()
-            .and_then(|cwd| fs::canonicalize(cwd).ok())
-        {
-            if scope_dir.starts_with(&cwd) {
-                push_candidate_root(&mut roots, cwd);
-            }
-        }
-        if let Some(ancestor) = scope_dir.ancestors().skip(1).find(|ancestor| {
-            store::index_path(ancestor).is_file() && !roots.iter().any(|root| root == *ancestor)
-        }) {
-            push_candidate_root(&mut roots, ancestor.to_path_buf());
-        }
-
-        for root in roots {
-            let index_path = store::index_path(&root);
-            if !index_path.is_file() {
+        let scope_info = inspect_scope(scope)?;
+        for root in candidate_roots(&scope_info.dir) {
+            let Some(mapped) = load_candidate_index(&root, provider) else {
                 continue;
-            }
-            let mapped = match provider.map(|provider| provider.load_index(&root)) {
-                Some(ProviderIndex::Loaded(mapped)) => mapped,
-                Some(ProviderIndex::Unavailable) => continue,
-                Some(ProviderIndex::NotOwned) | None => match store::load_index(&index_path) {
-                    Ok(mapped) => Arc::new(mapped),
-                    Err(_) => continue,
-                },
             };
-            let scope_file = scope_is_file.then(|| canonical_scope.clone());
-            if let Some(fresh) = Self::validate(mapped, root, &scope_dir, scope_file) {
+            let fresh = if scope_info.is_file {
+                Self::validate_explicit_file(mapped, root, &scope_info)
+            } else {
+                Self::validate_full(mapped, root, &scope_info)
+            };
+            if fresh.is_some() {
+                return fresh;
+            }
+        }
+        None
+    }
+
+    /// Discover an index that is fresh for the contributing files in `paths`.
+    ///
+    /// Used by result shaping and edit diagnostics, whose output only depends
+    /// on the files they touch rather than every source file in the workspace.
+    pub(crate) fn open_for_paths(
+        scope: &Path,
+        paths: &[PathBuf],
+        provider: Option<&dyn WarmIndexProvider>,
+    ) -> Option<Self> {
+        if paths.is_empty() {
+            return None;
+        }
+        let scope_info = inspect_scope(scope)?;
+        let mut seen = HashSet::new();
+        let canonical_paths: Vec<PathBuf> = paths
+            .iter()
+            .filter_map(|path| fs::canonicalize(path).ok())
+            .filter(|path| seen.insert(path.clone()))
+            .collect();
+        if canonical_paths.is_empty() {
+            return None;
+        }
+        for root in candidate_roots(&scope_info.dir) {
+            let Some(mapped) = load_candidate_index(&root, provider) else {
+                continue;
+            };
+            if let Some(fresh) =
+                Self::validate_contributing(mapped, root, &scope_info, &canonical_paths)
+            {
                 return Some(fresh);
             }
         }
         None
     }
 
-    fn validate(
+    fn validate_explicit_file(
         mapped: Arc<MappedIndex>,
         index_root: PathBuf,
-        scope_dir: &Path,
-        scope_file_canonical: Option<PathBuf>,
+        scope_info: &ScopeInfo,
+    ) -> Option<Self> {
+        let index_path = store::index_path(&index_root);
+        let cached_meta = store::load_index_meta_cached(&index_path, &mapped);
+        let archived = mapped.archived_validated();
+        let archived_files = archived.files.as_slice();
+        let files_sorted = archived_files_sorted(archived);
+        let unordered = (!files_sorted).then(|| unordered_file_ids(archived));
+        let rel = relative_forward_slash(&index_root, &scope_info.canonical)?;
+        let file_id = Self::lookup_file_id(archived, unordered.as_ref(), &rel)?;
+        let archived_file = archived_files.get(file_id as usize)?;
+        let language = LanguageId::from_path(&scope_info.canonical)?;
+        let meta = cached_meta.as_ref().map(|cached| cached.meta.as_ref());
+        if !direct_file_is_fresh(
+            &scope_info.canonical,
+            &rel,
+            archived_file.hash.as_str(),
+            language,
+            meta,
+        ) {
+            return None;
+        }
+        let scope_prefix = relative_forward_slash(&index_root, &scope_info.dir)?;
+        #[cfg(test)]
+        let sidecar_loads = cached_meta
+            .as_ref()
+            .is_some_and(|cached| cached.sidecar_load) as usize;
+        Some(Self {
+            mapped,
+            index_root,
+            scope_prefix,
+            scope_file: Some(rel),
+            unordered_file_ids: unordered,
+            #[cfg(test)]
+            visited_files: 1,
+            #[cfg(test)]
+            sidecar_loads,
+        })
+    }
+
+    fn validate_contributing(
+        mapped: Arc<MappedIndex>,
+        index_root: PathBuf,
+        scope_info: &ScopeInfo,
+        canonical_paths: &[PathBuf],
+    ) -> Option<Self> {
+        if !scope_info.dir.starts_with(&index_root) {
+            return None;
+        }
+        let scope_prefix = relative_forward_slash(&index_root, &scope_info.dir)?;
+        let scope_file = if scope_info.is_file {
+            Some(relative_forward_slash(&index_root, &scope_info.canonical)?)
+        } else {
+            None
+        };
+        let index_path = store::index_path(&index_root);
+        let cached_meta = store::load_index_meta_cached(&index_path, &mapped);
+        let meta = cached_meta.as_ref().map(|cached| cached.meta.as_ref());
+        let archived = mapped.archived_validated();
+        let files_sorted = archived_files_sorted(archived);
+        let unordered = (!files_sorted).then(|| unordered_file_ids(archived));
+        #[cfg(test)]
+        let mut visited_files = 0usize;
+        for canonical in canonical_paths {
+            let Some(rel) = relative_forward_slash(&index_root, canonical) else {
+                continue;
+            };
+            if !file_in_scope(&scope_prefix, scope_file.as_deref(), &rel) {
+                continue;
+            }
+            let Some(language) = LanguageId::from_path(canonical) else {
+                continue;
+            };
+            let Some(file_id) = Self::lookup_file_id(archived, unordered.as_ref(), &rel) else {
+                // Not indexed (unsupported, ignored, or added later): shaping
+                // and diagnostics fall back to live parsing for this path.
+                continue;
+            };
+            let archived_file = archived.files.as_slice().get(file_id as usize)?;
+            if !direct_file_is_fresh(canonical, &rel, archived_file.hash.as_str(), language, meta) {
+                return None;
+            }
+            #[cfg(test)]
+            {
+                visited_files += 1;
+            }
+        }
+        #[cfg(test)]
+        let sidecar_loads = cached_meta
+            .as_ref()
+            .is_some_and(|cached| cached.sidecar_load) as usize;
+        Some(Self {
+            mapped,
+            index_root,
+            scope_prefix,
+            scope_file,
+            unordered_file_ids: unordered,
+            #[cfg(test)]
+            visited_files,
+            #[cfg(test)]
+            sidecar_loads,
+        })
+    }
+
+    fn validate_full(
+        mapped: Arc<MappedIndex>,
+        index_root: PathBuf,
+        scope_info: &ScopeInfo,
     ) -> Option<Self> {
         let archived = mapped.archived_validated();
         let archived_files = archived.files.as_slice();
         let index_path = store::index_path(&index_root);
-        let meta = store::load_index_meta(&index_path, &mapped);
+        let cached_meta = store::load_index_meta_cached(&index_path, &mapped);
+        let meta = cached_meta.as_ref().map(|cached| cached.meta.as_ref());
 
         let candidates = build::collect_metadata_candidates(&index_root).ok()?;
         // Builders sort files by path. For an identical, metadata-confirmed
         // file set, validate in table order without allocating path maps.
-        let files_sorted = archived_files
-            .windows(2)
-            .all(|pair| pair[0].path.as_str() < pair[1].path.as_str());
+        let files_sorted = archived_files_sorted(archived);
         let exact_metadata_match = files_sorted
             && candidates.len() == archived_files.len()
-            && meta.as_ref().is_some_and(|meta| {
+            && meta.is_some_and(|meta| {
                 meta.files().len() == archived_files.len()
                     && candidates
                         .iter()
@@ -140,39 +377,30 @@ impl FreshIndex {
                         })
             });
         if !exact_metadata_match {
-            Self::validate_sources(&index_root, &candidates, archived, meta.as_ref())?;
+            Self::validate_sources(&index_root, &candidates, archived, meta)?;
         }
 
-        if !scope_dir.starts_with(&index_root) {
+        if !scope_info.dir.starts_with(&index_root) {
             return None;
         }
-        let scope_prefix = relative_forward_slash(&index_root, scope_dir)?;
-        let unordered_file_ids = (!files_sorted).then(|| {
-            archived_files
-                .iter()
-                .enumerate()
-                .filter_map(|(file_id, file)| {
-                    u32::try_from(file_id)
-                        .ok()
-                        .map(|id| (file.path.as_str().to_string(), id))
-                })
-                .collect()
-        });
-        let scope_file = match scope_file_canonical {
-            Some(canonical_file) => {
-                let rel = relative_forward_slash(&index_root, &canonical_file)?;
-                // An explicit file outside the index must use the disk path.
-                Self::lookup_file_id(archived, unordered_file_ids.as_ref(), &rel)?;
-                Some(rel)
-            }
-            None => None,
-        };
+        let scope_prefix = relative_forward_slash(&index_root, &scope_info.dir)?;
+        let unordered = (!files_sorted).then(|| unordered_file_ids(archived));
+        #[cfg(test)]
+        let visited_files = candidates.len();
+        #[cfg(test)]
+        let sidecar_loads = cached_meta
+            .as_ref()
+            .is_some_and(|cached| cached.sidecar_load) as usize;
         Some(Self {
             mapped,
             index_root,
             scope_prefix,
-            scope_file,
-            unordered_file_ids,
+            scope_file: None,
+            unordered_file_ids: unordered,
+            #[cfg(test)]
+            visited_files,
+            #[cfg(test)]
+            sidecar_loads,
         })
     }
 
@@ -363,6 +591,27 @@ impl FreshIndex {
     }
 }
 
+/// True when `mapped` is still fresh relative to the current workspace at
+/// `root`. Used to annotate impact results with graph freshness without
+/// changing the archived mapping itself.
+pub(crate) fn mapped_is_fresh(root: &Path, mapped: &Arc<MappedIndex>) -> bool {
+    let Some(canonical) = fs::canonicalize(root).ok() else {
+        return false;
+    };
+    let Ok(metadata) = fs::metadata(&canonical) else {
+        return false;
+    };
+    if !metadata.is_dir() {
+        return false;
+    }
+    let scope_info = ScopeInfo {
+        canonical: canonical.clone(),
+        is_file: false,
+        dir: canonical.clone(),
+    };
+    FreshIndex::validate_full(Arc::clone(mapped), canonical, &scope_info).is_some()
+}
+
 /// A loaded index bound to a directory scope, without validating the current
 /// tree.
 ///
@@ -373,7 +622,7 @@ impl FreshIndex {
 pub(crate) struct LoadedIndex {
     mapped: Arc<MappedIndex>,
     scope_prefix: String,
-    meta: IndexMeta,
+    meta: Arc<IndexMeta>,
     file_ids: HashMap<String, u32>,
     symbol_ranges: Vec<Range<usize>>,
     import_ranges: Vec<Range<usize>>,
@@ -439,7 +688,7 @@ impl LoadedIndex {
         }
         let scope_prefix = relative_forward_slash(&index_root, scope_dir)?;
         let index_path = store::index_path(&index_root);
-        let meta = store::load_index_meta(&index_path, &mapped)?;
+        let meta = store::load_index_meta_cached(&index_path, &mapped)?.meta;
         let archived = mapped.archived_validated();
         let files = archived.files.as_slice();
         let file_count = files.len();
@@ -901,5 +1150,73 @@ mod tests {
 
         drop(provider);
         let _ = fs::remove_dir_all(&canonical_root);
+    }
+
+    #[test]
+    fn explicit_file_scope_stays_narrow_and_caches_sidecars() {
+        let root = temp_root("explicit-narrow");
+        write_project(&root);
+        build(&root);
+        let file = root.join("src/lib.rs");
+
+        let first = FreshIndex::open(&file, None).expect("fresh explicit file");
+        assert_eq!(first.visited_files, 1);
+        assert_eq!(first.sidecar_loads, 1);
+
+        let second = FreshIndex::open(&file, None).expect("fresh explicit file again");
+        assert_eq!(second.visited_files, 1);
+        assert_eq!(
+            second.sidecar_loads, 0,
+            "sidecar must stay cached per archive generation"
+        );
+
+        for index in 0..8 {
+            fs::write(
+                root.join(format!("src/unrelated{index}.rs")),
+                format!("pub fn unrelated{index}() {{}}\n"),
+            )
+            .expect("write unrelated source");
+        }
+        let after_additions =
+            FreshIndex::open(&file, None).expect("unrelated additions keep explicit scope usable");
+        assert_eq!(after_additions.visited_files, 1);
+        assert_eq!(after_additions.sidecar_loads, 0);
+
+        // Directory-scoped discovery still notices newly added source files.
+        assert!(FreshIndex::open(&root, None).is_none());
+
+        // Changing the explicitly requested file invalidates it immediately.
+        fs::write(&file, "pub fn replacement() {}\n").expect("update requested file");
+        assert!(FreshIndex::open(&file, None).is_none());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn contributing_path_validation_checks_only_relevant_files() {
+        let root = temp_root("contributing");
+        write_project(&root);
+        build(&root);
+        let file = root.join("src/lib.rs");
+
+        let first = FreshIndex::open_for_paths(&root, std::slice::from_ref(&file), None)
+            .expect("fresh contributing path");
+        assert_eq!(first.visited_files, 1);
+        assert_eq!(first.sidecar_loads, 1);
+
+        fs::write(root.join("src/other.rs"), "pub fn other() {}\n").expect("write unrelated file");
+        let second = FreshIndex::open_for_paths(&root, std::slice::from_ref(&file), None)
+            .expect("unrelated addition must not invalidate contributing path");
+        assert_eq!(second.visited_files, 1);
+        assert_eq!(second.sidecar_loads, 0);
+
+        // A changed contributing file rejects the index, while a path that is
+        // not in the archive (such as an ignored file parsed via --no-ignore)
+        // simply falls back to live parsing for that path.
+        fs::write(&file, "pub fn changed() {}\n").expect("update contributing file");
+        assert!(FreshIndex::open_for_paths(&root, std::slice::from_ref(&file), None).is_none());
+        assert!(FreshIndex::open_for_paths(&root, &[root.join("ignored.rs")], None).is_some());
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

@@ -80,12 +80,13 @@ pub fn extract_file(source: &str, language: LanguageId, parser: &mut Parser) -> 
     let mut body_ranges: HashMap<(usize, usize), usize> = HashMap::new();
     let mut import_ranges = HashSet::new();
 
-    for declaration in &declarations {
-        let symbol = &declaration.symbol;
+    for declaration in declarations {
+        let crate::ast::syntax::ExtractedDeclaration { symbol, body_range } = declaration;
         let declaration_range = (symbol.start_byte, symbol.end_byte);
         if symbol.is_import() {
             import_ranges.insert(declaration_range);
-            let signature = symbol.signature.text.trim();
+            let signature = symbol.signature.text;
+            let signature = signature.trim();
             if !signature.is_empty() {
                 extracted.imports.push(ExtractedImport {
                     line: u32::try_from(symbol.span.start).unwrap_or(u32::MAX),
@@ -99,22 +100,22 @@ pub fn extract_file(source: &str, language: LanguageId, parser: &mut Parser) -> 
         }
 
         let symbol_index = extracted.symbols.len();
+        let signature = symbol.signature.text;
         let name = symbol
             .name
-            .clone()
             .filter(|name| !name.is_empty())
-            .unwrap_or_else(|| fallback_name(symbol.kind, &symbol.signature.text));
+            .unwrap_or_else(|| fallback_name(symbol.kind, &signature));
         extracted.symbols.push(ExtractedSymbol {
             kind: symbol.kind.to_string(),
             name,
-            signature: symbol.signature.text.clone(),
+            signature,
             start_line: u32::try_from(symbol.span.start).unwrap_or(u32::MAX),
             end_line: u32::try_from(inclusive_end_line(source, symbol.end_byte, symbol.span.end))
                 .unwrap_or(u32::MAX),
             raw_calls: Vec::new(),
         });
         declaration_ranges.insert(declaration_range);
-        if let Some((start, end)) = declaration.body_range {
+        if let Some((start, end)) = body_range {
             if end > start && end <= source.len() {
                 body_ranges.entry((start, end)).or_insert(symbol_index);
             }
@@ -122,6 +123,7 @@ pub fn extract_file(source: &str, language: LanguageId, parser: &mut Parser) -> 
     }
 
     if !extracted.symbols.is_empty() {
+        let mut raw_calls: Vec<Vec<&str>> = vec![Vec::new(); extracted.symbols.len()];
         collect_symbol_calls(
             tree.root_node(),
             source,
@@ -129,13 +131,13 @@ pub fn extract_file(source: &str, language: LanguageId, parser: &mut Parser) -> 
             &declaration_ranges,
             &body_ranges,
             &import_ranges,
-            &mut extracted.symbols,
+            &mut raw_calls,
         );
-    }
-
-    for symbol in &mut extracted.symbols {
-        symbol.raw_calls.sort();
-        symbol.raw_calls.dedup();
+        for (symbol, mut calls) in extracted.symbols.iter_mut().zip(raw_calls) {
+            calls.sort_unstable();
+            calls.dedup();
+            symbol.raw_calls = calls.into_iter().map(str::to_owned).collect();
+        }
     }
     // Keep declaration traversal order so indexed stubs preserve the same
     // pre-order symbol sequence as tree-sitter map/sym output.
@@ -146,14 +148,14 @@ pub fn extract_file(source: &str, language: LanguageId, parser: &mut Parser) -> 
     extracted
 }
 
-fn collect_symbol_calls(
+fn collect_symbol_calls<'a>(
     node: Node<'_>,
-    source: &str,
+    source: &'a str,
     owner: Option<usize>,
     declaration_ranges: &HashSet<(usize, usize)>,
     body_ranges: &HashMap<(usize, usize), usize>,
     import_ranges: &HashSet<(usize, usize)>,
-    symbols: &mut [ExtractedSymbol],
+    raw_calls: &mut [Vec<&'a str>],
 ) {
     let range = (node.start_byte(), node.end_byte());
     if import_ranges.contains(&range) {
@@ -162,7 +164,7 @@ fn collect_symbol_calls(
 
     if let Some(&body_owner) = body_ranges.get(&range) {
         if is_identifier_kind(node.kind()) {
-            record_name(node, source, body_owner, symbols);
+            record_name(node, source, body_owner, raw_calls);
         }
         let mut cursor = node.walk();
         for child in node.named_children(&mut cursor) {
@@ -173,7 +175,7 @@ fn collect_symbol_calls(
                 declaration_ranges,
                 body_ranges,
                 import_ranges,
-                symbols,
+                raw_calls,
             );
         }
         return;
@@ -189,7 +191,7 @@ fn collect_symbol_calls(
     };
     if let Some(owner_index) = next_owner {
         if is_identifier_kind(node.kind()) {
-            record_name(node, source, owner_index, symbols);
+            record_name(node, source, owner_index, raw_calls);
         }
     }
 
@@ -202,18 +204,23 @@ fn collect_symbol_calls(
             declaration_ranges,
             body_ranges,
             import_ranges,
-            symbols,
+            raw_calls,
         );
     }
 }
 
-fn record_name(node: Node<'_>, source: &str, symbol_index: usize, symbols: &mut [ExtractedSymbol]) {
+fn record_name<'a>(
+    node: Node<'_>,
+    source: &'a str,
+    symbol_index: usize,
+    raw_calls: &mut [Vec<&'a str>],
+) {
     let Some(text) = source.get(node.start_byte()..node.end_byte()) else {
         return;
     };
     if !text.is_empty() {
-        if let Some(symbol) = symbols.get_mut(symbol_index) {
-            symbol.raw_calls.push(text.to_string());
+        if let Some(calls) = raw_calls.get_mut(symbol_index) {
+            calls.push(text);
         }
     }
 }

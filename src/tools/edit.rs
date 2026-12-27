@@ -639,8 +639,17 @@ pub(crate) fn apply_edits_with_provider(
     }
 
     // Validate the index before any writes so its freshness checks still see
-    // the original files on disk.
-    let fresh_index = FreshIndex::open(root, provider);
+    // the original files on disk. Only edited files contribute to diagnostics.
+    let changed_paths: Vec<PathBuf> = applied_files
+        .iter()
+        .filter(|file| file.changed)
+        .map(|file| file.path.clone())
+        .collect();
+    let fresh_index = if changed_paths.is_empty() {
+        None
+    } else {
+        FreshIndex::open_for_paths(root, &changed_paths, provider)
+    };
 
     for file in applied_files.iter().filter(|file| file.changed) {
         let introduced = introduced_syntax_errors(file);

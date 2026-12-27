@@ -8,7 +8,7 @@
 //! * `caller_offsets` / `caller_sources`: reverse (`callers`) adjacency.
 
 use rkyv::{Archive, Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 /// Current on-disk schema version (stored in the binary header).
 pub const SCHEMA_VERSION: u32 = 2;
@@ -184,37 +184,87 @@ impl Index {
             "raw call",
         )?;
 
-        let mut by_name: HashMap<&str, Vec<u32>> = HashMap::new();
-        for (index, symbol) in self.symbols.iter().enumerate() {
-            let id = index as u32;
-            if symbol.id != id {
-                return Err(format!(
-                    "symbol {index} has id {}, expected {id}",
-                    symbol.id
-                ));
+        // Intern symbol names and file stems so hot-name resolution works with
+        // integer-keyed postings instead of repeated string hashing and scans.
+        let (name_to_id, by_name, by_file_name, by_stem_name, import_stems_by_file) = {
+            let mut name_to_id: HashMap<&str, u32> = HashMap::new();
+            let mut by_name: Vec<Vec<u32>> = Vec::new();
+            let mut by_file_name: HashMap<(u32, u32), Vec<u32>> = HashMap::new();
+            let mut stem_to_id: HashMap<String, u32> = HashMap::new();
+            let mut file_stems: Vec<Option<u32>> = Vec::with_capacity(self.files.len());
+            for file in &self.files {
+                let stem = file_stem_lower(&file.path).map(|stem| {
+                    if let Some(&id) = stem_to_id.get(stem.as_str()) {
+                        id
+                    } else {
+                        let id = stem_to_id.len() as u32;
+                        stem_to_id.insert(stem, id);
+                        id
+                    }
+                });
+                file_stems.push(stem);
             }
-            if !symbol.name.is_empty() {
-                by_name.entry(symbol.name.as_str()).or_default().push(id);
+            let mut by_stem_name: HashMap<(u32, u32), Vec<u32>> = HashMap::new();
+            for (index, symbol) in self.symbols.iter().enumerate() {
+                let id = index as u32;
+                if symbol.id != id {
+                    return Err(format!(
+                        "symbol {index} has id {}, expected {id}",
+                        symbol.id
+                    ));
+                }
+                if symbol.name.is_empty() {
+                    continue;
+                }
+                let name_id = match name_to_id.get(symbol.name.as_str()) {
+                    Some(&name_id) => name_id,
+                    None => {
+                        let name_id =
+                            u32::try_from(by_name.len()).map_err(|_| "index has too many names")?;
+                        name_to_id.insert(symbol.name.as_str(), name_id);
+                        by_name.push(Vec::new());
+                        name_id
+                    }
+                };
+                by_name[name_id as usize].push(id);
+                by_file_name
+                    .entry((symbol.file_id, name_id))
+                    .or_default()
+                    .push(id);
+                if let Some(Some(stem_id)) = file_stems.get(symbol.file_id as usize) {
+                    by_stem_name
+                        .entry((*stem_id, name_id))
+                        .or_default()
+                        .push(id);
+                }
             }
-        }
-
-        let file_stems: Vec<Option<String>> = self
-            .files
-            .iter()
-            .map(|file| file_stem_lower(&file.path))
-            .collect();
-        let mut import_tokens_by_file: HashMap<u32, HashSet<String>> = HashMap::new();
-        for import in &self.imports {
-            let tokens = import_tokens_by_file.entry(import.file_id).or_default();
-            for token in import_identifier_tokens(&import.signature) {
-                tokens.insert(token);
+            let mut import_stems_by_file: HashMap<u32, Vec<u32>> = HashMap::new();
+            for import in &self.imports {
+                let stems = import_stems_by_file.entry(import.file_id).or_default();
+                for token in import_identifier_tokens(&import.signature) {
+                    if let Some(&stem_id) = stem_to_id.get(token.as_str()) {
+                        stems.push(stem_id);
+                    }
+                }
             }
-        }
+            for stems in import_stems_by_file.values_mut() {
+                stems.sort_unstable();
+                stems.dedup();
+            }
+            (
+                name_to_id,
+                by_name,
+                by_file_name,
+                by_stem_name,
+                import_stems_by_file,
+            )
+        };
 
         let mut callee_offsets = Vec::with_capacity(symbol_count + 1);
         let mut callee_targets = Vec::new();
         callee_offsets.push(0u32);
-        let mut targets = Vec::new();
+        let mut targets = Vec::with_capacity(MAX_EDGES_PER_SOURCE);
+        let mut scratch = Vec::with_capacity(MAX_EDGES_PER_SOURCE);
 
         for source in 0..symbol_count {
             let start = self.raw_call_offsets[source] as usize;
@@ -222,40 +272,41 @@ impl Index {
             let source_file = self.symbols[source].file_id;
             targets.clear();
             for name in &self.raw_call_names[start..end] {
-                let Some(candidates) = by_name.get(name.as_str()) else {
+                let Some(&name_id) = name_to_id.get(name.as_str()) else {
                     continue;
                 };
-                let mut has_same_file = false;
-                for &id in candidates {
-                    if self.symbols[id as usize].file_id == source_file {
-                        targets.push(id);
-                        has_same_file = true;
-                    }
-                }
-                if has_same_file {
+                if let Some(same_file) = by_file_name.get(&(source_file, name_id)) {
+                    merge_sorted_bounded(
+                        &mut targets,
+                        &mut scratch,
+                        same_file,
+                        MAX_EDGES_PER_SOURCE,
+                    );
                     continue;
                 }
+                let candidates = &by_name[name_id as usize];
                 if candidates.len() <= MAX_CROSS_FILE_FANOUT {
-                    targets.extend_from_slice(candidates);
+                    merge_sorted_bounded(
+                        &mut targets,
+                        &mut scratch,
+                        candidates,
+                        MAX_EDGES_PER_SOURCE,
+                    );
                     continue;
                 }
-                let Some(import_tokens) = import_tokens_by_file.get(&source_file) else {
+                let Some(import_stems) = import_stems_by_file.get(&source_file) else {
                     continue;
                 };
-                for &id in candidates {
-                    let candidate_file = self.symbols[id as usize].file_id as usize;
-                    let Some(Some(stem)) = file_stems.get(candidate_file) else {
-                        continue;
-                    };
-                    if import_tokens.contains(stem) {
-                        targets.push(id);
+                for &stem_id in import_stems {
+                    if let Some(matched) = by_stem_name.get(&(stem_id, name_id)) {
+                        merge_sorted_bounded(
+                            &mut targets,
+                            &mut scratch,
+                            matched,
+                            MAX_EDGES_PER_SOURCE,
+                        );
                     }
                 }
-            }
-            targets.sort_unstable();
-            targets.dedup();
-            if targets.len() > MAX_EDGES_PER_SOURCE {
-                targets.truncate(MAX_EDGES_PER_SOURCE);
             }
             callee_targets.extend_from_slice(&targets);
             let edge_len = u32::try_from(callee_targets.len())
@@ -558,6 +609,38 @@ fn import_identifier_tokens(signature: &str) -> impl Iterator<Item = String> + '
         tokens.push(current);
     }
     tokens.into_iter()
+}
+
+fn merge_sorted_bounded(
+    targets: &mut Vec<u32>,
+    scratch: &mut Vec<u32>,
+    incoming: &[u32],
+    cap: usize,
+) {
+    if incoming.is_empty() || cap == 0 || targets.len() == cap && targets.last() <= incoming.first()
+    {
+        return;
+    }
+    scratch.clear();
+    let mut left = 0usize;
+    let mut right = 0usize;
+    while scratch.len() < cap && (left < targets.len() || right < incoming.len()) {
+        let next = if right >= incoming.len()
+            || (left < targets.len() && targets[left] <= incoming[right])
+        {
+            let value = targets[left];
+            left += 1;
+            value
+        } else {
+            let value = incoming[right];
+            right += 1;
+            value
+        };
+        if scratch.last().copied() != Some(next) {
+            scratch.push(next);
+        }
+    }
+    std::mem::swap(targets, scratch);
 }
 
 fn validate_offset_values<I>(

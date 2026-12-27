@@ -611,6 +611,74 @@ fn index_tools_keep_warm_cache_and_reload_after_rebuilds() {
 }
 
 #[test]
+fn warm_impact_reports_generation_revision_and_stale_after_source_edit() {
+    let dir = TestDir::new();
+    let source =
+        "pub fn helper() -> i32 {\n    1\n}\n\npub fn caller() -> i32 {\n    helper()\n}\n";
+    dir.write("src/lib.rs", source);
+    for args in [
+        vec!["init", "--quiet"],
+        vec!["add", "--", "src/lib.rs"],
+        vec![
+            "-c",
+            "user.name=Ripseek",
+            "-c",
+            "user.email=ripseek@example.invalid",
+            "commit",
+            "--quiet",
+            "-m",
+            "baseline",
+        ],
+    ] {
+        let output = Command::new("git")
+            .current_dir(dir.path())
+            .args(&args)
+            .output()
+            .expect("run git fixture command");
+        assert!(
+            output.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    let mut client = McpClient::spawn_default(dir.path());
+    client.handshake();
+
+    let built = client.call_tool("index", json!({}));
+    assert_tool_ok(&built, "index build");
+    let first = client.call_tool("impact", json!({"symbol": "helper", "json": true}));
+    let text = assert_tool_ok(&first, "warm impact");
+    let record: Value = serde_json::from_str(text.trim()).expect("impact JSON");
+    assert_eq!(record["freshness"], "fresh", "{record}");
+    let generation = record["generation"]
+        .as_str()
+        .expect("index generation")
+        .to_owned();
+    assert_eq!(generation.len(), 64);
+    let revision = record["source_revision"]
+        .as_str()
+        .expect("source revision")
+        .to_owned();
+    assert_eq!(revision.len(), 40);
+
+    // Edit source externally without touching the archive. The warm mapping is
+    // still reused, annotated stale with the same generation and HEAD revision.
+    dir.write(
+        "src/lib.rs",
+        &format!("{source}\npub fn later() -> i32 {{\n    helper()\n}}\n"),
+    );
+    let stale = client.call_tool("impact", json!({"symbol": "helper", "json": true}));
+    let text = assert_tool_ok(&stale, "warm stale impact");
+    let record: Value = serde_json::from_str(text.trim()).expect("stale impact JSON");
+    assert_eq!(record["freshness"], "stale", "{record}");
+    assert_eq!(record["generation"], generation);
+    assert_eq!(record["source_revision"], revision);
+
+    let stderr = client.close();
+    assert!(stderr.is_empty(), "MCP server wrote stderr: {stderr}");
+}
+
+#[test]
 fn corrupt_index_is_a_tool_error_until_rebuilt() {
     let dir = TestDir::new();
     dir.write("src/lib.rs", "pub fn helper() -> i32 {\n    1\n}\n");

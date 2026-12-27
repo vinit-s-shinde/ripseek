@@ -25,8 +25,9 @@ pub use build::{
     MAX_INDEX_FILE_BYTES,
 };
 pub use impact::{
-    analyze_impact_id, analyze_impact_named, DiffusionStats, ImpactContract, ImpactCounts,
-    ImpactNode, ImpactOptions, ImpactReport, ImpactTarget, LinkedTest, LinkedTestSymbol,
+    analyze_impact_id, analyze_impact_named, DiffusionStats, GraphFreshness, ImpactContract,
+    ImpactCounts, ImpactGraphInfo, ImpactNode, ImpactOptions, ImpactReport, ImpactTarget,
+    LinkedTest, LinkedTestSymbol,
 };
 pub use schema::{
     FileEntry, ImportEntry, Index, SymbolEntry, SCHEMA_VERSION, SUPPORTED_SYMBOL_KINDS,

@@ -36,9 +36,18 @@ fn preload_indexed_symbols(
     if search_roots.is_empty() {
         return cache;
     }
+    let mut seen = HashSet::new();
+    let canonical_hits: Vec<PathBuf> = reuse::unique_hit_paths(hits)
+        .into_iter()
+        .filter_map(|path| fs::canonicalize(path).ok())
+        .filter(|path| seen.insert(path.clone()))
+        .collect();
+    if canonical_hits.is_empty() {
+        return cache;
+    }
     let mut indexes = Vec::new();
     for root in search_roots {
-        let Some(index) = FreshIndex::open(root, provider) else {
+        let Some(index) = FreshIndex::open_for_paths(root, &canonical_hits, provider) else {
             continue;
         };
         let duplicate = indexes.iter().any(|existing: &FreshIndex| {

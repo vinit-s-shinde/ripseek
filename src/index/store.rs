@@ -17,12 +17,13 @@ use crate::tools::hash;
 use memmap2::MmapOptions;
 use rkyv::rancor::Error as RkyvError;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Directory that stores local ripseek state.
@@ -355,6 +356,72 @@ pub(crate) fn index_meta_path(index_path: &Path) -> PathBuf {
 /// Load the per-file metadata sidecar when it is bound to `mapped`.
 pub(crate) fn load_index_meta(index_path: &Path, mapped: &MappedIndex) -> Option<IndexMeta> {
     load_index_meta_detailed(index_path, mapped).ok()
+}
+
+/// Result of loading a metadata sidecar through the per-generation cache.
+pub(crate) struct CachedIndexMeta {
+    pub meta: Arc<IndexMeta>,
+    /// True when this call decoded the sidecar instead of using a cached copy.
+    #[cfg(test)]
+    pub sidecar_load: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct MetaCacheKey {
+    index_path: PathBuf,
+    digest: [u8; 32],
+    sidecar_len: u64,
+    sidecar_mtime_ns: Option<u64>,
+}
+
+const META_CACHE_LIMIT: usize = 64;
+
+fn meta_cache() -> &'static Mutex<HashMap<MetaCacheKey, Arc<IndexMeta>>> {
+    static CACHE: OnceLock<Mutex<HashMap<MetaCacheKey, Arc<IndexMeta>>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Load the metadata sidecar bound to `mapped`, caching decoded metadata by
+/// index path, archive digest, and sidecar file stamp.
+pub(crate) fn load_index_meta_cached(
+    index_path: &Path,
+    mapped: &MappedIndex,
+) -> Option<CachedIndexMeta> {
+    let meta_path = index_meta_path(index_path);
+    let metadata = fs::metadata(&meta_path).ok()?;
+    if !metadata.is_file() {
+        return None;
+    }
+    let key = MetaCacheKey {
+        index_path: fs::canonicalize(index_path).unwrap_or_else(|_| index_path.to_path_buf()),
+        digest: *mapped.digest(),
+        sidecar_len: metadata.len(),
+        sidecar_mtime_ns: metadata.modified().ok().and_then(system_time_nanos),
+    };
+    if let Some(meta) = meta_cache()
+        .lock()
+        .ok()
+        .and_then(|cache| cache.get(&key).cloned())
+    {
+        return Some(CachedIndexMeta {
+            meta,
+            #[cfg(test)]
+            sidecar_load: false,
+        });
+    }
+
+    let meta = Arc::new(load_index_meta_detailed(index_path, mapped).ok()?);
+    if let Ok(mut cache) = meta_cache().lock() {
+        if cache.len() >= META_CACHE_LIMIT {
+            cache.clear();
+        }
+        cache.insert(key, Arc::clone(&meta));
+    }
+    Some(CachedIndexMeta {
+        meta,
+        #[cfg(test)]
+        sidecar_load: true,
+    })
 }
 
 pub(crate) fn load_index_meta_detailed(

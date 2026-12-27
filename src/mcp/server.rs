@@ -830,16 +830,28 @@ fn impact_impl(
 ) -> Result<String, Failure> {
     let options = impact_options(workspace, &params)?;
     let mapped = cache.get_detailed()?;
-    render_impact(&mapped, &params.symbol, options, params.json)
+    render_impact(
+        workspace.root(),
+        &mapped,
+        &params.symbol,
+        options,
+        params.json,
+    )
 }
 
 fn impact_with_mapped(
     workspace: &Workspace,
-    mapped: &MappedIndex,
+    mapped: &Arc<MappedIndex>,
     params: ImpactParams,
 ) -> Result<String, Failure> {
     let options = impact_options(workspace, &params)?;
-    render_impact(mapped, &params.symbol, options, params.json)
+    render_impact(
+        workspace.root(),
+        mapped,
+        &params.symbol,
+        options,
+        params.json,
+    )
 }
 
 fn impact_options(workspace: &Workspace, params: &ImpactParams) -> Result<ImpactOptions, Failure> {
@@ -857,14 +869,16 @@ fn impact_options(workspace: &Workspace, params: &ImpactParams) -> Result<Impact
 }
 
 fn render_impact(
-    mapped: &MappedIndex,
+    root: &Path,
+    mapped: &Arc<MappedIndex>,
     symbol: &str,
     options: ImpactOptions,
     json: bool,
 ) -> Result<String, Failure> {
     let archived = mapped.archived_validated();
     let target = index::graph::resolve_symbol_detailed(archived, symbol, options.file.as_deref())?;
-    let report = impact::analyze_impact_id(archived, target, &options)?;
+    let mut report = impact::analyze_impact_id(archived, target, &options)?;
+    report.graph = impact::graph_info(root, mapped);
     Ok(impact::render_report(&report, json))
 }
 
