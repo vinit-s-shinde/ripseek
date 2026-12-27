@@ -79,6 +79,7 @@ Ripgrep remains the benchmark for general-purpose search and is an excellent too
 - `-l` answers *which files contain this symbol?* in one path per file.
 - `-c` answers *how many hits per file?* without dumping every matching line.
 - `--json` emits one self-contained record per line, ready for a tool call or a pipe.
+- Concurrent reads using the same session ID serialize updates. CLI `--delta` uses the persistent `default` session. MCP `delta: true` keeps history in memory for that connection. Supply a session ID to share history across clients or restarts.
 - `read --session <ID>` / `--delta` replaces unchanged file content (or already-covered line ranges) with a compact `unchanged @<short-hash>` stub.
 - `read --skip` / `--limit`, `--lines START-END` (or `START..END`), and inline `file:START-END` read exact line windows without shell slicing, with line numbers and total line count metadata.
 - `memory` attaches only the scoped facts whose globs match the files touched by `read` or `edit`.
