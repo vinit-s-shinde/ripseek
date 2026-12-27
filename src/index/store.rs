@@ -431,24 +431,40 @@ fn parse_header(bytes: &[u8]) -> Result<IndexHeader, StoreError> {
     })
 }
 
-/// Serialize a validated [`Index`] into the complete on-disk byte format.
-pub fn encode_index(index: &Index) -> Result<Vec<u8>, StoreError> {
+struct EncodedIndex {
+    header: [u8; HEADER_LEN],
+    payload: rkyv::util::AlignedVec,
+    digest: [u8; 32],
+}
+
+fn encode_parts(index: &Index) -> Result<EncodedIndex, StoreError> {
     index.validate().map_err(StoreError::InvalidPayload)?;
     let payload = rkyv::to_bytes::<RkyvError>(index)
         .map_err(|err| StoreError::InvalidPayload(format!("failed to serialize index: {err}")))?;
-    let payload = payload.as_slice();
     let payload_len = u64::try_from(payload.len())
         .map_err(|_| StoreError::InvalidPayload("payload is too large".to_string()))?;
-    let digest = sha256(payload);
+    let digest = sha256(&payload);
 
+    let mut header = [0; HEADER_LEN];
+    header[..8].copy_from_slice(&MAGIC);
+    header[8..12].copy_from_slice(&SCHEMA_VERSION.to_le_bytes());
+    header[16..24].copy_from_slice(&payload_len.to_le_bytes());
+    header[32..64].copy_from_slice(&digest);
+    Ok(EncodedIndex {
+        header,
+        payload,
+        digest,
+    })
+}
+
+/// Serialize a validated [`Index`] into the complete on-disk byte format.
+pub fn encode_index(index: &Index) -> Result<Vec<u8>, StoreError> {
+    let EncodedIndex {
+        header, payload, ..
+    } = encode_parts(index)?;
     let mut bytes = Vec::with_capacity(HEADER_LEN + payload.len());
-    bytes.extend_from_slice(&MAGIC);
-    bytes.extend_from_slice(&SCHEMA_VERSION.to_le_bytes());
-    bytes.extend_from_slice(&0u32.to_le_bytes());
-    bytes.extend_from_slice(&payload_len.to_le_bytes());
-    bytes.extend_from_slice(&0u64.to_le_bytes());
-    bytes.extend_from_slice(&digest);
-    bytes.extend_from_slice(payload);
+    bytes.extend_from_slice(&header);
+    bytes.extend_from_slice(&payload);
     Ok(bytes)
 }
 
@@ -466,9 +482,12 @@ pub(crate) fn save_index_with_digest(
     root: &Path,
     index: &Index,
 ) -> Result<(u64, [u8; 32]), StoreError> {
-    let bytes = encode_index(index)?;
-    let mut digest = [0u8; 32];
-    digest.copy_from_slice(&bytes[32..64]);
+    let EncodedIndex {
+        header,
+        payload,
+        digest,
+    } = encode_parts(index)?;
+    let size = HEADER_LEN as u64 + payload.len() as u64;
     let dir = root.join(STATE_DIR);
     fs::create_dir_all(&dir)
         .map_err(|err| StoreError::Io(format!("failed to create {}: {err}", dir.display())))?;
@@ -483,11 +502,13 @@ pub(crate) fn save_index_with_digest(
         match OpenOptions::new().write(true).create_new(true).open(&temp) {
             Ok(mut handle) => {
                 let result = (|| -> io::Result<()> {
-                    handle.write_all(&bytes)?;
+                    handle.write_all(&header)?;
+                    handle.write_all(&payload)?;
                     handle.flush()?;
                     handle.sync_all()?;
                     Ok(())
                 })();
+                drop(handle);
                 if let Err(err) = result {
                     let _ = fs::remove_file(&temp);
                     return Err(StoreError::Io(format!(
@@ -495,7 +516,6 @@ pub(crate) fn save_index_with_digest(
                         target.display()
                     )));
                 }
-                drop(handle);
                 if let Err(err) = fs::rename(&temp, &target) {
                     let _ = fs::remove_file(&temp);
                     return Err(StoreError::Io(format!(
@@ -503,7 +523,7 @@ pub(crate) fn save_index_with_digest(
                         target.display()
                     )));
                 }
-                return Ok((bytes.len() as u64, digest));
+                return Ok((size, digest));
             }
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
                 last_error = Some(err);
@@ -592,6 +612,7 @@ mod tests {
         let size = save_index(&root, &index).unwrap();
         let path = index_path(&root);
         assert_eq!(fs::metadata(&path).unwrap().len(), size);
+        assert_eq!(fs::read(&path).unwrap(), encode_index(&index).unwrap());
 
         let mapped = load_index(&path).unwrap();
         assert_eq!(mapped.schema_version(), SCHEMA_VERSION);
@@ -620,6 +641,22 @@ mod tests {
         assert_eq!(entries[0], INDEX_FILE);
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn removes_staged_file_when_publish_fails() {
+        let root = temp_root();
+        let target = index_path(&root);
+        fs::create_dir_all(&target).unwrap();
+        let sentinel = target.join("keep");
+        fs::write(&sentinel, b"existing contents").unwrap();
+
+        let error = save_index(&root, &sample_index()).unwrap_err();
+        assert!(matches!(error, StoreError::Io(message) if message.contains("failed to replace")));
+        assert_eq!(fs::read(&sentinel).unwrap(), b"existing contents");
+        assert_eq!(fs::read_dir(root.join(STATE_DIR)).unwrap().count(), 1);
+
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
