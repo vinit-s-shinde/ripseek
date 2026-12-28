@@ -31,7 +31,6 @@ Conventional Commits.
 - Add Go, C, Bash, Ruby, and PHP as built-in tree-sitter languages, bringing built-in coverage to ten language families and eleven grammar variants.
 - Add `ripseek update` for standalone binaries with `--check`/`--force`, archive size and SHA-256 checks, target validation, staged replacement/recovery, and no downgrades.
 - Add repository LOC reports and snapshots with `index --loc`, `-c PATTERN --loc`, `--loc-cached`, `--loc-refresh`, `.ripseek/loc-v1.json`, and `loc`/`loc_cached`/`loc_refresh` parameters on the MCP `index` tool.
-- Add weekly AI issue scout and advisory PR review workflows that use the warm ripseek MCP server through a restricted five-tool bridge with Gemini Helium.
 
 ### Fixes and performance
 
@@ -41,7 +40,7 @@ Conventional Commits.
 
 ### Documentation and maintenance
 
-- Document optional grammar packs, offline trusted catalogs, self-update recovery, LOC snapshots, and AI automation setup.
+- Document optional grammar packs, offline trusted catalogs, self-update recovery, and LOC snapshots.
 - Refresh README MCP documentation and update release automation scripts and tests for validation, packaging, site links, and release prep.
 
 ## v1.2.2
