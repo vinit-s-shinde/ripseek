@@ -174,7 +174,7 @@ fn map_text_with_provider_diagnostics(
             .map(MapEntry::Disk)
             .collect(),
     };
-    if let Some(diag) = diagnostics.as_deref_mut() {
+    if let Some(diag) = diagnostics {
         let mut indexable_disk_parses = 0usize;
         for entry in &entries {
             match entry {

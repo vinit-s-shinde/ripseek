@@ -484,8 +484,16 @@ fn per_tool_timings_trace_fresh_index_reuse_without_changing_stdout() {
         ),
         (&["map", "."], &["map", ".", "--timings"], "map"),
         (
-            &["-a", "-F", "--shape", "--sort", "needle", "."],
-            &["-a", "-F", "--shape", "--sort", "--timings", "needle", "."],
+            &["-a", "-F", "--shape", "--sort", "needle", "src"],
+            &[
+                "-a",
+                "-F",
+                "--shape",
+                "--sort",
+                "--timings",
+                "needle",
+                "src",
+            ],
             "search_shape",
         ),
     ];

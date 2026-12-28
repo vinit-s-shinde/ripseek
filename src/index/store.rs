@@ -387,6 +387,7 @@ pub(crate) fn index_meta_path(index_path: &Path) -> PathBuf {
 }
 
 /// Load the per-file metadata sidecar when it is bound to `mapped`.
+#[cfg(test)]
 pub(crate) fn load_index_meta(index_path: &Path, mapped: &MappedIndex) -> Option<IndexMeta> {
     load_index_meta_detailed(index_path, mapped).ok()
 }
@@ -433,6 +434,7 @@ fn prepare_sidecars(
 }
 
 /// Best-effort write of index stamp and per-file metadata sidecars.
+#[cfg(test)]
 pub(crate) fn save_index_sidecars(
     root: &Path,
     digest: &[u8; 32],

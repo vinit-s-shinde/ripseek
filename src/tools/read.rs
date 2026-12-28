@@ -695,8 +695,8 @@ mod tests {
         }
         assert_eq!(cache.entries.len(), 1, "aliases share one canonical entry");
 
-        fs::write(&path, "one\nxxx\n").unwrap();
-        let file = fs::OpenOptions::new().write(true).open(&path).unwrap();
+        let mut file = fs::OpenOptions::new().write(true).open(&path).unwrap();
+        std::io::Write::write_all(&mut file, b"one\nxxx\n").unwrap();
         let shifted = SystemTime::now() + std::time::Duration::from_secs(10);
         file.set_modified(shifted).unwrap();
         drop(file);

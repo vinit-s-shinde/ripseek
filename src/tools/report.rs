@@ -201,7 +201,7 @@ fn parse_timings_json(value: &serde_json::Value) -> Option<ReportTimings> {
 
 fn json_timing_number(value: &serde_json::Value) -> Option<f64> {
     if let Some(number) = value.as_f64() {
-        if number.is_finite() && number >= 0.0 && number <= MAX_TIMING_VALUE {
+        if number.is_finite() && (0.0..=MAX_TIMING_VALUE).contains(&number) {
             return Some(number);
         }
     }

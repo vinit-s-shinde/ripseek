@@ -302,6 +302,7 @@ fn matching_file_meta<'a>(
         .then_some(entry)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn unchanged_summary(
     mapped: &MappedIndex,
     meta: &IndexMeta,
@@ -690,7 +691,7 @@ pub(crate) fn build_index_detailed(
             hash: hash_reuses,
         },
         fallback_reason,
-        stages: include_timings.then(|| BuildStages {
+        stages: include_timings.then_some(BuildStages {
             discover_ms,
             load_existing_ms,
             read_extract_ms,

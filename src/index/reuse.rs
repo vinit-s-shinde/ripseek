@@ -593,13 +593,6 @@ pub(crate) struct LoadedIndex {
 }
 
 impl LoadedIndex {
-    /// Discover and load the index covering the directory `scope`, preferring a
-    /// warm provider. Returns `None` when no usable index or metadata sidecar
-    /// exists for the scope.
-    pub(crate) fn open(scope: &Path, provider: Option<&dyn WarmIndexProvider>) -> Option<Self> {
-        Self::open_detailed(scope, provider).0
-    }
-
     pub(crate) fn open_detailed(
         scope: &Path,
         provider: Option<&dyn WarmIndexProvider>,

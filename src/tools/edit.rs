@@ -622,7 +622,7 @@ fn apply_edits_with_diagnostics(
     no_hooks: bool,
     rollback_on_hook_fail: bool,
     provider: Option<&dyn WarmIndexProvider>,
-    mut diagnostics: Option<&mut ReuseDiagnostics>,
+    diagnostics: Option<&mut ReuseDiagnostics>,
 ) -> Result<EditOutcome, String> {
     let raw_edits = parse_edits(payload)?;
     if raw_edits.is_empty() {
@@ -671,7 +671,7 @@ fn apply_edits_with_diagnostics(
     // Validate the index before any writes so its freshness checks still see
     // the original files on disk.
     let (fresh_index, open_diag) = FreshIndex::open_detailed(root, provider);
-    if let Some(diag) = diagnostics.as_deref_mut() {
+    if let Some(diag) = diagnostics {
         diag.apply_open(&open_diag);
         if fresh_index.is_some() {
             diag.counters.indexed_files += applied_files.iter().filter(|file| file.changed).count();

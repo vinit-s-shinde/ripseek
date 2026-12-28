@@ -18,6 +18,7 @@ pub fn shape_hits(hits: Vec<SearchHit>) -> Vec<SearchHit> {
 
 /// Annotate hits, reusing fresh `.ripseek/index.bin` symbol ranges for files
 /// covered by the search roots and falling back to disk parsing otherwise.
+#[cfg(test)]
 pub(crate) fn shape_hits_with_index(
     hits: Vec<SearchHit>,
     search_roots: &[PathBuf],
@@ -221,7 +222,7 @@ fn shape_hits_internal(
         }
     }
 
-    if let Some(diag) = diagnostics.as_deref_mut() {
+    if let Some(diag) = diagnostics {
         if diag.index_used && diag.counters.disk_parses > 0 {
             diag.fail("file_not_indexed");
         }
