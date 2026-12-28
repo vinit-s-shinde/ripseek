@@ -541,6 +541,8 @@ pub struct ReportParams {
     pub error: Option<String>,
     /// Extra context or reproduction notes (truncated and redacted).
     pub notes: Option<String>,
+    /// Allowlisted timing metadata: inline JSON, key=value pairs, or @FILE.
+    pub timings: Option<serde_json::Value>,
     /// Emit the report draft as a single JSON record.
     #[serde(default)]
     pub json: bool,

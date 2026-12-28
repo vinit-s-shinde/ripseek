@@ -16,7 +16,7 @@ pub use tools::{edit, err, git, hash, hooks, memory, read, report, setup, test, 
 
 pub use cli::{Cli, Commands};
 pub use search::searcher::{
-    SearchConfig, SearchContext, SearchHit, SearchMode, SearchStats, StatsSnapshot,
+    HitPath, SearchConfig, SearchContext, SearchHit, SearchMode, SearchStats, StatsSnapshot,
 };
 
 use crate::recovery::{Failure, Recovery};
@@ -136,6 +136,7 @@ pub struct SearchRequest {
     pub shape: bool,
     pub dedup: bool,
     pub stats: bool,
+    pub timings: bool,
 }
 
 impl SearchRequest {
@@ -179,6 +180,7 @@ impl SearchRequest {
             shape: cli.shape,
             dedup: cli.dedup,
             stats: cli.stats,
+            timings: cli.timings,
         }
     }
 }
@@ -221,6 +223,7 @@ pub(crate) fn search_text_with_provider(
 struct SearchCompletion {
     stats: Option<String>,
     no_match: Option<serde_json::Value>,
+    reuse: Option<crate::index::reuse::ReuseDiagnostics>,
 }
 
 fn search_with_writer(
@@ -431,6 +434,8 @@ fn search_with_writer(
     if request.dedup {
         hits = dedup::dedup_hits(hits);
     }
+    let mut reuse_diagnostics = (request.timings && request.shape)
+        .then(|| crate::index::reuse::ReuseDiagnostics::new("search_shape"));
     if request.shape {
         for root in &roots {
             crate::lang::require(root)?;
@@ -443,7 +448,15 @@ fn search_with_writer(
                 crate::lang::require(hit.path())?;
             }
         }
-        hits = shape::shape_hits_with_index(hits, &roots, provider);
+        hits = shape::shape_hits_with_index_detailed(
+            hits,
+            &roots,
+            provider,
+            reuse_diagnostics.as_mut(),
+        );
+    }
+    if let Some(diagnostics) = reuse_diagnostics.as_mut() {
+        diagnostics.finish();
     }
 
     for hit in hits {
@@ -495,6 +508,7 @@ fn search_with_writer(
             )
         }),
         no_match,
+        reuse: reuse_diagnostics,
     })
 }
 
@@ -562,6 +576,9 @@ fn run_search(cli: &Cli) -> Result<(), String> {
         })?;
     if let Some(stats) = completed.stats {
         eprint!("{stats}");
+    }
+    if let Some(diagnostics) = completed.reuse {
+        eprintln!("{}", diagnostics.to_json_line());
     }
     Ok(())
 }

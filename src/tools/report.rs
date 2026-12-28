@@ -4,8 +4,10 @@
 
 use crate::cli::ReportArgs;
 use regex::Regex;
+use std::collections::BTreeMap;
 use std::env;
-use std::io::{self, Write};
+use std::fs;
+use std::io::{self, Read, Write};
 use std::sync::OnceLock;
 
 /// Base URL for prefilled GitHub issues.
@@ -18,8 +20,235 @@ const MAX_COMMAND_CHARS: usize = 500;
 const MAX_ERROR_CHARS: usize = 4000;
 const MAX_NOTES_CHARS: usize = 2000;
 const MAX_TITLE_CHARS: usize = 80;
+const MAX_TIMINGS_BYTES: usize = 64 * 1024;
+const MAX_TIMING_VALUE: f64 = 1_000_000_000_000.0;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Fixed allowlist of timing stage names accepted in report metadata.
+const TIMING_STAGE_NAMES: &[&str] = &[
+    "open_ms",
+    "work_ms",
+    "total_ms",
+    "discover_ms",
+    "load_existing_ms",
+    "read_extract_ms",
+    "graph_ms",
+    "save_index_ms",
+    "save_sidecars_ms",
+    "archive_load_ms",
+    "metadata_load_ms",
+    "walk_ms",
+    "validation_ms",
+    "search_ms",
+    "render_ms",
+    "index_ms",
+    "parse_ms",
+    "diff_ms",
+    "read_ms",
+];
+
+/// Fixed allowlist of counter names accepted in report metadata.
+const TIMING_COUNTER_NAMES: &[&str] = &[
+    "indexed_files",
+    "indexed_symbols",
+    "disk_files",
+    "disk_parses",
+    "fallbacks",
+    "files_indexed",
+    "files_reused",
+    "files_removed",
+    "files_total",
+    "files_added",
+    "files_modified",
+    "skipped_files",
+    "symbols",
+    "imports",
+    "edges",
+    "raw_calls",
+    "cache_metadata_reuses",
+    "cache_hash_reuses",
+    "metadata_reuses",
+    "hash_reuses",
+];
+
+#[derive(Debug, Clone, PartialEq)]
+struct ReportTimings {
+    stages: BTreeMap<String, f64>,
+    counters: BTreeMap<String, f64>,
+}
+
+impl ReportTimings {
+    fn is_empty(&self) -> bool {
+        self.stages.is_empty() && self.counters.is_empty()
+    }
+
+    fn insert(&mut self, name: &str, value: f64) -> bool {
+        if !value.is_finite() || value < 0.0 || value > MAX_TIMING_VALUE {
+            return false;
+        }
+        if TIMING_STAGE_NAMES.contains(&name) {
+            self.stages.insert(name.to_string(), value);
+            true
+        } else if TIMING_COUNTER_NAMES.contains(&name) {
+            self.counters.insert(name.to_string(), value);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn to_json(&self) -> serde_json::Value {
+        let stages = self
+            .stages
+            .iter()
+            .filter_map(|(name, value)| {
+                serde_json::Number::from_f64(*value).map(|number| (name.clone(), number.into()))
+            })
+            .collect::<serde_json::Map<String, serde_json::Value>>();
+        let counters = self
+            .counters
+            .iter()
+            .filter_map(|(name, value)| {
+                serde_json::Number::from_f64(*value).map(|number| (name.clone(), number.into()))
+            })
+            .collect::<serde_json::Map<String, serde_json::Value>>();
+        serde_json::json!({ "stages": stages, "counters": counters })
+    }
+}
+
+fn format_timing_number(value: f64) -> String {
+    if value.fract() == 0.0 && value.abs() < 1.0e15 {
+        format!("{}", value as i64)
+    } else {
+        format!("{value}")
+    }
+}
+
+fn parse_report_timings(raw: &str) -> Option<ReportTimings> {
+    let mut text = raw.trim().to_string();
+    if text.is_empty() {
+        return None;
+    }
+    if let Some(path) = text.strip_prefix('@') {
+        let path = path.trim();
+        if path.is_empty() {
+            return None;
+        }
+        let file = fs::File::open(path).ok()?;
+        let mut bytes = Vec::new();
+        file.take(MAX_TIMINGS_BYTES as u64)
+            .read_to_end(&mut bytes)
+            .ok()?;
+        text = String::from_utf8_lossy(&bytes).into_owned();
+    }
+    let text = text.trim();
+    if text.is_empty() {
+        return None;
+    }
+    let timings = if text.starts_with('{') || text.starts_with('[') {
+        let value: serde_json::Value = serde_json::from_str(text).ok()?;
+        parse_timings_json(&value)?
+    } else {
+        parse_timings_pairs(text)?
+    };
+    (!timings.is_empty()).then_some(timings)
+}
+
+fn parse_timings_json(value: &serde_json::Value) -> Option<ReportTimings> {
+    let object = value.as_object()?;
+    let mut timings = ReportTimings {
+        stages: BTreeMap::new(),
+        counters: BTreeMap::new(),
+    };
+    for (key, entry) in object {
+        match key.as_str() {
+            "stages" => {
+                if let Some(stages) = entry.as_object() {
+                    for (name, value) in stages {
+                        if let Some(number) = json_timing_number(value) {
+                            timings.insert(name, number);
+                        }
+                    }
+                }
+            }
+            "counters" => {
+                if let Some(counters) = entry.as_object() {
+                    for (name, value) in counters {
+                        if let Some(number) = json_timing_number(value) {
+                            timings.insert(name, number);
+                        }
+                    }
+                }
+            }
+            "timings" => {
+                if let Some(nested) = parse_timings_json(entry) {
+                    for (name, value) in nested.stages {
+                        timings.stages.insert(name, value);
+                    }
+                    for (name, value) in nested.counters {
+                        timings.counters.insert(name, value);
+                    }
+                }
+            }
+            name => {
+                if let Some(number) = json_timing_number(entry) {
+                    timings.insert(name, number);
+                }
+            }
+        }
+    }
+    Some(timings)
+}
+
+fn json_timing_number(value: &serde_json::Value) -> Option<f64> {
+    if let Some(number) = value.as_f64() {
+        if number.is_finite() && (0.0..=MAX_TIMING_VALUE).contains(&number) {
+            return Some(number);
+        }
+    }
+    None
+}
+
+fn parse_timings_pairs(text: &str) -> Option<ReportTimings> {
+    let mut timings = ReportTimings {
+        stages: BTreeMap::new(),
+        counters: BTreeMap::new(),
+    };
+    for token in text.split([' ', '\t', '\r', '\n', ',', ';', '|']) {
+        let token = token.trim();
+        if token.is_empty() {
+            continue;
+        }
+        let Some((raw_key, raw_value)) = token.split_once('=') else {
+            continue;
+        };
+        let key = raw_key.trim().to_ascii_lowercase();
+        let key = key
+            .strip_prefix("stages.")
+            .or_else(|| key.strip_prefix("timing."))
+            .unwrap_or(&key);
+        let key = key.strip_prefix("counters.").unwrap_or(key);
+        let value_text = raw_value.trim().trim_matches('"').trim_matches('\'').trim();
+        let value_text = value_text
+            .strip_suffix("ms")
+            .or_else(|| value_text.strip_suffix("MS"))
+            .unwrap_or(value_text)
+            .trim();
+        let Ok(value) = value_text.parse::<f64>() else {
+            continue;
+        };
+        if !value.is_finite() || value < 0.0 || value > MAX_TIMING_VALUE {
+            continue;
+        }
+        if TIMING_STAGE_NAMES.contains(&key) {
+            timings.stages.insert(key.to_string(), value);
+        } else if TIMING_COUNTER_NAMES.contains(&key) {
+            timings.counters.insert(key.to_string(), value);
+        }
+    }
+    Some(timings)
+}
+
+#[derive(Debug, Clone, PartialEq)]
 struct ReportDraft {
     title: String,
     body: String,
@@ -27,6 +256,7 @@ struct ReportDraft {
     version: &'static str,
     os: &'static str,
     arch: &'static str,
+    timings: Option<ReportTimings>,
 }
 
 /// Entry point for `ripseek report`.
@@ -71,12 +301,21 @@ fn build_draft(args: &ReportArgs) -> ReportDraft {
         .as_deref()
         .map(|raw| truncate_chars(&redact(raw.trim()), MAX_NOTES_CHARS))
         .unwrap_or_default();
+    let timings = args.timings.as_deref().and_then(parse_report_timings);
 
     let version = env!("CARGO_PKG_VERSION");
     let os = env::consts::OS;
     let arch = env::consts::ARCH;
     let title = build_title(version, &error, &command);
-    let body = build_body(version, os, arch, &command, &error, &notes);
+    let body = build_body(
+        version,
+        os,
+        arch,
+        &command,
+        &error,
+        &notes,
+        timings.as_ref(),
+    );
     let url = format!(
         "{ISSUE_URL_BASE}?title={}&body={}",
         percent_encode(&title),
@@ -90,6 +329,7 @@ fn build_draft(args: &ReportArgs) -> ReportDraft {
         version,
         os,
         arch,
+        timings,
     }
 }
 
@@ -120,6 +360,7 @@ fn build_body(
     command: &str,
     error: &str,
     notes: &str,
+    timings: Option<&ReportTimings>,
 ) -> String {
     let mut body = String::new();
     body.push_str(
@@ -152,6 +393,25 @@ fn build_body(
         body.push('\n');
     }
 
+    if let Some(timings) = timings.filter(|timings| !timings.is_empty()) {
+        body.push_str("\n## Timing metadata\n\n");
+        if !timings.stages.is_empty() {
+            body.push_str("### Stages\n\n");
+            for (name, value) in &timings.stages {
+                body.push_str(&format!("- {name}: {} ms\n", format_timing_number(*value)));
+            }
+        }
+        if !timings.counters.is_empty() {
+            if !timings.stages.is_empty() {
+                body.push('\n');
+            }
+            body.push_str("### Counters\n\n");
+            for (name, value) in &timings.counters {
+                body.push_str(&format!("- {name}: {}\n", format_timing_number(*value)));
+            }
+        }
+    }
+
     body.push_str(
         "\n## Safety checklist\n\n\
 - [ ] This is a real bug (panic, broken JSON contract, wrong AST result/edit, or severe slowdown).\n\
@@ -181,7 +441,7 @@ fn render_markdown(draft: &ReportDraft) -> String {
 }
 
 fn render_json(draft: &ReportDraft) -> String {
-    serde_json::json!({
+    let mut record = serde_json::json!({
         "type": "report",
         "title": draft.title,
         "body": draft.body,
@@ -189,8 +449,11 @@ fn render_json(draft: &ReportDraft) -> String {
         "version": draft.version,
         "os": draft.os,
         "arch": draft.arch,
-    })
-    .to_string()
+    });
+    if let Some(timings) = draft.timings.as_ref().filter(|timings| !timings.is_empty()) {
+        record["timings"] = timings.to_json();
+    }
+    record.to_string()
 }
 
 /// Redact tokens, credentials, private keys, and home directory paths.
@@ -430,6 +693,7 @@ mod tests {
                 "thread 'main' panicked at C:\\Users\\alice\\app.rs: {github}"
             )),
             notes: Some("timing: 1200 ms; OS: windows".to_string()),
+            timings: None,
             json: false,
         };
         let draft = build_draft(&args);
@@ -457,6 +721,7 @@ mod tests {
             command: Some("ripseek --json needle .".to_string()),
             error: Some("broken JSON output".to_string()),
             notes: None,
+            timings: None,
             json: true,
         };
         let draft = build_draft(&args);
@@ -478,6 +743,7 @@ mod tests {
             command: None,
             error: Some(long_error),
             notes: None,
+            timings: None,
             json: false,
         };
         let draft = build_draft(&args);

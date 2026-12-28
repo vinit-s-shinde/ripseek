@@ -2,8 +2,8 @@
 //! noisy test/mock/generated paths.
 
 use crate::ast::syntax::{enclosing_symbol, extract_symbols_with_parser, LanguageId, Symbol};
-use crate::index::reuse::{self, FreshIndex, WarmIndexProvider};
-use crate::search::searcher::{HitGroup, SearchHit};
+use crate::index::reuse::{self, FreshIndex, ReuseDiagnostics, WarmIndexProvider};
+use crate::search::searcher::{HitGroup, HitPath, SearchHit};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -13,32 +13,56 @@ const MAX_SHAPE_FILE_BYTES: u64 = 2 * 1024 * 1024;
 
 /// Annotate content matches with enclosing symbols and group noisy paths.
 pub fn shape_hits(hits: Vec<SearchHit>) -> Vec<SearchHit> {
-    shape_hits_internal(hits, BTreeMap::new())
+    shape_hits_internal(hits, BTreeMap::new(), None)
 }
 
 /// Annotate hits, reusing fresh `.ripseek/index.bin` symbol ranges for files
 /// covered by the search roots and falling back to disk parsing otherwise.
+#[cfg(test)]
 pub(crate) fn shape_hits_with_index(
     hits: Vec<SearchHit>,
     search_roots: &[PathBuf],
     provider: Option<&dyn WarmIndexProvider>,
 ) -> Vec<SearchHit> {
-    let mut cache = preload_indexed_symbols(&hits, search_roots, provider);
-    shape_hits_internal(hits, std::mem::take(&mut cache))
+    shape_hits_with_index_detailed(hits, search_roots, provider, None)
+}
+
+pub(crate) fn shape_hits_with_index_detailed(
+    hits: Vec<SearchHit>,
+    search_roots: &[PathBuf],
+    provider: Option<&dyn WarmIndexProvider>,
+    mut diagnostics: Option<&mut ReuseDiagnostics>,
+) -> Vec<SearchHit> {
+    let mut cache =
+        preload_indexed_symbols(&hits, search_roots, provider, diagnostics.as_deref_mut());
+    if let Some(diag) = diagnostics.as_deref_mut() {
+        diag.counters.indexed_files += cache.len();
+        diag.counters.indexed_symbols += cache
+            .values()
+            .filter_map(|symbols| symbols.as_ref())
+            .map(Vec::len)
+            .sum::<usize>();
+    }
+    shape_hits_internal(hits, std::mem::take(&mut cache), diagnostics)
 }
 
 fn preload_indexed_symbols(
     hits: &[SearchHit],
     search_roots: &[PathBuf],
     provider: Option<&dyn WarmIndexProvider>,
-) -> BTreeMap<PathBuf, Option<Vec<Symbol>>> {
+    mut diagnostics: Option<&mut ReuseDiagnostics>,
+) -> BTreeMap<HitPath, Option<Vec<Symbol>>> {
     let mut cache = BTreeMap::new();
     if search_roots.is_empty() {
         return cache;
     }
     let mut indexes = Vec::new();
     for root in search_roots {
-        let Some(index) = FreshIndex::open(root, provider) else {
+        let (index, open_diag) = FreshIndex::open_detailed(root, provider);
+        if let Some(diag) = diagnostics.as_deref_mut() {
+            diag.apply_open(&open_diag);
+        }
+        let Some(index) = index else {
             continue;
         };
         let duplicate = indexes.iter().any(|existing: &FreshIndex| {
@@ -54,7 +78,7 @@ fn preload_indexed_symbols(
         return cache;
     }
 
-    let mut path_targets: HashMap<PathBuf, (usize, u32)> = HashMap::new();
+    let mut path_targets: HashMap<HitPath, (usize, u32)> = HashMap::new();
     let mut wanted: Vec<HashSet<u32>> = (0..indexes.len()).map(|_| HashSet::new()).collect();
     for path in reuse::unique_hit_paths(hits) {
         let Ok(canonical) = fs::canonicalize(&path) else {
@@ -123,7 +147,8 @@ fn preload_indexed_symbols(
 
 fn shape_hits_internal(
     hits: Vec<SearchHit>,
-    mut cache: BTreeMap<PathBuf, Option<Vec<Symbol>>>,
+    mut cache: BTreeMap<HitPath, Option<Vec<Symbol>>>,
+    mut diagnostics: Option<&mut ReuseDiagnostics>,
 ) -> Vec<SearchHit> {
     let mut parser = Parser::new();
     let mut shaped = Vec::with_capacity(hits.len());
@@ -140,7 +165,8 @@ fn shape_hits_internal(
                 if is_context {
                     continue;
                 }
-                let symbol = enclosing_for(&mut cache, &mut parser, &path, line_num);
+                let symbol =
+                    enclosing_for(&mut cache, &mut parser, &path, line_num, &mut diagnostics);
                 let group = group_for_path(&path);
                 shaped.push(SearchHit::ShapedLine {
                     path,
@@ -164,7 +190,8 @@ fn shape_hits_internal(
                 group: _,
             } => {
                 let symbol = symbol.or_else(|| {
-                    enclosing_for(&mut cache, &mut parser, &path, line_num).map(Box::new)
+                    enclosing_for(&mut cache, &mut parser, &path, line_num, &mut diagnostics)
+                        .map(Box::new)
                 });
                 let group = group_for_path(&path);
                 shaped.push(SearchHit::ShapedLine {
@@ -192,6 +219,12 @@ fn shape_hits_internal(
                 ..
             } => noisy.push(hit),
             _ => production.push(hit),
+        }
+    }
+
+    if let Some(diag) = diagnostics {
+        if diag.index_used && diag.counters.disk_parses > 0 {
+            diag.fail("file_not_indexed");
         }
     }
 
@@ -226,14 +259,22 @@ fn group_for_path(path: &Path) -> HitGroup {
 }
 
 fn enclosing_for(
-    cache: &mut BTreeMap<PathBuf, Option<Vec<Symbol>>>,
+    cache: &mut BTreeMap<HitPath, Option<Vec<Symbol>>>,
     parser: &mut Parser,
-    path: &Path,
+    path: &HitPath,
     line: usize,
+    diagnostics: &mut Option<&mut ReuseDiagnostics>,
 ) -> Option<Symbol> {
     if !cache.contains_key(path) {
         let symbols = load_symbols(path, parser);
-        cache.insert(path.to_path_buf(), symbols);
+        if symbols.is_some() {
+            if let Some(diag) = diagnostics.as_deref_mut() {
+                diag.counters.disk_files += 1;
+                diag.counters.disk_parses += 1;
+                diag.counters.fallbacks += 1;
+            }
+        }
+        cache.insert(path.clone(), symbols);
     }
     cache
         .get(path)
@@ -439,14 +480,14 @@ mod tests {
     fn groups_noisy_hits_after_source_hits() {
         let hits = vec![
             SearchHit::Line {
-                path: PathBuf::from("src/app.rs"),
+                path: HitPath::from("src/app.rs"),
                 line_num: 3,
                 text: "needle".into(),
                 match_offset: Some(0),
                 is_context: false,
             },
             SearchHit::Line {
-                path: PathBuf::from("tests/app_test.rs"),
+                path: HitPath::from("tests/app_test.rs"),
                 line_num: 7,
                 text: "needle".into(),
                 match_offset: Some(0),
@@ -499,14 +540,14 @@ mod tests {
 
         let hits = vec![
             SearchHit::Line {
-                path: rust_path.clone(),
+                path: HitPath::from(rust_path),
                 line_num: 2,
                 text: "    let needle = 1;".into(),
                 match_offset: Some(8),
                 is_context: false,
             },
             SearchHit::Line {
-                path: text_path.clone(),
+                path: HitPath::from(text_path),
                 line_num: 1,
                 text: "needle".into(),
                 match_offset: Some(0),
