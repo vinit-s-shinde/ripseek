@@ -7,11 +7,12 @@
 //! * `callee_offsets` / `callee_targets`: forward (`callees`) adjacency.
 //! * `caller_offsets` / `caller_sources`: reverse (`callers`) adjacency.
 
+use super::references::{Context, Edge, Kind, Reference, Resolution};
 use rkyv::{Archive, Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
 /// Current on-disk schema version (stored in the binary header).
-pub const SCHEMA_VERSION: u32 = 2;
+pub const SCHEMA_VERSION: u32 = 4;
 
 /// Cross-file names defined more often than this are treated as ambiguous
 /// generic names (`get`, `new`, `run`, ...) and only linked to files that the
@@ -89,6 +90,10 @@ pub struct ImportEntry {
 pub struct Index {
     pub files: Vec<FileEntry>,
     pub symbols: Vec<SymbolEntry>,
+    /// Lexical identity and source references, indexed by symbol ID.
+    pub contexts: Vec<Context>,
+    /// One representative call site per forward CSR edge.
+    pub evidence: Vec<Edge>,
     /// Symbol IDs sorted by name, then by ID; names stay in the symbol table.
     pub symbol_ids_by_name: Vec<u32>,
     pub imports: Vec<ImportEntry>,
@@ -118,6 +123,8 @@ impl Index {
         Self {
             files,
             symbols,
+            contexts: Vec::new(),
+            evidence: Vec::new(),
             symbol_ids_by_name: Vec::new(),
             imports,
             raw_call_offsets,
@@ -166,11 +173,8 @@ impl Index {
 
     /// Rebuild the name postings and resolve raw calls into both CSR directions.
     ///
-    /// Resolution is best-effort and deterministic: an identifier resolves to
-    /// same-file definitions when any exist. Otherwise names defined in at
-    /// most [`MAX_CROSS_FILE_FANOUT`] symbols resolve to every matching
-    /// definition, while high-fanout generic names (`get`, `new`, `run`, ...)
-    /// only link to candidate files referenced by the source file's imports.
+    /// Prefer unambiguous Rust paths and scoped imports. Only unqualified
+    /// references can fall back to the bounded name and import-stem heuristics.
     /// Per-source targets are capped at [`MAX_EDGES_PER_SOURCE`], sorted and
     /// deduplicated, and reverse adjacency preserves ascending source order.
     pub fn rebuild_edges(&mut self) -> Result<(), String> {
@@ -198,6 +202,58 @@ impl Index {
             }
         }
 
+        // Index::new also supports callers supplying raw names without source spans.
+        if self.contexts.is_empty() {
+            for (id, symbol) in self.symbols.iter().enumerate() {
+                let owner = self
+                    .files
+                    .get(symbol.file_id as usize)
+                    .ok_or("invalid file id")?
+                    .path
+                    .clone();
+                let references = self
+                    .raw_calls(id)
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|name| Reference {
+                        spelling: name.clone(),
+                        prefix_len: 0,
+                        lookup_suffix: String::new(),
+                        kind: Kind::Identifier,
+                        via: Resolution::Name,
+                        line: symbol.start_line,
+                        start_byte: u32::MAX,
+                    })
+                    .collect();
+                self.contexts.push(Context {
+                    qualified: format!("{owner}::{}", symbol.name),
+                    owner_len: owner.len() as u32,
+                    references,
+                });
+            }
+        }
+        if self.contexts.len() != symbol_count {
+            return Err("invalid context count".into());
+        }
+        let mut qualified: HashMap<(&str, &str), Vec<u32>> = HashMap::new();
+        let packages: Vec<_> = self
+            .files
+            .iter()
+            .map(|file| file.path.rsplit_once("/src/").map_or("", |(pkg, _)| pkg))
+            .collect();
+        for (id, context) in self.contexts.iter().enumerate() {
+            let symbol = &self.symbols[id];
+            let file = self
+                .files
+                .get(symbol.file_id as usize)
+                .ok_or("invalid file id")?;
+            if file.language == "rust" && symbol.kind != "impl" {
+                qualified
+                    .entry((packages[symbol.file_id as usize], &context.qualified))
+                    .or_default()
+                    .push(id as u32);
+            }
+        }
         let file_stems: Vec<Option<String>> = self
             .files
             .iter()
@@ -214,50 +270,104 @@ impl Index {
         let mut callee_offsets = Vec::with_capacity(symbol_count + 1);
         let mut callee_targets = Vec::new();
         callee_offsets.push(0u32);
-        let mut targets = Vec::new();
-
-        for source in 0..symbol_count {
-            let start = self.raw_call_offsets[source] as usize;
-            let end = self.raw_call_offsets[source + 1] as usize;
+        let mut evidence = Vec::new();
+        let mut lookup = String::new();
+        let mut targets: HashMap<u32, Edge> = HashMap::new();
+        for (source, context) in self.contexts.iter().enumerate() {
             let source_file = self.symbols[source].file_id;
+            let pkg = packages[source_file as usize];
+            let rust = self.files[source_file as usize].language == "rust";
             targets.clear();
-            for name in &self.raw_call_names[start..end] {
-                let Some(candidates) = by_name.get(name.as_str()) else {
-                    continue;
-                };
-                let mut has_same_file = false;
-                for &id in candidates {
-                    if self.symbols[id as usize].file_id == source_file {
-                        targets.push(id);
-                        has_same_file = true;
-                    }
-                }
-                if has_same_file {
-                    continue;
-                }
-                if candidates.len() <= MAX_CROSS_FILE_FANOUT {
-                    targets.extend_from_slice(candidates);
-                    continue;
-                }
-                let Some(import_tokens) = import_tokens_by_file.get(&source_file) else {
-                    continue;
-                };
-                for &id in candidates {
-                    let candidate_file = self.symbols[id as usize].file_id as usize;
-                    let Some(Some(stem)) = file_stems.get(candidate_file) else {
-                        continue;
+            for (slot, reference) in context.references.iter().enumerate() {
+                let mut record = |id, resolution| {
+                    let edge = Edge {
+                        reference: slot as u32,
+                        resolution,
                     };
-                    if import_tokens.contains(stem) {
-                        targets.push(id);
+                    targets
+                        .entry(id)
+                        .and_modify(|old| {
+                            if old.resolution.heuristic() && !resolution.heuristic() {
+                                *old = edge;
+                            }
+                        })
+                        .or_insert(edge);
+                };
+                lookup.clear();
+                lookup.push_str(
+                    context
+                        .qualified
+                        .get(..reference.prefix_len as usize)
+                        .ok_or("invalid reference prefix")?,
+                );
+                lookup.push_str(&reference.lookup_suffix);
+                if !lookup.is_empty() {
+                    if let Some(ids) = qualified.get(&(pkg, lookup.as_str())) {
+                        let mut matching = ids.iter().filter(|&&id| {
+                            reference
+                                .kind
+                                .accepts(&self.symbols[id as usize].kind, true)
+                        });
+                        if let (Some(&id), None) = (matching.next(), matching.next()) {
+                            record(id, reference.via);
+                            continue;
+                        }
+                    }
+                }
+                // A missing or ambiguous explicit path must not fall through
+                // to unrelated definitions with the same final identifier.
+                if !matches!(reference.via, Resolution::Local | Resolution::Name)
+                    || (reference.via == Resolution::Local && reference.kind == Kind::Identifier)
+                {
+                    continue;
+                }
+                let Some(candidates) = by_name.get(reference.spelling.as_str()) else {
+                    continue;
+                };
+                let eligible = |id: u32| {
+                    let target = &self.symbols[id as usize];
+                    !rust
+                        || (self.files[target.file_id as usize].language == "rust"
+                            && pkg == packages[target.file_id as usize]
+                            && target.kind != "impl"
+                            && reference.kind.accepts(&target.kind, false))
+                };
+                let mut same = false;
+                for &id in candidates {
+                    if self.symbols[id as usize].file_id == source_file && eligible(id) {
+                        record(id, Resolution::SameFile);
+                        same = true;
+                    }
+                }
+                if same {
+                    continue;
+                }
+                for &id in candidates {
+                    if !eligible(id) {
+                        continue;
+                    }
+                    if candidates.len() <= MAX_CROSS_FILE_FANOUT {
+                        record(id, Resolution::Name);
+                    } else if let Some(stem) =
+                        &file_stems[self.symbols[id as usize].file_id as usize]
+                    {
+                        if import_tokens_by_file
+                            .get(&source_file)
+                            .is_some_and(|tokens| tokens.contains(stem))
+                        {
+                            record(id, Resolution::ImportStem);
+                        }
                     }
                 }
             }
-            targets.sort_unstable();
-            targets.dedup();
-            if targets.len() > MAX_EDGES_PER_SOURCE {
-                targets.truncate(MAX_EDGES_PER_SOURCE);
+            let mut row: Vec<_> = targets.drain().collect();
+            row.sort_unstable_by_key(|(id, edge)| (edge.resolution.heuristic(), *id));
+            row.truncate(MAX_EDGES_PER_SOURCE);
+            row.sort_unstable_by_key(|(id, _)| *id);
+            for (target, edge) in row {
+                callee_targets.push(target);
+                evidence.push(edge);
             }
-            callee_targets.extend_from_slice(&targets);
             let edge_len = u32::try_from(callee_targets.len())
                 .map_err(|_| "index has too many edges".to_string())?;
             callee_offsets.push(edge_len);
@@ -296,6 +406,7 @@ impl Index {
         symbol_ids_by_name
             .sort_unstable_by_key(|&id| (self.symbols[id as usize].name.as_str(), id));
 
+        self.evidence = evidence;
         self.symbol_ids_by_name = symbol_ids_by_name;
         self.callee_offsets = callee_offsets;
         self.callee_targets = callee_targets;
@@ -422,7 +533,39 @@ impl Index {
                 ));
             }
         }
+        if self.contexts.len() != symbol_count || self.evidence.len() != self.callee_targets.len() {
+            return Err("invalid context or edge evidence count".into());
+        }
+        for (id, ctx) in self.contexts.iter().enumerate() {
+            let symbol = &self.symbols[id];
+            if !valid_prefix(&ctx.qualified, ctx.owner_len as usize, false)
+                || ctx.references.iter().any(|r| {
+                    r.spelling.is_empty()
+                        || !valid_prefix(&ctx.qualified, r.prefix_len as usize, true)
+                        || r.line < symbol.start_line
+                        || super::references::span(&r.spelling, r.line, r.start_byte)
+                            .is_none_or(|(end, _, _)| end > symbol.end_line)
+                })
+            {
+                return Err(format!("invalid reference metadata for symbol {id}"));
+            }
+            for edge in &self.evidence
+                [self.callee_offsets[id] as usize..self.callee_offsets[id + 1] as usize]
+            {
+                if edge.reference as usize >= ctx.references.len() {
+                    return Err("invalid edge reference".into());
+                }
+            }
+        }
         Ok(())
+    }
+}
+
+fn valid_prefix(key: &str, len: usize, reference: bool) -> bool {
+    if reference {
+        len == 0 || key.get(..len).is_some_and(|part| part.ends_with("::"))
+    } else {
+        key.get(len..).is_some_and(|part| part.starts_with("::"))
     }
 }
 
@@ -781,6 +924,40 @@ pub fn validate_archived(index: &ArchivedIndex) -> Result<(), String> {
             ));
         }
     }
+    if index.contexts.len() != symbol_count || index.evidence.len() != index.callee_targets.len() {
+        return Err("invalid context or edge evidence count".into());
+    }
+    for (id, ctx) in index.contexts.iter().enumerate() {
+        let symbol = &symbols[id];
+        if !valid_prefix(
+            ctx.qualified.as_str(),
+            ctx.owner_len.to_native() as usize,
+            false,
+        ) || ctx.references.iter().any(|r| {
+            r.spelling.is_empty()
+                || !valid_prefix(
+                    ctx.qualified.as_str(),
+                    r.prefix_len.to_native() as usize,
+                    true,
+                )
+                || r.line.to_native() < symbol.start_line.to_native()
+                || super::references::span(
+                    r.spelling.as_str(),
+                    r.line.to_native(),
+                    r.start_byte.to_native(),
+                )
+                .is_none_or(|(end, _, _)| end > symbol.end_line.to_native())
+        }) {
+            return Err(format!("invalid reference metadata for symbol {id}"));
+        }
+        for edge in &index.evidence[index.callee_offsets[id].to_native() as usize
+            ..index.callee_offsets[id + 1].to_native() as usize]
+        {
+            if edge.reference.to_native() as usize >= ctx.references.len() {
+                return Err("invalid edge reference".into());
+            }
+        }
+    }
     Ok(())
 }
 
@@ -824,6 +1001,35 @@ mod tests {
         let mut index = Index::new(files, symbols, Vec::new(), offsets, names);
         index.rebuild_edges().expect("rebuild edges");
         index
+    }
+
+    #[test]
+    fn invalid_provenance_is_rejected_before_lookup() {
+        let mut index = build_test_index(
+            vec![file("lib.rs", 4)],
+            vec![symbol(0, 0, "target", 1, 1), symbol(1, 0, "source", 2, 4)],
+            vec![vec![], vec!["target"]],
+        );
+        let check = |index: &Index| {
+            assert!(index.validate().is_err());
+            let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(index).unwrap();
+            let archived = rkyv::access::<ArchivedIndex, rkyv::rancor::Error>(&bytes).unwrap();
+            assert!(validate_archived(archived).is_err());
+        };
+        index.evidence[0].reference = 1;
+        check(&index);
+        index.evidence[0].reference = 0;
+        index.contexts[1].references[0].line = 5;
+        check(&index);
+        index.contexts[1].references[0].line = 2;
+        index.contexts[1].references[0].prefix_len = u16::MAX;
+        check(&index);
+        index.contexts[1].references[0].prefix_len = 0;
+        index.contexts[1].owner_len = u32::MAX;
+        check(&index);
+        index.contexts[1].owner_len = 6;
+        index.evidence.clear();
+        check(&index);
     }
 
     #[test]

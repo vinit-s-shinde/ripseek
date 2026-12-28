@@ -230,6 +230,10 @@ impl ExistingCache {
                 start_line: symbol.start_line.to_native(),
                 end_line: symbol.end_line.to_native(),
                 raw_calls,
+                context: rkyv::deserialize::<_, rkyv::rancor::Error>(
+                    archived.contexts.get(symbol_id)?,
+                )
+                .ok()?,
             });
         }
 
@@ -402,7 +406,12 @@ pub fn build_index(root: &Path, rebuild: bool) -> Result<BuildSummary, String> {
                         .and_then(|cache| cache.stub_for_hash(candidate, &read.hash));
                     (stub, read.hash, read.size, read.mtime_ns, true)
                 } else {
-                    let extracted = extract::extract_file(&read.source, candidate.language, parser);
+                    let extracted = extract::extract_at(
+                        &candidate.path,
+                        &read.source,
+                        candidate.language,
+                        parser,
+                    );
                     let stub = Some(FileStub {
                         file: FileEntry {
                             path: candidate.path.clone(),
@@ -499,6 +508,7 @@ pub fn build_index(root: &Path, rebuild: bool) -> Result<BuildSummary, String> {
     let mut imports = Vec::new();
     let mut raw_call_offsets = vec![0u32];
     let mut raw_call_names = Vec::new();
+    let mut contexts = Vec::new();
 
     for (file_index, stub) in stubs.into_iter().enumerate() {
         let file_id =
@@ -517,6 +527,7 @@ pub fn build_index(root: &Path, rebuild: bool) -> Result<BuildSummary, String> {
                 end_line: symbol.end_line,
             });
             raw_call_names.extend(symbol.raw_calls);
+            contexts.push(symbol.context);
             let offset = u32::try_from(raw_call_names.len())
                 .map_err(|_| "index has too many raw calls".to_string())?;
             raw_call_offsets.push(offset);
@@ -531,6 +542,7 @@ pub fn build_index(root: &Path, rebuild: bool) -> Result<BuildSummary, String> {
     }
 
     let mut index = Index::new(files, symbols, imports, raw_call_offsets, raw_call_names);
+    index.contexts = contexts;
     index.rebuild_edges()?;
     let (index_size, digest) =
         store::save_index_with_digest(root, &index).map_err(|err| err.to_string())?;

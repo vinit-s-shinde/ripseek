@@ -22,6 +22,7 @@ pub struct SymbolMeta {
 /// Symbol and file metadata borrowed from the archive.
 pub(crate) struct SymbolMetaRef<'a> {
     pub id: u32,
+    pub qualified: &'a str,
     pub file_id: u32,
     pub name: &'a str,
     pub kind: &'a str,
@@ -44,6 +45,7 @@ pub(crate) fn symbol_meta_ref(index: &ArchivedIndex, id: u32) -> Option<SymbolMe
     let file = index.files.as_slice().get(file_id as usize)?;
     Some(SymbolMetaRef {
         id: symbol.id.to_native(),
+        qualified: index.contexts.get(id as usize)?.qualified.as_str(),
         file_id,
         name: symbol.name.as_str(),
         kind: symbol.kind.as_str(),
@@ -106,7 +108,17 @@ pub(crate) fn resolve_symbol_detailed(
     let filter = file.map(normalize_path_filter);
     let mut matches = Vec::new();
     let files = index.files.as_slice();
-    for symbol in index.symbols_named(trimmed) {
+    let leaf = trimmed.rsplit("::").next().unwrap_or(trimmed);
+    for symbol in index.symbols_named(leaf) {
+        if trimmed != leaf
+            && (symbol.kind.as_str() == "impl"
+                || index.contexts[symbol.id.to_native() as usize]
+                    .qualified
+                    .as_str()
+                    != trimmed)
+        {
+            continue;
+        }
         let file_id = symbol.file_id.to_native() as usize;
         let Some(entry) = files.get(file_id) else {
             continue;

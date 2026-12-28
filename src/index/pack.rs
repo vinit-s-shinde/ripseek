@@ -274,12 +274,15 @@ fn better_candidate(score: f64, index: usize, best: Option<(usize, f64)>) -> boo
 #[derive(Debug, Clone, Copy, Default)]
 struct CandidateRole {
     lexical: bool,
+    edge: Option<(u32, u32)>,
     force_full: bool,
 }
 
 #[derive(Debug, Clone)]
 struct Candidate {
     id: u32,
+    qualified: Option<String>,
+    evidence: Option<super::references::Evidence>,
     name: String,
     kind: String,
     path: String,
@@ -544,6 +547,12 @@ fn round_output_relevance(relevance: f64) -> f64 {
 fn candidate_json(candidate: &Candidate) -> Value {
     let mut map = Map::new();
     map.insert("name".to_string(), Value::from(candidate.name.clone()));
+    if let Some(key) = &candidate.qualified {
+        map.insert("qualified".into(), json!(key));
+    }
+    if let Some(edge) = &candidate.evidence {
+        map.insert("evidence".into(), json!(edge));
+    }
     map.insert("kind".to_string(), Value::from(candidate.kind.clone()));
     map.insert("path".to_string(), Value::from(candidate.path.clone()));
     map.insert("start_line".to_string(), Value::from(candidate.line));
@@ -568,7 +577,7 @@ fn candidate_json(candidate: &Candidate) -> Value {
 }
 
 fn human_block(candidate: &Candidate) -> String {
-    format!(
+    let mut out = format!(
         "{}:{}-{} {} {} [{}] rel={:.3}\n{}\n",
         candidate.path,
         candidate.line,
@@ -578,7 +587,11 @@ fn human_block(candidate: &Candidate) -> String {
         candidate.mode.as_str(),
         candidate.relevance,
         candidate.content.trim_end()
-    )
+    );
+    if let Some(edge) = &candidate.evidence {
+        out.push_str(&format!("  {edge}\n"));
+    }
+    out
 }
 
 fn candidate_block_cost(candidate: &Candidate, json_output: bool) -> usize {
@@ -834,7 +847,12 @@ pub(crate) fn pack_output(
                 if roles.len() >= MAX_POOL && !roles.contains_key(&id) {
                     continue;
                 }
-                roles.entry(id).or_default();
+                roles.entry(id).or_default().edge.get_or_insert((id, seed));
+                roles
+                    .entry(seed)
+                    .or_default()
+                    .edge
+                    .get_or_insert((id, seed));
                 if seen_callers.insert(id) {
                     caller_queue.push_back((id, 1));
                 }
@@ -845,7 +863,14 @@ pub(crate) fn pack_output(
                 if roles.len() >= MAX_POOL && !roles.contains_key(&id) {
                     continue;
                 }
-                roles.entry(id).or_default().force_full = true;
+                let role = roles.entry(id).or_default();
+                role.force_full = true;
+                role.edge.get_or_insert((seed, id));
+                roles
+                    .entry(seed)
+                    .or_default()
+                    .edge
+                    .get_or_insert((seed, id));
                 if seen_callees.insert(id) {
                     callee_queue.push_back((id, 1));
                 }
@@ -861,7 +886,7 @@ pub(crate) fn pack_output(
                 if roles.len() >= MAX_POOL && !roles.contains_key(&id) {
                     continue;
                 }
-                roles.entry(id).or_default();
+                roles.entry(id).or_default().edge.get_or_insert((id, node));
                 if seen_callers.insert(id) {
                     caller_queue.push_back((id, depth + 1));
                 }
@@ -877,7 +902,9 @@ pub(crate) fn pack_output(
                 if roles.len() >= MAX_POOL && !roles.contains_key(&id) {
                     continue;
                 }
-                roles.entry(id).or_default().force_full = true;
+                let role = roles.entry(id).or_default();
+                role.force_full = true;
+                role.edge.get_or_insert((node, id));
                 if seen_callees.insert(id) {
                     callee_queue.push_back((id, depth + 1));
                 }
@@ -961,6 +988,10 @@ pub(crate) fn pack_output(
         let content_tokens = estimate_tokens(&content);
         let mut candidate = Candidate {
             id,
+            qualified: Some(index.contexts[id as usize].qualified.as_str().into()),
+            evidence: role
+                .edge
+                .and_then(|(source, target)| index.edge_evidence(source, target)),
             name: meta.name,
             kind: meta.kind,
             path: meta.path,
@@ -1371,6 +1402,8 @@ fn scan_fallback_candidates(
             }
             let candidate = Candidate {
                 id: u32::try_from(ordinal).unwrap_or(u32::MAX),
+                qualified: None,
+                evidence: None,
                 name: name.to_string(),
                 kind: symbol.kind.to_string(),
                 path: relative_path.clone(),
