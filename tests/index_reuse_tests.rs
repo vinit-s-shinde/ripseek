@@ -574,7 +574,7 @@ fn timings_report_missing_stale_corrupt_and_changed_index_fallbacks() {
     // Missing index on a fresh workspace.
     let fresh = TestDir::new();
     write_reuse_fixture(&fresh);
-    let sym = ripseek(&fresh.path(), &["sym", "target", ".", "--timings"]);
+    let sym = ripseek(fresh.path(), &["sym", "target", ".", "--timings"]);
     assert!(sym.status.success(), "{}", stderr(&sym));
     let record = timing_record(&sym);
     assert_eq!(record["tool"], "sym");
