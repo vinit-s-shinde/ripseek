@@ -121,7 +121,9 @@ jobs:
           if git diff --cached --quiet; then
             echo "Packaging manifests are already up to date."
           else
-            git commit -m "chore(release): update Scoop, Homebrew, and Winget manifests for v${VERSION} [skip ci]"
+            git commit \
+              -m "chore(release): update Scoop, Homebrew, and Winget manifests for v${VERSION} [skip ci]" \
+              -m "Co-authored-by: vinit-s-shinde <148773020+vinit-s-shinde@users.noreply.github.com>"
             git push origin HEAD:master
           fi
 
@@ -149,7 +151,9 @@ jobs:
           if git diff --cached --quiet; then
             echo "Homebrew tap formula is already up to date."
           else
-            git commit -m "chore: update ripseek to v${VERSION}"
+            git commit \
+              -m "chore: update ripseek to v${VERSION}" \
+              -m "Co-authored-by: vinit-s-shinde <148773020+vinit-s-shinde@users.noreply.github.com>"
             git push origin HEAD
           fi
 
