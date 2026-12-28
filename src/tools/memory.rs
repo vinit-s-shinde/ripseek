@@ -88,6 +88,25 @@ fn session_path(root: &Path, id: &str) -> Result<PathBuf, String> {
         .join(format!("{id}.json")))
 }
 
+/// Lock a stable sidecar because saving replaces the JSON file itself.
+/// Keep the sidecar in place so all waiters lock the same file.
+pub fn lock_session(root: &Path, id: &str) -> Result<fs::File, String> {
+    let path = session_path(root, id)?.with_extension("lock");
+    let parent = path.parent().expect("session path has a parent");
+    fs::create_dir_all(parent)
+        .map_err(|err| format!("failed to create {}: {err}", parent.display()))?;
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&path)
+        .map_err(|err| format!("failed to open {}: {err}", path.display()))?;
+    file.lock()
+        .map_err(|err| format!("failed to lock {}: {err}", path.display()))?;
+    Ok(file)
+}
+
 /// Load a read session (a missing session file starts empty).
 pub fn load_session(root: &Path, id: &str) -> Result<SessionState, String> {
     let path = session_path(root, id)?;

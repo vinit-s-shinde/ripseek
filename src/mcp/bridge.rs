@@ -7,6 +7,15 @@ use rayon::ThreadPool;
 use rmcp::model::ErrorData as McpError;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
+use tokio::sync::Semaphore;
+
+struct CancelOnDrop(Arc<AtomicBool>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
 
 /// Moves CPU-bound work from a Tokio runtime onto a dedicated rayon pool.
 ///
@@ -15,6 +24,8 @@ use std::sync::Arc;
 /// executor back to protocol I/O while the closure runs on rayon.
 pub struct CpuBridge {
     pool: Arc<ThreadPool>,
+    slots: Arc<Semaphore>,
+    analysis: Arc<Semaphore>,
     prewarm_started: Arc<AtomicBool>,
     prewarm_done: Arc<AtomicBool>,
 }
@@ -26,11 +37,19 @@ impl CpuBridge {
     /// first tool call does not pay thread-creation latency. The first call
     /// still works while warm-up is in flight.
     pub fn new() -> Result<Self, String> {
+        Self::with_threads(0)
+    }
+
+    fn with_threads(threads: usize) -> Result<Self, String> {
         let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
             .thread_name(|id| format!("ripseek-mcp-cpu-{id}"))
             .build()
             .map_err(|err| format!("failed to build CPU thread pool: {err}"))?;
         let bridge = Self {
+            slots: Arc::new(Semaphore::new(pool.current_num_threads())),
+            // Leave room for lightweight requests whenever the pool permits.
+            analysis: Arc::new(Semaphore::new((pool.current_num_threads() - 1).max(1))),
             pool: Arc::new(pool),
             prewarm_started: Arc::new(AtomicBool::new(false)),
             prewarm_done: Arc::new(AtomicBool::new(false)),
@@ -71,11 +90,49 @@ impl CpuBridge {
         F: FnOnce() -> T + Send + 'static,
         T: Send + 'static,
     {
+        self.schedule(false, work).await
+    }
+
+    pub(super) async fn run_light<F, T>(&self, work: F) -> Result<T, McpError>
+    where
+        F: FnOnce() -> T + Send + 'static,
+        T: Send + 'static,
+    {
+        self.schedule(true, work).await
+    }
+
+    async fn schedule<F, T>(&self, light: bool, work: F) -> Result<T, McpError>
+    where
+        F: FnOnce() -> T + Send + 'static,
+        T: Send + 'static,
+    {
+        // Wait on Tokio, never in a Rayon job. Move permits into the job so
+        // cancellation cannot admit new work before the old job actually exits.
+        let analysis = if light {
+            None
+        } else {
+            Some(
+                self.analysis
+                    .clone()
+                    .acquire_owned()
+                    .await
+                    .expect("open semaphore"),
+            )
+        };
+        let slot = self
+            .slots
+            .clone()
+            .acquire_owned()
+            .await
+            .expect("open semaphore");
         let (tx, rx) = tokio::sync::oneshot::channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let _cancel = CancelOnDrop(stop.clone());
         self.pool.spawn(move || {
-            // A dropped receiver means the request was cancelled; the work
-            // result is simply discarded.
-            let _ = tx.send(work());
+            let _permits = (slot, analysis);
+            if !tx.is_closed() {
+                let _ = tx.send(crate::work::on_worker(stop, work));
+            }
         });
         rx.await.map_err(|_| {
             McpError::internal_error(
@@ -90,6 +147,57 @@ impl CpuBridge {
 mod tests {
     use super::*;
     use std::time::{Duration, Instant};
+
+    #[tokio::test]
+    async fn saturated_analysis_leaves_a_slot_and_cancelled_jobs_release_capacity() {
+        let bridge = Arc::new(CpuBridge::with_threads(2).unwrap());
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let (finished, stopped) = tokio::sync::oneshot::channel();
+        let worker = bridge.clone();
+        let running = tokio::spawn(async move {
+            worker
+                .run(move || {
+                    let _ = started.send(());
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    while !crate::work::cancelled() && Instant::now() < deadline {
+                        std::thread::yield_now();
+                    }
+                    let _ = finished.send(crate::work::cancelled());
+                })
+                .await
+        });
+        ready.await.unwrap();
+        let queued = bridge.run(|| 123);
+        tokio::pin!(queued);
+        // Keep a second analysis waiting while a lightweight job completes.
+        tokio::select! {
+            biased;
+            _ = &mut queued => panic!("analysis exceeded its budget"),
+            light = bridge.run_light(|| 42) => assert_eq!(light.unwrap(), 42),
+            _ = tokio::time::sleep(Duration::from_secs(2)) => panic!("light request starved"),
+        }
+        running.abort();
+        assert!(tokio::time::timeout(Duration::from_secs(2), stopped)
+            .await
+            .unwrap()
+            .unwrap());
+        assert_eq!(queued.await.unwrap(), 123);
+    }
+
+    #[tokio::test]
+    async fn cancelled_waiter_never_starts() {
+        let bridge = CpuBridge::with_threads(1).unwrap();
+        let permit = bridge.analysis.acquire().await.unwrap();
+        let ran = Arc::new(AtomicBool::new(false));
+        let flag = ran.clone();
+        let queued = bridge.run(move || flag.store(true, Ordering::Relaxed));
+        assert!(tokio::time::timeout(Duration::from_millis(20), queued)
+            .await
+            .is_err());
+        drop(permit);
+        bridge.run(|| ()).await.unwrap();
+        assert!(!ran.load(Ordering::Relaxed));
+    }
 
     #[tokio::test]
     async fn bridge_returns_work_result() {

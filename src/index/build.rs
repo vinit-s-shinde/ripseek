@@ -263,6 +263,10 @@ impl ExistingCache {
                 start_line: symbol.start_line.to_native(),
                 end_line: symbol.end_line.to_native(),
                 raw_calls,
+                context: rkyv::deserialize::<_, rkyv::rancor::Error>(
+                    archived.contexts.get(symbol_id)?,
+                )
+                .ok()?,
             });
         }
 
@@ -507,7 +511,12 @@ pub(crate) fn build_index_detailed(
                         .and_then(|cache| cache.stub_for_hash(candidate, &read.hash));
                     (stub, read.hash, read.size, read.mtime_ns, true)
                 } else {
-                    let extracted = extract::extract_file(&read.source, candidate.language, parser);
+                    let extracted = extract::extract_at(
+                        &candidate.path,
+                        &read.source,
+                        candidate.language,
+                        parser,
+                    );
                     let stub = Some(FileStub {
                         file: FileEntry {
                             path: candidate.path.clone(),
@@ -619,6 +628,7 @@ pub(crate) fn build_index_detailed(
     let mut imports = Vec::new();
     let mut raw_call_offsets = vec![0u32];
     let mut raw_call_names = Vec::new();
+    let mut contexts = Vec::new();
 
     for (file_index, stub) in stubs.into_iter().enumerate() {
         let file_id =
@@ -637,6 +647,7 @@ pub(crate) fn build_index_detailed(
                 end_line: symbol.end_line,
             });
             raw_call_names.extend(symbol.raw_calls);
+            contexts.push(symbol.context);
             let offset = u32::try_from(raw_call_names.len())
                 .map_err(|_| "index has too many raw calls".to_string())?;
             raw_call_offsets.push(offset);
@@ -652,6 +663,7 @@ pub(crate) fn build_index_detailed(
 
     let skipped_files = candidates.len().saturating_sub(files_total);
     let mut index = Index::new(files, symbols, imports, raw_call_offsets, raw_call_names);
+    index.contexts = contexts;
     index.rebuild_edges()?;
     let graph_ms = elapsed_ms(graph_started);
     let save_started = Instant::now();
@@ -974,7 +986,9 @@ pub(crate) fn collect_metadata_candidates(root: &Path) -> Result<Vec<CandidateMe
         root: root.to_path_buf(),
         canonical_root,
     };
-    builder.build_parallel().visit(&mut collector);
+    crate::work::visit(builder, &mut collector);
+    // Never treat an interrupted metadata walk as a complete source snapshot.
+    crate::work::checkpoint()?;
     drop(collector);
 
     let mut candidates = Vec::new();

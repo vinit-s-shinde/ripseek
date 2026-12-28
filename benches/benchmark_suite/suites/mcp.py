@@ -98,6 +98,14 @@ class McpClient:
         params: dict[str, Any] | None = None,
         timeout: float | None = None,
     ) -> dict[str, Any]:
+        request_id = self.send_request(method, params)
+        deadline = time.perf_counter() + (timeout if timeout is not None else self.timeout)
+        while True:
+            decoded = self.receive_response(deadline, method)
+            if decoded.get("id") == request_id:
+                return decoded
+
+    def send_request(self, method: str, params: dict[str, Any] | None = None) -> int:
         self._next_id += 1
         request_id = self._next_id
         message: dict[str, Any] = {
@@ -108,18 +116,20 @@ class McpClient:
         if params is not None:
             message["params"] = params
         self._send(message)
-        deadline = time.perf_counter() + (timeout if timeout is not None else self.timeout)
+        return request_id
+
+    def receive_response(self, deadline: float, method: str) -> dict[str, Any]:
         while True:
             remaining = deadline - time.perf_counter()
             if remaining <= 0:
                 raise McpError(
-                    f"MCP request {method} timed out after {timeout or self.timeout}s"
+                    f"MCP request {method} timed out"
                 )
             try:
                 raw = self._stdout_queue.get(timeout=remaining)
             except queue.Empty as error:
                 raise McpError(
-                    f"MCP request {method} timed out after {timeout or self.timeout}s"
+                    f"MCP request {method} timed out"
                 ) from error
             if raw is None:
                 raise McpError(
@@ -130,9 +140,8 @@ class McpClient:
                 decoded = json.loads(raw.decode("utf-8"))
             except (UnicodeDecodeError, json.JSONDecodeError) as error:
                 raise McpError(f"invalid JSON from MCP server: {error}") from error
-            if decoded.get("id") == request_id:
+            if "id" in decoded:
                 return decoded
-            # Ignore server notifications or unrelated messages.
 
     def notify(self, method: str, params: dict[str, Any] | None = None) -> None:
         message: dict[str, Any] = {"jsonrpc": "2.0", "method": method}
