@@ -665,7 +665,7 @@ fn warm_impact_reports_generation_revision_and_stale_after_source_edit() {
     // still reused, annotated stale with the same generation and HEAD revision.
     dir.write(
         "src/lib.rs",
-        &format!("{source}\npub fn later() -> i32 {{\n    helper()\n}}\n"),
+        format!("{source}\npub fn later() -> i32 {{\n    helper()\n}}\n"),
     );
     let stale = client.call_tool("impact", json!({"symbol": "helper", "json": true}));
     let text = assert_tool_ok(&stale, "warm stale impact");
