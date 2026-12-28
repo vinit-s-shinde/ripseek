@@ -130,9 +130,9 @@ pub fn solve_qubo(problem: &QuboProblem, budget: usize) -> QuboSolution {
     let mut used = 0usize;
     let mut swaps = 0usize;
 
-    loop {
+    while !crate::work::cancelled() {
         // Greedy fill: add the best positive-marginal candidate that fits.
-        loop {
+        while !crate::work::cancelled() {
             let mut best: Option<(usize, f64)> = None;
             for j in 0..k {
                 if selected[j] || used.saturating_add(problem.costs[j]) > budget {
@@ -710,10 +710,12 @@ pub(crate) fn pack_output(
     let files = index.files.as_slice();
     let mut path_tokens: Vec<BTreeSet<String>> = Vec::with_capacity(files.len());
     for file in files {
+        crate::work::checkpoint()?;
         path_tokens.push(dedup::tokenize(file.path.as_str()));
     }
     let mut import_tokens: Vec<BTreeSet<String>> = vec![BTreeSet::new(); files.len()];
     for import in index.imports.as_slice() {
+        crate::work::checkpoint()?;
         let file_id = import.file_id.to_native() as usize;
         if let Some(set) = import_tokens.get_mut(file_id) {
             for token in dedup::tokenize(import.signature.as_str()) {
@@ -726,6 +728,7 @@ pub(crate) fn pack_output(
     perf_tests::record_import_sets(&import_tokens);
     let mut lexical_hits: Vec<(u32, f64)> = Vec::new();
     for (idx, symbol) in index.symbols.as_slice().iter().enumerate() {
+        crate::work::checkpoint()?;
         let file_id = symbol.file_id.to_native() as usize;
         let Some(path_tokens) = path_tokens.get(file_id) else {
             continue;
@@ -1311,6 +1314,9 @@ fn scan_fallback_candidates(
     let mut ordinal = 0;
     let mut dropped_boilerplate = 0usize;
     for result in builder.build() {
+        if crate::work::cancelled() {
+            break;
+        }
         let Ok(entry) = result else {
             continue;
         };

@@ -378,6 +378,7 @@ pub fn read_text(
     let mut touched_paths: Vec<String> = Vec::new();
 
     for raw in &args.targets {
+        crate::work::checkpoint()?;
         let target = match parse_target(raw) {
             Ok(target) => target,
             Err(err) => {
@@ -477,6 +478,7 @@ pub fn read_text(
         let (select_start, select_end, notes) = resolve_range(total_lines, requested_range);
         if select_start <= select_end {
             for line in RawLines::new(data.bytes()) {
+                crate::work::checkpoint()?;
                 if line.number > select_end {
                     break;
                 }

@@ -279,7 +279,8 @@ fn find_matches_many(root: &Path, names: &[String]) -> Result<Vec<SymbolMatch>, 
             sender,
             names: &names,
         };
-        builder.build_parallel().visit(&mut collector);
+        crate::work::visit(builder, &mut collector);
+        crate::work::checkpoint()?;
         drop(collector);
 
         for batch in receiver {

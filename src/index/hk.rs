@@ -242,8 +242,10 @@ pub fn diffuse_archived(
     let mut converged = false;
 
     while iterations < config.max_iterations {
+        crate::work::checkpoint()?;
         let mut next: BTreeMap<u32, f64> = BTreeMap::new();
         for (&node, &weight) in &cur {
+            crate::work::checkpoint()?;
             if weight <= 0.0 {
                 continue;
             }
@@ -266,6 +268,7 @@ pub fn diffuse_archived(
             }
             let base = weight / degree as f64;
             for &neighbor in &neighbors {
+                crate::work::checkpoint()?;
                 let neighbor_degree =
                     node_degree(index, neighbor, config.direction, &mut neighbor_cache);
                 let neighbor_generic = is_generic_symbol(index, neighbor);
