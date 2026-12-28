@@ -247,10 +247,13 @@ fn report_timings_accepts_allowlisted_json_pairs_and_file_metadata() {
     let home = dir.path().join("home");
     fs::create_dir_all(&home).expect("create fake home");
 
-    let inline = concat!(
-        r#"{"stages":{"open_ms":12.5,"graph_ms":-2,"save_index_ms":10000000000000},"#,
-        r#""counters":{"indexed_files":3},"symbols":7,"total_ms":40,"unknown":10,"#,
-        r#""leaked":"ghp_A1b2C3d4E5f6G7h8I9j0K1l2M3n4"}"#
+    let inline = format!(
+        concat!(
+            r#"{{"stages":{{"open_ms":12.5,"graph_ms":-2,"save_index_ms":10000000000000}},"#,
+            r#""counters":{{"indexed_files":3}},"symbols":7,"total_ms":40,"unknown":10,"#,
+            r#""leaked":"{}"}}"#
+        ),
+        fake_github_token()
     );
     let output = ripseek_with_home(
         dir.path(),
@@ -260,7 +263,7 @@ fn report_timings_accepts_allowlisted_json_pairs_and_file_metadata() {
             "--error",
             "slow search",
             "--timings",
-            inline,
+            &inline,
             "--json",
         ],
     );
@@ -312,7 +315,7 @@ fn report_timings_accepts_allowlisted_json_pairs_and_file_metadata() {
     let markdown = ripseek_with_home(
         dir.path(),
         &home,
-        &["report", "--error", "slow search", "--timings", inline],
+        &["report", "--error", "slow search", "--timings", &inline],
     );
     assert!(markdown.status.success(), "stderr: {}", stderr(&markdown));
     assert!(stderr(&markdown).is_empty(), "{}", stderr(&markdown));
