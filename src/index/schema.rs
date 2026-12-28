@@ -9,7 +9,7 @@
 
 use super::references::{Context, Edge, Kind, Reference, Resolution};
 use rkyv::{Archive, Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 /// Current on-disk schema version (stored in the binary header).
 pub const SCHEMA_VERSION: u32 = 4;
@@ -188,20 +188,6 @@ impl Index {
             "raw call",
         )?;
 
-        let mut by_name: HashMap<&str, Vec<u32>> = HashMap::new();
-        for (index, symbol) in self.symbols.iter().enumerate() {
-            let id = index as u32;
-            if symbol.id != id {
-                return Err(format!(
-                    "symbol {index} has id {}, expected {id}",
-                    symbol.id
-                ));
-            }
-            if !symbol.name.is_empty() {
-                by_name.entry(symbol.name.as_str()).or_default().push(id);
-            }
-        }
-
         // Index::new also supports callers supplying raw names without source spans.
         if self.contexts.is_empty() {
             for (id, symbol) in self.symbols.iter().enumerate() {
@@ -254,18 +240,82 @@ impl Index {
                     .push(id as u32);
             }
         }
-        let file_stems: Vec<Option<String>> = self
-            .files
-            .iter()
-            .map(|file| file_stem_lower(&file.path))
-            .collect();
-        let mut import_tokens_by_file: HashMap<u32, HashSet<String>> = HashMap::new();
-        for import in &self.imports {
-            let tokens = import_tokens_by_file.entry(import.file_id).or_default();
-            for token in import_identifier_tokens(&import.signature) {
-                tokens.insert(token);
+
+        // Intern symbol names and file stems so hot-name resolution works with
+        // integer-keyed postings instead of repeated string hashing and scans.
+        let (name_to_id, by_name, by_file_name, by_stem_name, import_stems_by_file) = {
+            let mut name_to_id: HashMap<&str, u32> = HashMap::new();
+            let mut by_name: Vec<Vec<u32>> = Vec::new();
+            let mut by_file_name: HashMap<(u32, u32), Vec<u32>> = HashMap::new();
+            let mut stem_to_id: HashMap<String, u32> = HashMap::new();
+            let mut file_stems: Vec<Option<u32>> = Vec::with_capacity(self.files.len());
+            for file in &self.files {
+                let stem = file_stem_lower(&file.path).map(|stem| {
+                    if let Some(&id) = stem_to_id.get(stem.as_str()) {
+                        id
+                    } else {
+                        let id = stem_to_id.len() as u32;
+                        stem_to_id.insert(stem, id);
+                        id
+                    }
+                });
+                file_stems.push(stem);
             }
-        }
+            let mut by_stem_name: HashMap<(u32, u32), Vec<u32>> = HashMap::new();
+            for (index, symbol) in self.symbols.iter().enumerate() {
+                let id = index as u32;
+                if symbol.id != id {
+                    return Err(format!(
+                        "symbol {index} has id {}, expected {id}",
+                        symbol.id
+                    ));
+                }
+                if symbol.name.is_empty() {
+                    continue;
+                }
+                let name_id = match name_to_id.get(symbol.name.as_str()) {
+                    Some(&name_id) => name_id,
+                    None => {
+                        let name_id =
+                            u32::try_from(by_name.len()).map_err(|_| "index has too many names")?;
+                        name_to_id.insert(symbol.name.as_str(), name_id);
+                        by_name.push(Vec::new());
+                        name_id
+                    }
+                };
+                by_name[name_id as usize].push(id);
+                by_file_name
+                    .entry((symbol.file_id, name_id))
+                    .or_default()
+                    .push(id);
+                if let Some(Some(stem_id)) = file_stems.get(symbol.file_id as usize) {
+                    by_stem_name
+                        .entry((*stem_id, name_id))
+                        .or_default()
+                        .push(id);
+                }
+            }
+            let mut import_stems_by_file: HashMap<u32, Vec<u32>> = HashMap::new();
+            for import in &self.imports {
+                let stems = import_stems_by_file.entry(import.file_id).or_default();
+                for token in import_identifier_tokens(&import.signature) {
+                    if let Some(&stem_id) = stem_to_id.get(token.as_str()) {
+                        stems.push(stem_id);
+                    }
+                }
+            }
+            for stems in import_stems_by_file.values_mut() {
+                stems.sort_unstable();
+                stems.dedup();
+            }
+            (
+                name_to_id,
+                by_name,
+                by_file_name,
+                by_stem_name,
+                import_stems_by_file,
+            )
+        };
 
         let mut callee_offsets = Vec::with_capacity(symbol_count + 1);
         let mut callee_targets = Vec::new();
@@ -321,7 +371,7 @@ impl Index {
                 {
                     continue;
                 }
-                let Some(candidates) = by_name.get(reference.spelling.as_str()) else {
+                let Some(&name_id) = name_to_id.get(reference.spelling.as_str()) else {
                     continue;
                 };
                 let eligible = |id: u32| {
@@ -333,29 +383,32 @@ impl Index {
                             && reference.kind.accepts(&target.kind, false))
                 };
                 let mut same = false;
-                for &id in candidates {
-                    if self.symbols[id as usize].file_id == source_file && eligible(id) {
-                        record(id, Resolution::SameFile);
-                        same = true;
+                if let Some(candidates) = by_file_name.get(&(source_file, name_id)) {
+                    for &id in candidates {
+                        if eligible(id) {
+                            record(id, Resolution::SameFile);
+                            same = true;
+                        }
                     }
                 }
                 if same {
                     continue;
                 }
-                for &id in candidates {
-                    if !eligible(id) {
-                        continue;
+                let candidates = &by_name[name_id as usize];
+                if candidates.len() <= MAX_CROSS_FILE_FANOUT {
+                    for &id in candidates {
+                        if eligible(id) {
+                            record(id, Resolution::Name);
+                        }
                     }
-                    if candidates.len() <= MAX_CROSS_FILE_FANOUT {
-                        record(id, Resolution::Name);
-                    } else if let Some(stem) =
-                        &file_stems[self.symbols[id as usize].file_id as usize]
-                    {
-                        if import_tokens_by_file
-                            .get(&source_file)
-                            .is_some_and(|tokens| tokens.contains(stem))
-                        {
-                            record(id, Resolution::ImportStem);
+                } else if let Some(stems) = import_stems_by_file.get(&source_file) {
+                    for &stem_id in stems {
+                        if let Some(matched) = by_stem_name.get(&(stem_id, name_id)) {
+                            for &id in matched {
+                                if eligible(id) {
+                                    record(id, Resolution::ImportStem);
+                                }
+                            }
                         }
                     }
                 }

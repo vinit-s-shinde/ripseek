@@ -56,9 +56,19 @@ fn preload_indexed_symbols(
     if search_roots.is_empty() {
         return cache;
     }
+    let mut seen = HashSet::new();
+    let canonical_hits: Vec<PathBuf> = reuse::unique_hit_paths(hits)
+        .into_iter()
+        .filter_map(|path| fs::canonicalize(path).ok())
+        .filter(|path| seen.insert(path.clone()))
+        .collect();
+    if canonical_hits.is_empty() {
+        return cache;
+    }
     let mut indexes = Vec::new();
     for root in search_roots {
-        let (index, open_diag) = FreshIndex::open_detailed(root, provider);
+        let (index, open_diag) =
+            FreshIndex::open_for_paths_detailed(root, &canonical_hits, provider);
         if let Some(diag) = diagnostics.as_deref_mut() {
             diag.apply_open(&open_diag);
         }

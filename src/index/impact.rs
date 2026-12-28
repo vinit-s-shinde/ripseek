@@ -1,18 +1,24 @@
 //! Blast-radius, linked-test, and API/schema contract analysis for
 //! `ripseek impact` (aliases `graph` and `deps`).
 
+use crate::ast::syntax::LanguageId;
 use crate::cli::ImpactArgs;
 use crate::index::build;
+use crate::index::extract;
 use crate::index::graph as index_graph;
 use crate::index::hk::{self, DiffusionConfig, DiffusionDirection};
+use crate::index::reuse;
 use crate::index::schema::ArchivedIndex;
-use crate::index::store;
+use crate::index::store::{self, MappedIndex};
 use crate::search::shape;
+use crate::tools::hash;
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::io::{self, BufWriter, Write};
 use std::path::Path;
 use std::process::Command;
+use std::sync::Arc;
+use tree_sitter::Parser;
 
 /// Options controlling one impact analysis.
 #[derive(Debug, Clone)]
@@ -100,6 +106,33 @@ pub struct ImpactCounts {
     pub contracts: usize,
 }
 
+/// Freshness of the archived graph relative to current source files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GraphFreshness {
+    Fresh,
+    Stale,
+    #[default]
+    Unknown,
+}
+
+impl GraphFreshness {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Fresh => "fresh",
+            Self::Stale => "stale",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// Generation and source revision metadata attached to impact results.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ImpactGraphInfo {
+    pub generation: Option<String>,
+    pub freshness: GraphFreshness,
+    pub source_revision: Option<String>,
+}
+
 /// Complete impact report for one symbol.
 #[derive(Debug, Clone)]
 pub struct ImpactReport {
@@ -112,6 +145,7 @@ pub struct ImpactReport {
     pub contracts: Vec<ImpactContract>,
     pub diffusion: DiffusionStats,
     pub counts: ImpactCounts,
+    pub graph: ImpactGraphInfo,
 }
 
 /// Aggregated impact across all indexed symbols intersecting a git diff.
@@ -122,6 +156,8 @@ pub struct ChangedImpactReport {
     pub callers: Vec<ImpactNode>,
     pub contracts: Vec<ImpactContract>,
     pub linked_tests: Vec<LinkedTest>,
+    pub unresolved_hunks: Vec<UnresolvedHunk>,
+    pub graph: ImpactGraphInfo,
 }
 
 /// One changed file and the old/new line ranges reported by git.
@@ -129,6 +165,7 @@ pub struct ChangedImpactReport {
 pub struct ChangedFile {
     pub path: String,
     pub ranges: Vec<ChangedLineRange>,
+    pub hunks: Vec<ChangedHunk>,
 }
 
 /// A changed line interval on either side of a diff hunk.
@@ -139,12 +176,36 @@ pub struct ChangedLineRange {
     pub end_line: u32,
 }
 
+/// Resolution state for one diff hunk against the archived graph.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChangedHunk {
+    pub old_start_line: Option<u32>,
+    pub old_end_line: Option<u32>,
+    pub new_start_line: Option<u32>,
+    pub new_end_line: Option<u32>,
+    pub status: &'static str,
+    pub reason: Option<&'static str>,
+    pub symbols: Vec<u32>,
+}
+
+/// One diff hunk that could not be resolved against the archived graph.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnresolvedHunk {
+    pub path: String,
+    pub old_start_line: Option<u32>,
+    pub old_end_line: Option<u32>,
+    pub new_start_line: Option<u32>,
+    pub new_end_line: Option<u32>,
+    pub reason: &'static str,
+}
+
 /// Entry point for `ripseek impact <SYMBOL> [PATH]`.
 pub fn run(args: ImpactArgs) -> Result<i32, String> {
     build::validate_root(&args.path)?;
     let index_file = store::index_path(&args.path);
-    let mapped = store::load_index(&index_file).map_err(load_error)?;
+    let mapped = Arc::new(store::load_index(&index_file).map_err(load_error)?);
     let archived = mapped.archived_validated();
+    let graph = graph_info(&args.path, &mapped);
     let options = ImpactOptions {
         file: args.file.clone(),
         depth: args.depth,
@@ -152,14 +213,16 @@ pub fn run(args: ImpactArgs) -> Result<i32, String> {
         epsilon: args.epsilon,
     };
     let rendered = if args.changed {
-        let report = analyze_changed_with_index(archived, &args.path, args.staged, &options)?;
+        let mut report = analyze_changed_with_index(archived, &args.path, args.staged, &options)?;
+        report.graph = graph;
         render_changed_report(&report, args.json)
     } else {
         let symbol = args
             .symbol
             .as_deref()
             .ok_or_else(|| "impact requires a symbol name unless --changed is used".to_string())?;
-        let report = analyze_impact_named(archived, symbol, &options)?;
+        let mut report = analyze_impact_named(archived, symbol, &options)?;
+        report.graph = graph;
         if args.json {
             render_json(&report)
         } else {
@@ -183,13 +246,43 @@ pub fn analyze_changed(
 ) -> Result<ChangedImpactReport, String> {
     build::validate_root(root)?;
     let index_file = store::index_path(root);
-    let mapped = store::load_index(&index_file).map_err(|err| {
+    let mapped = Arc::new(store::load_index(&index_file).map_err(|err| {
         format!(
             "impact --changed requires a valid index: {}",
             load_error(err)
         )
-    })?;
-    analyze_changed_with_index(mapped.archived_validated(), root, staged, options)
+    })?);
+    let mut report =
+        analyze_changed_with_index(mapped.archived_validated(), root, staged, options)?;
+    report.graph = graph_info(root, &mapped);
+    Ok(report)
+}
+
+/// Generation, freshness, and source revision for an index-backed report.
+pub(crate) fn graph_info(root: &Path, mapped: &Arc<MappedIndex>) -> ImpactGraphInfo {
+    ImpactGraphInfo {
+        generation: Some(store::hex_digest(mapped.digest())),
+        freshness: if reuse::mapped_is_fresh(root, mapped) {
+            GraphFreshness::Fresh
+        } else {
+            GraphFreshness::Stale
+        },
+        source_revision: git_source_revision(root),
+    }
+}
+
+fn git_source_revision(root: &Path) -> Option<String> {
+    let output = Command::new("git")
+        .current_dir(root)
+        .args(["rev-parse", "--verify", "HEAD"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let revision = String::from_utf8(output.stdout).ok()?;
+    let revision = revision.trim();
+    (!revision.is_empty()).then(|| revision.to_owned())
 }
 
 fn analyze_changed_with_index(
@@ -203,33 +296,40 @@ fn analyze_changed_with_index(
     }
 
     let diff = changed_diff(root, staged)?;
-    let files = parse_changed_files(&String::from_utf8_lossy(&diff));
-    let mut changed_symbols = BTreeMap::<u32, ImpactTarget>::new();
-    let ranges_by_path: HashMap<_, _> = files
+    let parsed_files = parse_diff_files(&String::from_utf8_lossy(&diff));
+    let archived_files: HashMap<String, (u32, String)> = index
+        .files
+        .as_slice()
         .iter()
-        .filter(|file| !file.ranges.is_empty())
-        .map(|file| (file.path.as_str(), file.ranges.as_slice()))
+        .enumerate()
+        .filter_map(|(idx, file)| {
+            let id = u32::try_from(idx).ok()?;
+            Some((
+                file.path.as_str().to_owned(),
+                (id, file.hash.as_str().to_owned()),
+            ))
+        })
         .collect();
-    if !ranges_by_path.is_empty() {
-        let ranges_by_file: HashMap<_, _> = index
-            .files
-            .as_slice()
-            .iter()
-            .enumerate()
-            .filter_map(|(id, file)| Some((id, *ranges_by_path.get(file.path.as_str())?)))
-            .collect();
-        for symbol in index.symbols.as_slice() {
-            let Some(ranges) = ranges_by_file.get(&(symbol.file_id.to_native() as usize)) else {
-                continue;
-            };
-            if ranges.iter().any(|range| {
-                symbol.start_line.to_native() <= range.end_line
-                    && symbol.end_line.to_native() >= range.start_line
-            }) {
-                if let Some(meta) = index_graph::symbol_meta_ref(index, symbol.id.to_native()) {
-                    changed_symbols.insert(meta.id, impact_target(&meta));
-                }
+    let mut files = Vec::with_capacity(parsed_files.len());
+    let mut unresolved_hunks = Vec::new();
+    let mut touched = BTreeSet::<u32>::new();
+    for parsed in parsed_files {
+        let (file, unresolved) = match archived_files.get(&parsed.path) {
+            Some((file_id, archived_hash)) => {
+                resolve_file_hunks(index, *file_id, archived_hash, root, staged, parsed)
             }
+            None => resolve_non_indexed_file(parsed),
+        };
+        for hunk in &file.hunks {
+            touched.extend(hunk.symbols.iter().copied());
+        }
+        unresolved_hunks.extend(unresolved);
+        files.push(file);
+    }
+    let mut changed_symbols = BTreeMap::<u32, ImpactTarget>::new();
+    for id in touched {
+        if let Some(meta) = index_graph::symbol_meta_ref(index, id) {
+            changed_symbols.insert(meta.id, impact_target(&meta));
         }
     }
 
@@ -294,6 +394,8 @@ fn analyze_changed_with_index(
         callers,
         contracts: contracts.into_values().collect(),
         linked_tests,
+        unresolved_hunks,
+        graph: ImpactGraphInfo::default(),
     })
 }
 
@@ -327,29 +429,81 @@ fn changed_diff(root: &Path, staged: bool) -> Result<Vec<u8>, String> {
     Ok(output.stdout)
 }
 
-fn parse_changed_files(diff: &str) -> Vec<ChangedFile> {
-    let mut files = BTreeMap::<String, Vec<ChangedLineRange>>::new();
-    let mut current = None;
+#[derive(Debug, Clone, Copy)]
+struct ParsedHunk {
+    old_range: Option<(u32, u32)>,
+    new_range: Option<(u32, u32)>,
+}
+
+struct ParsedDiffFile {
+    path: String,
+    ranges: Vec<ChangedLineRange>,
+    hunks: Vec<ParsedHunk>,
+}
+
+impl ParsedDiffFile {
+    fn new(path: String) -> Self {
+        Self {
+            path,
+            ranges: Vec::new(),
+            hunks: Vec::new(),
+        }
+    }
+}
+
+fn parse_diff_files(diff: &str) -> Vec<ParsedDiffFile> {
+    let mut files = BTreeMap::<String, ParsedDiffFile>::new();
+    let mut current: Option<&mut ParsedDiffFile> = None;
     for line in diff.lines() {
         if let Some(header) = line.strip_prefix("diff --git ") {
-            current = no_rename_path(header).map(|path| files.entry(path).or_default());
+            current = no_rename_path(header).map(|path| {
+                files
+                    .entry(path.clone())
+                    .or_insert_with(|| ParsedDiffFile::new(path.clone()))
+            });
         } else if let Some(path) = line
             .strip_prefix("diff --cc ")
             .or_else(|| line.strip_prefix("diff --combined "))
             .or_else(|| line.strip_prefix("* Unmerged path "))
         {
+            let path = crate::tools::git::decode_patch_path(path);
             current = Some(
                 files
-                    .entry(crate::tools::git::decode_patch_path(path))
-                    .or_default(),
+                    .entry(path.clone())
+                    .or_insert_with(|| ParsedDiffFile::new(path.clone())),
             );
-        } else if let Some(ranges) = current.as_deref_mut() {
-            append_hunk_ranges(line, ranges);
+        } else if let Some(file) = current.as_deref_mut() {
+            if let Some(hunk) = parse_hunk_header(line) {
+                if let Some((start_line, end_line)) = hunk.old_range {
+                    file.ranges.push(ChangedLineRange {
+                        side: "old",
+                        start_line,
+                        end_line,
+                    });
+                }
+                if let Some((start_line, end_line)) = hunk.new_range {
+                    file.ranges.push(ChangedLineRange {
+                        side: "new",
+                        start_line,
+                        end_line,
+                    });
+                }
+                file.hunks.push(hunk);
+            }
         }
     }
-    files
+    files.into_values().collect()
+}
+
+#[cfg(test)]
+fn parse_changed_files(diff: &str) -> Vec<ChangedFile> {
+    parse_diff_files(diff)
         .into_iter()
-        .map(|(path, ranges)| ChangedFile { path, ranges })
+        .map(|file| ChangedFile {
+            path: file.path,
+            ranges: file.ranges,
+            hunks: Vec::new(),
+        })
         .collect()
 }
 
@@ -364,19 +518,27 @@ fn no_rename_path(header: &str) -> Option<String> {
     (old_path.strip_prefix("a/")? == path).then(|| path.to_owned())
 }
 
-fn append_hunk_ranges(line: &str, ranges: &mut Vec<ChangedLineRange>) {
-    let Some(header) = line
+fn parse_hunk_header(line: &str) -> Option<ParsedHunk> {
+    let header = line
         .strip_prefix("@@ ")
-        .and_then(|header| header.split_once(" @@").map(|(range, _)| range))
-    else {
-        return;
-    };
+        .and_then(|header| header.split_once(" @@").map(|(range, _)| range))?;
     let mut sides = header.split_whitespace();
-    let (Some(old), Some(new)) = (sides.next(), sides.next()) else {
+    let (old, new) = sides.next().zip(sides.next())?;
+    let old_range = parse_hunk_range(old, b'-');
+    let new_range = parse_hunk_range(new, b'+');
+    (old_range.is_some() || new_range.is_some()).then_some(ParsedHunk {
+        old_range,
+        new_range,
+    })
+}
+
+#[cfg(test)]
+fn append_hunk_ranges(line: &str, ranges: &mut Vec<ChangedLineRange>) {
+    let Some(hunk) = parse_hunk_header(line) else {
         return;
     };
-    for (value, prefix, side) in [(old, b'-', "old"), (new, b'+', "new")] {
-        if let Some((start_line, end_line)) = parse_hunk_range(value, prefix) {
+    for (range, side) in [(hunk.old_range, "old"), (hunk.new_range, "new")] {
+        if let Some((start_line, end_line)) = range {
             ranges.push(ChangedLineRange {
                 side,
                 start_line,
@@ -401,6 +563,279 @@ fn parse_hunk_range(range: &str, prefix: u8) -> Option<(u32, u32)> {
 
 fn load_error(err: store::StoreError) -> String {
     super::load_failure(err).with_hint()
+}
+
+struct IndexedSymbolSpan {
+    id: u32,
+    kind: String,
+    name: String,
+    start_line: u32,
+    end_line: u32,
+}
+
+struct CurrentSymbolSpan {
+    archived_id: Option<u32>,
+    start_line: u32,
+    end_line: u32,
+}
+
+fn hunk_bounds(range: Option<(u32, u32)>) -> (Option<u32>, Option<u32>) {
+    match range {
+        Some((start, end)) => (Some(start), Some(end)),
+        None => (None, None),
+    }
+}
+
+fn build_changed_hunk(
+    hunk: ParsedHunk,
+    status: &'static str,
+    reason: Option<&'static str>,
+    symbols: Vec<u32>,
+) -> ChangedHunk {
+    let (old_start_line, old_end_line) = hunk_bounds(hunk.old_range);
+    let (new_start_line, new_end_line) = hunk_bounds(hunk.new_range);
+    ChangedHunk {
+        old_start_line,
+        old_end_line,
+        new_start_line,
+        new_end_line,
+        status,
+        reason,
+        symbols,
+    }
+}
+
+fn build_unresolved_hunk(path: &str, hunk: ParsedHunk, reason: &'static str) -> UnresolvedHunk {
+    let (old_start_line, old_end_line) = hunk_bounds(hunk.old_range);
+    let (new_start_line, new_end_line) = hunk_bounds(hunk.new_range);
+    UnresolvedHunk {
+        path: path.to_owned(),
+        old_start_line,
+        old_end_line,
+        new_start_line,
+        new_end_line,
+        reason,
+    }
+}
+
+fn range_intersects(symbol_start: u32, symbol_end: u32, start: u32, end: u32) -> bool {
+    symbol_start <= end && symbol_end >= start
+}
+
+fn baseline_spec(staged: bool, path: &str) -> String {
+    if staged {
+        format!("HEAD:{path}")
+    } else {
+        format!(":{path}")
+    }
+}
+
+fn git_blob_bytes(root: &Path, spec: &str) -> Option<Vec<u8>> {
+    let output = Command::new("git")
+        .current_dir(root)
+        .args(["cat-file", "blob", spec])
+        .output()
+        .ok()?;
+    output.status.success().then_some(output.stdout)
+}
+
+fn normalize_lf(bytes: &[u8]) -> Vec<u8> {
+    let mut normalized = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'\r' && bytes.get(index + 1) == Some(&b'\n') {
+            normalized.push(b'\n');
+            index += 2;
+        } else {
+            normalized.push(bytes[index]);
+            index += 1;
+        }
+    }
+    normalized
+}
+
+fn to_crlf(bytes: &[u8]) -> Vec<u8> {
+    let mut converted = Vec::with_capacity(bytes.len() + bytes.len() / 16);
+    for &byte in bytes {
+        if byte == b'\n' {
+            converted.push(b'\r');
+        }
+        converted.push(byte);
+    }
+    converted
+}
+
+fn hash_matches_with_line_endings(archived_hash: &str, bytes: &[u8]) -> bool {
+    if hash::hash_bytes(bytes) == archived_hash {
+        return true;
+    }
+    let lf = normalize_lf(bytes);
+    if hash::hash_bytes(&lf) == archived_hash {
+        return true;
+    }
+    hash::hash_bytes(&to_crlf(&lf)) == archived_hash
+}
+
+fn archived_symbol_spans(index: &ArchivedIndex, file_id: u32) -> Vec<IndexedSymbolSpan> {
+    index
+        .symbols
+        .as_slice()
+        .iter()
+        .filter(|symbol| symbol.file_id.to_native() == file_id)
+        .map(|symbol| IndexedSymbolSpan {
+            id: symbol.id.to_native(),
+            kind: symbol.kind.as_str().to_owned(),
+            name: symbol.name.as_str().to_owned(),
+            start_line: symbol.start_line.to_native(),
+            end_line: symbol.end_line.to_native(),
+        })
+        .collect()
+}
+
+fn parse_current_symbols(
+    root: &Path,
+    staged: bool,
+    path: &str,
+    archived_symbols: &[IndexedSymbolSpan],
+) -> Option<Vec<CurrentSymbolSpan>> {
+    let language = LanguageId::from_path(Path::new(path))?;
+    let source = if staged {
+        let bytes = git_blob_bytes(root, &format!(":{path}"))?;
+        String::from_utf8(bytes).ok()?
+    } else {
+        build::read_text_candidate(&root.join(path))?.source
+    };
+    let mut parser = Parser::new();
+    let extracted = extract::extract_file(&source, language, &mut parser);
+    let mut by_key: HashMap<(String, String), VecDeque<u32>> = HashMap::new();
+    for symbol in archived_symbols {
+        by_key
+            .entry((symbol.kind.clone(), symbol.name.clone()))
+            .or_default()
+            .push_back(symbol.id);
+    }
+    Some(
+        extracted
+            .symbols
+            .iter()
+            .map(|symbol| CurrentSymbolSpan {
+                archived_id: by_key
+                    .get_mut(&(symbol.kind.clone(), symbol.name.clone()))
+                    .and_then(|ids| ids.pop_front()),
+                start_line: symbol.start_line,
+                end_line: symbol.end_line,
+            })
+            .collect(),
+    )
+}
+
+fn resolve_non_indexed_file(parsed: ParsedDiffFile) -> (ChangedFile, Vec<UnresolvedHunk>) {
+    let hunks = parsed
+        .hunks
+        .into_iter()
+        .map(|hunk| build_changed_hunk(hunk, "resolved", None, Vec::new()))
+        .collect();
+    (
+        ChangedFile {
+            path: parsed.path,
+            ranges: parsed.ranges,
+            hunks,
+        },
+        Vec::new(),
+    )
+}
+
+fn resolve_file_hunks(
+    index: &ArchivedIndex,
+    file_id: u32,
+    archived_hash: &str,
+    root: &Path,
+    staged: bool,
+    parsed: ParsedDiffFile,
+) -> (ChangedFile, Vec<UnresolvedHunk>) {
+    let archived_symbols = archived_symbol_spans(index, file_id);
+    let has_old = parsed.hunks.iter().any(|hunk| hunk.old_range.is_some());
+    let has_new = parsed.hunks.iter().any(|hunk| hunk.new_range.is_some());
+    let baseline_verified = has_old
+        && git_blob_bytes(root, &baseline_spec(staged, &parsed.path))
+            .is_some_and(|bytes| hash_matches_with_line_endings(archived_hash, &bytes));
+    let current_symbols = if has_new {
+        parse_current_symbols(root, staged, &parsed.path, &archived_symbols)
+    } else {
+        None
+    };
+
+    let mut changed_hunks = Vec::with_capacity(parsed.hunks.len());
+    let mut unresolved = Vec::new();
+    for hunk in parsed.hunks {
+        let mut symbols = BTreeSet::new();
+        let mut reason: Option<&'static str> = None;
+        let mut baseline_resolved = false;
+        let mut new_resolved = false;
+
+        if let Some((start, end)) = hunk.old_range {
+            if baseline_verified {
+                baseline_resolved = true;
+                for symbol in &archived_symbols {
+                    if range_intersects(symbol.start_line, symbol.end_line, start, end) {
+                        symbols.insert(symbol.id);
+                    }
+                }
+            }
+        }
+        if let Some((start, end)) = hunk.new_range {
+            if let Some(current) = &current_symbols {
+                new_resolved = true;
+                let mut unmatched = false;
+                for symbol in current {
+                    if range_intersects(symbol.start_line, symbol.end_line, start, end) {
+                        match symbol.archived_id {
+                            Some(id) => {
+                                symbols.insert(id);
+                            }
+                            None => unmatched = true,
+                        }
+                    }
+                }
+                if unmatched {
+                    reason = Some("symbol_not_indexed");
+                }
+            } else {
+                reason = Some("current_unavailable");
+            }
+        }
+        if reason.is_none()
+            && hunk.old_range.is_some()
+            && !baseline_resolved
+            && (hunk.new_range.is_none() || !new_resolved || symbols.is_empty())
+        {
+            reason = Some("baseline_unavailable");
+        }
+
+        let status = if reason.is_some() {
+            "unresolved"
+        } else {
+            "resolved"
+        };
+        if let Some(reason) = reason {
+            unresolved.push(build_unresolved_hunk(&parsed.path, hunk, reason));
+        }
+        changed_hunks.push(build_changed_hunk(
+            hunk,
+            status,
+            reason,
+            symbols.into_iter().collect(),
+        ));
+    }
+
+    (
+        ChangedFile {
+            path: parsed.path,
+            ranges: parsed.ranges,
+            hunks: changed_hunks,
+        },
+        unresolved,
+    )
 }
 
 /// Analyze the blast radius for an explicit symbol ID.
@@ -508,6 +943,7 @@ pub fn analyze_impact_id(
         contracts,
         diffusion: diffusion_stats,
         counts,
+        graph: ImpactGraphInfo::default(),
     })
 }
 
@@ -734,6 +1170,9 @@ fn collect_contracts(
 fn render_json(report: &ImpactReport) -> String {
     let record = json!({
         "type": "impact",
+        "generation": report.graph.generation,
+        "freshness": report.graph.freshness.as_str(),
+        "source_revision": report.graph.source_revision,
         "target": {
             "id": report.target.id,
             "name": report.target.name,
@@ -811,11 +1250,32 @@ pub fn render_report(report: &ImpactReport, json: bool) -> String {
     }
 }
 
+fn render_graph_info(graph: &ImpactGraphInfo) -> String {
+    format!(
+        "graph: generation {}, freshness {}, source {}",
+        graph.generation.as_deref().unwrap_or("unknown"),
+        graph.freshness.as_str(),
+        graph.source_revision.as_deref().unwrap_or("unavailable"),
+    )
+}
+
+fn format_hunk_range(start: Option<u32>, end: Option<u32>) -> String {
+    match (start, end) {
+        (Some(start), Some(end)) if start == end => start.to_string(),
+        (Some(start), Some(end)) => format!("{start}-{end}"),
+        (Some(start), None) => start.to_string(),
+        _ => "none".to_string(),
+    }
+}
+
 /// Render an aggregate changed-files impact report as JSONL or text.
 pub fn render_changed_report(report: &ChangedImpactReport, json_output: bool) -> String {
     if json_output {
         let record = json!({
             "type": "impact_changed",
+            "generation": report.graph.generation,
+            "freshness": report.graph.freshness.as_str(),
+            "source_revision": report.graph.source_revision,
             "changed_files": report.files.iter().map(|file| json!({
                 "path": file.path,
                 "ranges": file.ranges.iter().map(|range| json!({
@@ -823,6 +1283,23 @@ pub fn render_changed_report(report: &ChangedImpactReport, json_output: bool) ->
                     "start_line": range.start_line,
                     "end_line": range.end_line,
                 })).collect::<Vec<_>>(),
+                "hunks": file.hunks.iter().map(|hunk| json!({
+                    "old_start_line": hunk.old_start_line,
+                    "old_end_line": hunk.old_end_line,
+                    "new_start_line": hunk.new_start_line,
+                    "new_end_line": hunk.new_end_line,
+                    "status": hunk.status,
+                    "reason": hunk.reason,
+                    "symbols": hunk.symbols,
+                })).collect::<Vec<_>>(),
+            })).collect::<Vec<_>>(),
+            "unresolved_hunks": report.unresolved_hunks.iter().map(|hunk| json!({
+                "path": hunk.path,
+                "old_start_line": hunk.old_start_line,
+                "old_end_line": hunk.old_end_line,
+                "new_start_line": hunk.new_start_line,
+                "new_end_line": hunk.new_end_line,
+                "reason": hunk.reason,
             })).collect::<Vec<_>>(),
             "symbols": report.symbols.iter().map(|target| json!({
                 "id": target.id,
@@ -858,6 +1335,8 @@ pub fn render_changed_report(report: &ChangedImpactReport, json_output: bool) ->
     }
 
     let mut out = String::new();
+    out.push_str(&render_graph_info(&report.graph));
+    out.push('\n');
     out.push_str(&format!("changed files ({}):\n", report.files.len()));
     for file in &report.files {
         out.push_str(&format!("  {}", file.path));
@@ -877,6 +1356,24 @@ pub fn render_changed_report(report: &ChangedImpactReport, json_output: bool) ->
             out.push_str(&format!(" ({ranges})"));
         }
         out.push('\n');
+        for hunk in &file.hunks {
+            let old = format_hunk_range(hunk.old_start_line, hunk.old_end_line);
+            let new = format_hunk_range(hunk.new_start_line, hunk.new_end_line);
+            out.push_str(&format!("    hunk old:{old} new:{new} {}", hunk.status));
+            if let Some(reason) = hunk.reason {
+                out.push_str(&format!(" ({reason})"));
+            }
+            if !hunk.symbols.is_empty() {
+                let symbols = hunk
+                    .symbols
+                    .iter()
+                    .map(|id| id.to_string())
+                    .collect::<Vec<_>>()
+                    .join(",");
+                out.push_str(&format!(" symbols [{symbols}]"));
+            }
+            out.push('\n');
+        }
     }
     out.push_str(&format!("touched symbols ({}):\n", report.symbols.len()));
     for target in &report.symbols {
@@ -906,6 +1403,18 @@ pub fn render_changed_report(report: &ChangedImpactReport, json_output: bool) ->
             out.push_str(&format!("    {} L{}\n", symbol.name, symbol.line));
         }
     }
+    out.push_str(&format!(
+        "unresolved hunks ({}):\n",
+        report.unresolved_hunks.len()
+    ));
+    for hunk in &report.unresolved_hunks {
+        let old = format_hunk_range(hunk.old_start_line, hunk.old_end_line);
+        let new = format_hunk_range(hunk.new_start_line, hunk.new_end_line);
+        out.push_str(&format!(
+            "  {} old:{old} new:{new} ({})\n",
+            hunk.path, hunk.reason
+        ));
+    }
     out
 }
 
@@ -919,6 +1428,8 @@ fn render_human(report: &ImpactReport) -> String {
         out.push_str(" public");
     }
     out.push_str(&format!(" [{}]", report.target.qualified));
+    out.push('\n');
+    out.push_str(&render_graph_info(&report.graph));
     out.push('\n');
     out.push_str(&format!(
         "diffusion: iterations {}, visited {}, truncated {} (t={}, epsilon={})\n",
@@ -1269,6 +1780,17 @@ mod tests {
         };
         let report = analyze_changed(&root, false, &options).expect("analyze unstaged diff");
         assert_eq!(report.files.len(), 1);
+        assert_eq!(report.graph.freshness, GraphFreshness::Fresh);
+        assert!(report
+            .graph
+            .generation
+            .as_deref()
+            .is_some_and(|generation| generation.len() == 64));
+        assert!(report
+            .graph
+            .source_revision
+            .as_deref()
+            .is_some_and(|revision| revision.len() == 40));
         assert!(report.symbols.iter().any(|target| target.name == "greet"));
         assert!(report
             .contracts
@@ -1282,7 +1804,15 @@ mod tests {
         let rendered = render_changed_report(&report, true);
         let record: Value = serde_json::from_str(rendered.trim()).expect("valid changed JSON");
         assert_eq!(record["type"], "impact_changed");
+        assert_eq!(record["freshness"], "fresh");
+        assert!(record["generation"]
+            .as_str()
+            .is_some_and(|value| value.len() == 64));
         assert_eq!(record["changed_files"][0]["path"], "src/lib.rs");
+        assert_eq!(record["changed_files"][0]["hunks"][0]["status"], "resolved");
+        assert!(record["unresolved_hunks"]
+            .as_array()
+            .is_some_and(|hunks| hunks.is_empty()));
 
         let mut output = Vec::new();
         let code = crate::tools::test::run_at(
@@ -1313,6 +1843,97 @@ mod tests {
         };
         let error = analyze_changed(&root, false, &options).expect_err("missing index");
         assert!(error.contains("requires a valid index"), "{error}");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn changed_impact_resolves_current_additions_and_baseline_deletions() {
+        let root = temp_root("changed-hunks");
+        fs::create_dir_all(root.join("src")).unwrap();
+        let baseline = "pub fn helper() {\n    let value = 1;\n}\n";
+        fs::write(root.join("src/lib.rs"), baseline).unwrap();
+        git(&root, &["init", "--quiet"]);
+        git(&root, &["add", "--", "src/lib.rs"]);
+        git(
+            &root,
+            &[
+                "-c",
+                "user.name=Ripseek",
+                "-c",
+                "user.email=ripseek@example.invalid",
+                "commit",
+                "--quiet",
+                "-m",
+                "baseline",
+            ],
+        );
+        crate::index::build_index(&root, true).expect("build baseline index");
+        let options = ImpactOptions {
+            file: None,
+            depth: 4,
+            time: 2.0,
+            epsilon: 0.0001,
+        };
+        let clean = analyze_changed(&root, false, &options).expect("clean diff");
+        assert_eq!(clean.graph.freshness, GraphFreshness::Fresh);
+        assert!(clean.files.is_empty());
+        assert!(clean.unresolved_hunks.is_empty());
+
+        // Insert lines above helper and add a call inside it. With -U0 the
+        // insertion hunk's new line range lies beyond the archived span, so it
+        // only resolves to `helper` through the current source span.
+        let shifted =
+            "// one\n// two\n// three\npub fn helper() {\n    let value = 1;\n    helper();\n}\n";
+        fs::write(root.join("src/lib.rs"), shifted).unwrap();
+        let report = analyze_changed(&root, false, &options).expect("shifted diff");
+        assert_eq!(report.graph.freshness, GraphFreshness::Stale);
+        assert_eq!(report.files.len(), 1);
+        let inserted = report.files[0]
+            .hunks
+            .iter()
+            .find(|hunk| hunk.old_start_line.is_none() && hunk.new_start_line == Some(6))
+            .expect("insertion hunk inside shifted helper");
+        assert_eq!(inserted.status, "resolved");
+        assert_eq!(inserted.reason, None);
+        assert!(
+            !inserted.symbols.is_empty(),
+            "current span must resolve shifted helper"
+        );
+        assert!(report.symbols.iter().any(|target| target.name == "helper"));
+        assert!(report.unresolved_hunks.is_empty());
+
+        // Deleting the archived definition uses the baseline span.
+        fs::write(root.join("src/lib.rs"), "").unwrap();
+        let deleted = analyze_changed(&root, false, &options).expect("deleted diff");
+        let hunk = &deleted.files[0].hunks[0];
+        assert_eq!(hunk.old_start_line, Some(1));
+        assert_eq!(hunk.new_start_line, None);
+        assert_eq!(hunk.status, "resolved");
+        assert_eq!(hunk.reason, None);
+        assert!(
+            !hunk.symbols.is_empty(),
+            "baseline span must resolve helper"
+        );
+        assert!(deleted.symbols.iter().any(|target| target.name == "helper"));
+        assert!(deleted.unresolved_hunks.is_empty());
+
+        // Rebuilding after the deletion drops the definition and makes the
+        // archived file hash differ from git's baseline blob, so the deletion
+        // hunk is explicitly unresolved instead of silently guessing a span.
+        crate::index::build_index(&root, true).expect("rebuild after deletion");
+        let unavailable = analyze_changed(&root, false, &options).expect("unavailable baseline");
+        assert_eq!(unavailable.files[0].hunks[0].status, "unresolved");
+        assert_eq!(
+            unavailable.files[0].hunks[0].reason,
+            Some("baseline_unavailable")
+        );
+        assert_eq!(unavailable.unresolved_hunks.len(), 1);
+        assert_eq!(unavailable.unresolved_hunks[0].path, "src/lib.rs");
+        assert_eq!(
+            unavailable.unresolved_hunks[0].reason,
+            "baseline_unavailable"
+        );
+        assert!(unavailable.symbols.is_empty());
         let _ = fs::remove_dir_all(root);
     }
 

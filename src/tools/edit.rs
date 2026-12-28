@@ -3,7 +3,9 @@
 use crate::ast::syntax::LanguageId;
 use crate::cli::EditArgs;
 use crate::index::graph;
-use crate::index::reuse::{caller_count, FreshIndex, ReuseDiagnostics, WarmIndexProvider};
+use crate::index::reuse::{
+    caller_count, FreshIndex, OpenDiagnostics, ReuseDiagnostics, WarmIndexProvider,
+};
 use crate::tools::{hash, hooks, memory, undo};
 use regex::Regex;
 use std::collections::{HashMap, HashSet};
@@ -669,13 +671,22 @@ fn apply_edits_with_diagnostics(
     }
 
     // Validate the index before any writes so its freshness checks still see
-    // the original files on disk.
-    let (fresh_index, open_diag) = FreshIndex::open_detailed(root, provider);
+    // the original files on disk. Only edited files contribute to diagnostics.
+    let changed_paths: Vec<PathBuf> = applied_files
+        .iter()
+        .filter(|file| file.changed)
+        .map(|file| file.path.clone())
+        .collect();
+    let (fresh_index, open_diag) = if changed_paths.is_empty() {
+        (None, OpenDiagnostics::default())
+    } else {
+        FreshIndex::open_for_paths_detailed(root, &changed_paths, provider)
+    };
     if let Some(diag) = diagnostics {
         diag.apply_open(&open_diag);
         if fresh_index.is_some() {
-            diag.counters.indexed_files += applied_files.iter().filter(|file| file.changed).count();
-        } else {
+            diag.counters.indexed_files += changed_paths.len();
+        } else if !changed_paths.is_empty() {
             diag.counters.fallbacks += 1;
         }
     }

@@ -92,8 +92,8 @@ pub(super) fn extract_at(
     let mut body_ranges: HashMap<(usize, usize), usize> = HashMap::new();
     let mut import_ranges = HashSet::new();
 
-    for declaration in &declarations {
-        let symbol = &declaration.symbol;
+    for declaration in declarations {
+        let crate::ast::syntax::ExtractedDeclaration { symbol, body_range } = declaration;
         let declaration_range = (symbol.start_byte, symbol.end_byte);
         let node = tree
             .root_node()
@@ -116,23 +116,23 @@ pub(super) fn extract_at(
         }
 
         let symbol_index = extracted.symbols.len();
+        let signature = symbol.signature.text;
         let name = symbol
             .name
-            .clone()
             .filter(|name| !name.is_empty())
-            .unwrap_or_else(|| fallback_name(symbol.kind, &symbol.signature.text));
+            .unwrap_or_else(|| fallback_name(symbol.kind, &signature));
         extracted.symbols.push(ExtractedSymbol {
             kind: symbol.kind.to_string(),
             context: scopes.context(node, source, &name),
             name,
-            signature: symbol.signature.text.clone(),
+            signature,
             start_line: u32::try_from(symbol.span.start).unwrap_or(u32::MAX),
             end_line: u32::try_from(inclusive_end_line(source, symbol.end_byte, symbol.span.end))
                 .unwrap_or(u32::MAX),
             raw_calls: Vec::new(),
         });
         declaration_ranges.insert(declaration_range);
-        if let Some((start, end)) = declaration.body_range {
+        if let Some((start, end)) = body_range {
             if end > start && end <= source.len() {
                 body_ranges.entry((start, end)).or_insert(symbol_index);
             }
