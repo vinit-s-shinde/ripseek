@@ -20,6 +20,41 @@ fn edit_files(dir: &TestDir, edits: Value) -> Output {
 }
 
 #[test]
+fn concurrent_session_reads_preserve_disjoint_ranges_until_revision_changes() {
+    let dir = TestDir::new();
+    let content = "line\n".repeat(100);
+    dir.write("lines.txt", &content);
+    let read = |target: &str| ripseek(dir.path(), &["read", "--session", "shared", target]);
+    let targets = ["lines.txt:1-20", "lines.txt:80-100"];
+    let start = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        for target in &targets {
+            scope.spawn(|| {
+                start.wait();
+                let result = read(target);
+                assert!(result.status.success(), "{}", stderr(&result));
+                assert!(stdout(&result).contains(" | line"));
+            });
+        }
+    });
+    for target in targets {
+        let result = read(target);
+        assert!(result.status.success(), "{}", stderr(&result));
+        assert!(
+            stdout(&result).contains("unchanged @"),
+            "{}",
+            stdout(&result)
+        );
+    }
+    dir.write("lines.txt", content.replacen("line", "edit", 1));
+    for (target, expected) in targets.into_iter().zip(["1 | edit", "80 | line"]) {
+        let result = read(target);
+        assert!(result.status.success(), "{}", stderr(&result));
+        assert!(stdout(&result).contains(expected), "{}", stdout(&result));
+    }
+}
+
+#[test]
 fn read_session_saves_hash_and_stubs_unchanged_reads() {
     let dir = TestDir::new();
     dir.write("src/a.txt", "abc");
