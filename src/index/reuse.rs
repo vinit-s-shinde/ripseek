@@ -425,7 +425,7 @@ impl FreshIndex {
             let meta = meta.ok_or("metadata_sidecar_invalid")?;
             for file in archived_files {
                 if crate::work::cancelled() {
-                    return None;
+                    return Err("cancelled");
                 }
                 let path = file.path.as_str();
                 let candidate = candidate_by_path.get(path).ok_or("source_changed")?;
@@ -446,7 +446,7 @@ impl FreshIndex {
             // by both the index builder and this check.
             for candidate in candidates {
                 if crate::work::cancelled() {
-                    return None;
+                    return Err("cancelled");
                 }
                 if archived_by_path.contains_key(candidate.path.as_str()) {
                     continue;
@@ -470,6 +470,12 @@ impl FreshIndex {
                     Some((candidate.path.clone(), read.hash))
                 })
                 .collect();
+            if stop
+                .as_ref()
+                .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed))
+            {
+                return Err("cancelled");
+            }
             if current.len() != archived_files.len() {
                 return Err("source_changed");
             }
