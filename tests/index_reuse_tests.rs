@@ -536,7 +536,7 @@ fn edit_public_api_warning_is_silent_for_private_uncalled_missing_stale_and_corr
     write_edit_fixture(&dir);
     build_index(&dir);
     let fixture = fs::read_to_string(dir.path().join("src/lib.rs")).unwrap();
-    dir.write("src/lib.rs", &format!("{fixture}\n// stale comment\n"));
+    dir.write("src/lib.rs", format!("{fixture}\n// stale comment\n"));
     let output = ripseek_with_stdin(dir.path(), &["edit", "--stdin", "--no-hooks"], &patch);
     assert!(output.status.success(), "{}", stderr(&output));
     assert!(stderr(&output).is_empty(), "{}", stderr(&output));
