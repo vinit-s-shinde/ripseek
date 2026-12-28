@@ -166,11 +166,6 @@ Capability groups:
   (...); scanning live files`) and live-scans when missing/invalid, seeds only a
   missing snapshot, and never rewrites an existing invalid snapshot. Ordinary
   `index` builds never touch `loc-v1.json`.
-- The repository's own weekly issue scout and PR review workflows run this
-  server behind a restricted bridge exposing only search, read, map, sym, and
-  impact, with bounded calls and Gemini Helium `xhigh`; both require
-  `GEMINI_API_KEY` and run only on public repositories (selective source/diff
-  context is sent to Google).
 
 
 ## 4. VERIFIED OPTIONAL GRAMMAR PACKS AND SELF-UPDATE

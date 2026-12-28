@@ -326,7 +326,7 @@ pub struct ReadOutcome {
 pub fn run(args: ReadArgs) -> Result<i32, String> {
     let root = std::env::current_dir()
         .map_err(|err| format!("failed to determine current directory: {err}"))?;
-    let outcome = read_text(&root, &args)?;
+    let outcome = read_text(&root, &args, None)?;
     let stdout = io::stdout();
     let mut out = stdout.lock();
     out.write_all(outcome.output.as_bytes())
@@ -340,23 +340,27 @@ pub fn run(args: ReadArgs) -> Result<i32, String> {
 }
 
 /// Read targets under an explicit root, capturing output and diagnostics.
-pub fn read_text(root: &Path, args: &ReadArgs) -> Result<ReadOutcome, String> {
+pub fn read_text(
+    root: &Path,
+    args: &ReadArgs,
+    implicit: Option<&mut memory::SessionState>,
+) -> Result<ReadOutcome, String> {
     let global_lines = match args.lines.as_deref() {
         Some(raw) => Some(parse_line_range(raw)?),
         None => None,
     };
-    let session_id = match (&args.session, args.delta) {
-        (Some(id), _) => {
-            memory::validate_session_id(id)?;
-            Some(id.clone())
-        }
-        (None, true) => Some(memory::DEFAULT_SESSION.to_string()),
-        (None, false) => None,
-    };
-    let mut session_state = match &session_id {
-        Some(id) => Some(memory::load_session(root, id)?),
-        None => None,
-    };
+    let session_id = args
+        .session
+        .as_deref()
+        .or_else(|| (args.delta && implicit.is_none()).then_some(memory::DEFAULT_SESSION));
+    // Serialize the entire load/observe/save transaction, including revision changes.
+    let _lock = session_id
+        .map(|id| memory::lock_session(root, id))
+        .transpose()?;
+    let mut persisted = session_id
+        .map(|id| memory::load_session(root, id))
+        .transpose()?;
+    let mut session_state = persisted.as_mut().or(implicit);
     let mut warnings: Vec<String> = Vec::new();
     let facts = match memory::load_facts(root) {
         Ok(facts) => facts,
@@ -428,8 +432,8 @@ pub fn read_text(root: &Path, args: &ReadArgs) -> Result<ReadOutcome, String> {
             Some((start, end))
         };
         let file_key = memory::relative_key(root, &resolved_path);
-        let content_hash = content_hash_if_session(session_id.is_some(), data.bytes());
-        let unchanged = match (session_state.as_mut(), content_hash.as_deref()) {
+        let content_hash = content_hash_if_session(session_state.is_some(), data.bytes());
+        let unchanged = match (session_state.as_deref_mut(), content_hash.as_deref()) {
             (Some(state), Some(content_hash)) => {
                 memory::classify_and_record(state, &file_key, content_hash, requested_range)
             }
@@ -527,7 +531,7 @@ pub fn read_text(root: &Path, args: &ReadArgs) -> Result<ReadOutcome, String> {
         }
     }
 
-    if let (Some(id), Some(state)) = (&session_id, &session_state) {
+    if let (Some(id), Some(state)) = (session_id, session_state) {
         if any_success {
             memory::save_session(root, id, state)?;
         }

@@ -35,7 +35,7 @@ use rmcp::model::{
 use rmcp::{tool, tool_handler, tool_router, ServerHandler};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 /// Warm, single-workspace MCP server exposing ripseek tools over stdio.
 #[derive(Clone)]
@@ -43,6 +43,7 @@ pub struct RipseekServer {
     workspace: Arc<Workspace>,
     bridge: Arc<CpuBridge>,
     cache: Arc<IndexCache>,
+    implicit_session: Arc<Mutex<memory::SessionState>>,
     tool_router: ToolRouter<Self>,
 }
 
@@ -56,6 +57,7 @@ impl RipseekServer {
             workspace: Arc::new(workspace),
             bridge: Arc::new(bridge),
             cache: Arc::new(cache),
+            implicit_session: Arc::default(),
             tool_router: Self::tool_router(),
         })
     }
@@ -172,7 +174,9 @@ impl RipseekServer {
         Parameters(params): Parameters<ReadParams>,
     ) -> Result<CallToolResult, McpError> {
         let workspace = Arc::clone(&self.workspace);
-        self.run_cpu(move || read_impl(&workspace, params)).await
+        let session = Arc::clone(&self.implicit_session);
+        self.run_cpu(move || read_impl(&workspace, params, &session))
+            .await
     }
 
     /// Outline code structure with tree-sitter.
@@ -674,7 +678,11 @@ fn rewrite_read_target(workspace: &Workspace, raw: &str) -> Result<String, Strin
     workspace.resolve(raw)
 }
 
-fn read_impl(workspace: &Workspace, params: ReadParams) -> Result<String, String> {
+fn read_impl(
+    workspace: &Workspace,
+    params: ReadParams,
+    session: &Mutex<memory::SessionState>,
+) -> Result<String, String> {
     params.validate()?;
     let mut targets = Vec::with_capacity(params.targets.len());
     for raw in &params.targets {
@@ -689,7 +697,14 @@ fn read_impl(workspace: &Workspace, params: ReadParams) -> Result<String, String
         session: params.session,
         delta: params.delta,
     };
-    let outcome = read::read_text(workspace.root(), &args)?;
+    let outcome = if args.delta && args.session.is_none() {
+        let mut state = session
+            .lock()
+            .map_err(|_| "implicit read session poisoned")?;
+        read::read_text(workspace.root(), &args, Some(&mut state))?
+    } else {
+        read::read_text(workspace.root(), &args, None)?
+    };
     let mut text = outcome.output;
     for warning in &outcome.warnings {
         push_line(&mut text, warning.trim_end());

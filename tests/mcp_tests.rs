@@ -191,6 +191,28 @@ fn assert_tool_error(result: &Value, context: &str) -> String {
 }
 
 #[test]
+fn implicit_delta_is_per_connection_and_named_sessions_are_shared() {
+    let dir = TestDir::new();
+    dir.write("a.txt", "hello\n");
+    let mut first = McpClient::spawn_default(dir.path());
+    let mut second = McpClient::spawn_default(dir.path());
+    first.handshake();
+    second.handshake();
+    let read =
+        |client: &mut McpClient, args| assert_tool_ok(&client.call_tool("read", args), "read");
+    let implicit = json!({"targets": ["a.txt"], "delta": true});
+    for client in [&mut first, &mut second] {
+        assert!(read(client, implicit.clone()).contains("1 | hello"));
+        assert!(read(client, implicit.clone()).contains("unchanged @"));
+    }
+    let named = json!({"targets": ["a.txt"], "delta": true, "session": "shared"});
+    assert!(read(&mut first, named.clone()).contains("1 | hello"));
+    assert!(read(&mut second, named).contains("unchanged @"));
+    first.close();
+    second.close();
+}
+
+#[test]
 fn initialize_exposes_instructions_and_exact_tool_schemas() {
     let dir = TestDir::new();
     dir.write("src/lib.rs", "pub fn demo() {}\n");

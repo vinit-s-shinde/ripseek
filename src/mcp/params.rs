@@ -217,7 +217,7 @@ pub struct ReadParams {
     pub json: bool,
     /// Track file hashes in `.ripseek/sessions/<ID>.json` and stub unchanged reads.
     pub session: Option<String>,
-    /// Shorthand for delta stubs using the default session ID.
+    /// Use delta stubs local to this MCP connection unless a session ID is supplied.
     #[serde(default)]
     pub delta: bool,
 }
