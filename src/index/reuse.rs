@@ -214,6 +214,9 @@ impl FreshIndex {
         if meta_usable {
             let meta = meta?;
             for file in archived_files {
+                if crate::work::cancelled() {
+                    return None;
+                }
                 let path = file.path.as_str();
                 let candidate = candidate_by_path.get(path)?;
                 let entry = meta.file(path)?;
@@ -231,6 +234,9 @@ impl FreshIndex {
             // reflects the current workspace. Invalid/binary files are skipped
             // by both the index builder and this check.
             for candidate in candidates {
+                if crate::work::cancelled() {
+                    return None;
+                }
                 if archived_by_path.contains_key(candidate.path.as_str()) {
                     continue;
                 }
@@ -239,9 +245,16 @@ impl FreshIndex {
                 }
             }
         } else {
+            let stop = crate::work::stop_flag();
             let current: Vec<(String, String)> = candidates
                 .par_iter()
                 .filter_map(|candidate| {
+                    if stop
+                        .as_ref()
+                        .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed))
+                    {
+                        return None;
+                    }
                     let read = build::read_text_candidate(&index_root.join(&candidate.path))?;
                     Some((candidate.path.clone(), read.hash))
                 })

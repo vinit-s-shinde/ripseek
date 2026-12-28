@@ -133,6 +133,7 @@ pub(crate) fn map_text_with_provider(
             .map(MapEntry::Disk)
             .collect(),
     };
+    crate::work::checkpoint()?;
     if entries.iter().all(|entry| entry.language().is_none()) {
         crate::lang::missing_scope(root)?;
     }
@@ -313,7 +314,7 @@ fn collect_indexed_entries<'a>(
         max_filesize,
         index,
     };
-    builder.build_parallel().visit(&mut collector);
+    crate::work::visit(builder, &mut collector);
     drop(collector);
 
     let mut entries = Vec::new();
@@ -460,7 +461,7 @@ fn collect_files(root: &Path, max_filesize: u64) -> Result<Vec<MappedFile>, Stri
         sender,
         max_filesize,
     };
-    builder.build_parallel().visit(&mut collector);
+    crate::work::visit(builder, &mut collector);
     drop(collector);
 
     let mut files = Vec::new();

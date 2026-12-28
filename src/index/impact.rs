@@ -421,10 +421,10 @@ pub fn analyze_impact_id(
 
     let caller_distances = traverse(target_id, options.depth, |node| {
         index.callers_iter(node as usize).into_iter().flatten()
-    });
+    })?;
     let callee_distances = traverse(target_id, options.depth, |node| {
         index.callees_iter(node as usize).into_iter().flatten()
-    });
+    })?;
 
     let config = DiffusionConfig::new(DiffusionDirection::Both)
         .with_time(options.time)
@@ -480,6 +480,7 @@ pub fn analyze_impact_id(
     blast_ids.extend(caller_distances.keys().copied());
     blast_ids.extend(callee_distances.keys().copied());
     let contracts = collect_contracts(index, &target_meta, &blast_ids);
+    crate::work::checkpoint()?;
 
     let counts = ImpactCounts {
         direct_callers: direct_callers.len(),
@@ -541,15 +542,17 @@ fn traverse<I: Iterator<Item = u32>>(
     start: u32,
     depth: usize,
     mut neighbors: impl FnMut(u32) -> I,
-) -> BTreeMap<u32, usize> {
+) -> Result<BTreeMap<u32, usize>, String> {
     let mut distances = BTreeMap::new();
     let mut queue = VecDeque::new();
     queue.push_back((start, 0usize));
     while let Some((node, distance)) = queue.pop_front() {
+        crate::work::checkpoint()?;
         if distance >= depth {
             continue;
         }
         for next in neighbors(node) {
+            crate::work::checkpoint()?;
             if next == start {
                 continue;
             }
@@ -560,7 +563,7 @@ fn traverse<I: Iterator<Item = u32>>(
             }
         }
     }
-    distances
+    Ok(distances)
 }
 
 fn split_nodes(
@@ -573,6 +576,9 @@ fn split_nodes(
     let mut direct = Vec::new();
     let mut transitive = Vec::new();
     for (&id, &distance) in distances {
+        if crate::work::cancelled() {
+            break;
+        }
         let Some(meta) = index_graph::symbol_meta_ref(index, id) else {
             continue;
         };
@@ -648,6 +654,9 @@ fn collect_contracts(
     let symbols =
         (0..index.symbol_count()).filter_map(|id| index_graph::symbol_meta_ref(index, id as u32));
     for meta in symbols {
+        if crate::work::cancelled() {
+            break;
+        }
         let type_decl = index_graph::is_type_declaration(meta.kind);
         if !type_decl && !meta.is_public() {
             continue;
@@ -668,6 +677,9 @@ fn collect_contracts(
             .or_insert(Some(meta.name));
     }
     for import in index.imports.as_slice() {
+        if crate::work::cancelled() {
+            break;
+        }
         if !index_graph::contains_identifier(import.signature.as_str(), target.name) {
             continue;
         }
@@ -969,6 +981,25 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     static TEST_COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+    #[test]
+    fn cancelled_traversal_stops_inside_a_high_degree_node() {
+        let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let visited = std::cell::Cell::new(0);
+        let result = crate::work::on_worker(flag.clone(), || {
+            traverse(0, 1, |_| {
+                (1..1000).inspect(|id| {
+                    visited.set(*id);
+                    if *id == 5 {
+                        flag.store(true, Ordering::Relaxed);
+                    }
+                })
+            })
+        });
+        assert_eq!(result.unwrap_err(), "request cancelled");
+        assert_eq!(visited.get(), 5);
+        assert!(!crate::work::cancelled());
+    }
 
     fn temp_root(label: &str) -> std::path::PathBuf {
         let id = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);

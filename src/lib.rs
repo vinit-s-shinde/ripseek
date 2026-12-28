@@ -7,6 +7,7 @@ pub mod mcp;
 mod recovery;
 pub mod search;
 pub mod tools;
+mod work;
 
 // Keep the original flat module paths working for library and bench callers.
 pub use ast::{map, sym, syntax};
@@ -322,7 +323,9 @@ fn search_with_writer(
     }
     let stats = SearchStats::tracking_failures(explain_no_match);
     let match_count = AtomicUsize::new(0);
-    let stop = AtomicBool::new(false);
+    let worker_stop = work::stop_flag();
+    let local_stop = AtomicBool::new(false);
+    let stop = worker_stop.as_deref().unwrap_or(&local_stop);
     let mut renderer = Renderer::new(
         writer,
         request.json,
@@ -332,21 +335,42 @@ fn search_with_writer(
     );
     let explicit_file = roots.len() == 1
         && std::fs::symlink_metadata(&roots[0]).is_ok_and(|metadata| metadata.is_file());
-    let mut hits = if explicit_file {
-        // Reuse the walker's explicit-root handling and scan its only
-        // entry on the calling thread.
-        let hits = OnceLock::new();
-        let ctx = SearchContext {
-            config: &config,
-            tx: &hits,
-            match_count: &match_count,
-            stop: &stop,
-            stats: &stats,
-        };
-        if let Some(entry) = builder.build().next() {
-            process_entry(entry, &ctx, &mut Scratch::new());
+    let mut hits = if explicit_file || worker_stop.is_some() {
+        // Single files and MCP requests reuse the calling worker. Consume
+        // one file at a time without a producer thread or another walker pool.
+        if !explicit_file && needs_sorted_walk(request, max_results, &roots) {
+            builder.sort_by_file_path(|a, b| a.cmp(b));
         }
-        hits.into_inner().unwrap_or_default()
+        let mut hits = Vec::new();
+        let mut scratch = Scratch::new();
+        for entry in builder.build() {
+            let batch = OnceLock::new();
+            let ctx = SearchContext {
+                config: &config,
+                tx: &batch,
+                match_count: &match_count,
+                stop,
+                stats: &stats,
+            };
+            let state = process_entry(entry, &ctx, &mut scratch);
+            if let Some(batch) = batch.into_inner() {
+                if collect_hits || explicit_file {
+                    hits.extend(batch);
+                } else {
+                    for hit in batch {
+                        renderer.render(&hit);
+                        if renderer.stopped() {
+                            break;
+                        }
+                    }
+                }
+            }
+            if renderer.stopped() || matches!(state, ignore::WalkState::Quit) {
+                break;
+            }
+        }
+        work::checkpoint()?;
+        hits
     } else {
         let threads = request.threads.unwrap_or_else(default_threads);
         let sorted_walk = needs_sorted_walk(request, max_results, &roots);
@@ -357,7 +381,7 @@ fn search_with_writer(
         let queue_capacity = worker_threads.clamp(1, 8);
         let (tx, rx) = mpsc::sync_channel::<Vec<SearchHit>>(queue_capacity);
         std::thread::scope(|scope| -> Result<Vec<SearchHit>, String> {
-            let (stats, match_count, stop) = (&stats, &match_count, &stop);
+            let (stats, match_count) = (&stats, &match_count);
             let config = &config;
             let producer = scope.spawn(move || {
                 let ctx = SearchContext {

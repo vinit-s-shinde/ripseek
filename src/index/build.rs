@@ -836,7 +836,9 @@ pub(crate) fn collect_metadata_candidates(root: &Path) -> Result<Vec<CandidateMe
         root: root.to_path_buf(),
         canonical_root,
     };
-    builder.build_parallel().visit(&mut collector);
+    crate::work::visit(builder, &mut collector);
+    // Never treat an interrupted metadata walk as a complete source snapshot.
+    crate::work::checkpoint()?;
     drop(collector);
 
     let mut candidates = Vec::new();

@@ -35,7 +35,7 @@ use rmcp::model::{
 use rmcp::{tool, tool_handler, tool_router, ServerHandler};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 /// Warm, single-workspace MCP server exposing ripseek tools over stdio.
 #[derive(Clone)]
@@ -43,6 +43,7 @@ pub struct RipseekServer {
     workspace: Arc<Workspace>,
     bridge: Arc<CpuBridge>,
     cache: Arc<IndexCache>,
+    implicit_session: Arc<Mutex<memory::SessionState>>,
     tool_router: ToolRouter<Self>,
 }
 
@@ -56,13 +57,25 @@ impl RipseekServer {
             workspace: Arc::new(workspace),
             bridge: Arc::new(bridge),
             cache: Arc::new(cache),
+            implicit_session: Arc::default(),
             tool_router: Self::tool_router(),
         })
     }
 
+    /// General CPU admission for read, memory and report. Expensive jobs
+    /// use run_analysis so they cannot consume the last slot in a multi-worker pool.
+    async fn run_cpu<F, E>(&self, work: F) -> Result<CallToolResult, McpError>
+    where
+        F: FnOnce() -> Result<String, E> + Send + 'static,
+        E: Into<Failure> + Send + 'static,
+    {
+        crate::lang::begin_request();
+        Ok(Self::inline_result(self.bridge.run_light(work).await?))
+    }
+
     /// Run one engine closure on the CPU pool, mapping tool errors to MCP tool
     /// results and bridge failures to protocol errors.
-    async fn run_cpu<F, E>(&self, work: F) -> Result<CallToolResult, McpError>
+    async fn run_analysis<F, E>(&self, work: F) -> Result<CallToolResult, McpError>
     where
         F: FnOnce() -> Result<String, E> + Send + 'static,
         E: Into<Failure> + Send + 'static,
@@ -161,7 +174,9 @@ impl RipseekServer {
         Parameters(params): Parameters<ReadParams>,
     ) -> Result<CallToolResult, McpError> {
         let workspace = Arc::clone(&self.workspace);
-        self.run_cpu(move || read_impl(&workspace, params)).await
+        let session = Arc::clone(&self.implicit_session);
+        self.run_cpu(move || read_impl(&workspace, params, &session))
+            .await
     }
 
     /// Outline code structure with tree-sitter.
@@ -182,7 +197,7 @@ impl RipseekServer {
     ) -> Result<CallToolResult, McpError> {
         let workspace = Arc::clone(&self.workspace);
         let cache = Arc::clone(&self.cache);
-        self.run_cpu(move || map_impl(&workspace, &cache, params))
+        self.run_analysis(move || map_impl(&workspace, &cache, params))
             .await
     }
 
@@ -203,15 +218,6 @@ impl RipseekServer {
         Parameters(params): Parameters<SymParams>,
     ) -> Result<CallToolResult, McpError> {
         let workspace = Arc::clone(&self.workspace);
-        if let Some(raw) = params.path.as_deref() {
-            if let Ok(resolved) = workspace.resolve(raw) {
-                if Path::new(&resolved).is_file() {
-                    crate::lang::begin_request();
-                    let result = sym_impl(&workspace, &self.cache, params);
-                    return Ok(result.unwrap_or_else(tool_error));
-                }
-            }
-        }
         let cache = Arc::clone(&self.cache);
         crate::lang::begin_request();
         Ok(self
@@ -239,7 +245,7 @@ impl RipseekServer {
     ) -> Result<CallToolResult, McpError> {
         let workspace = Arc::clone(&self.workspace);
         let cache = Arc::clone(&self.cache);
-        self.run_cpu(move || edit_impl(&workspace, &cache, params))
+        self.run_analysis(move || edit_impl(&workspace, &cache, params))
             .await
     }
 
@@ -261,11 +267,7 @@ impl RipseekServer {
     ) -> Result<CallToolResult, McpError> {
         let workspace = Arc::clone(&self.workspace);
         let cache = Arc::clone(&self.cache);
-        if let Some(mapped) = cache.get_warm() {
-            let result = impact_with_mapped(&workspace, &mapped, params);
-            return Ok(Self::inline_result(result));
-        }
-        self.run_cpu(move || impact_impl(&workspace, &cache, params))
+        self.run_analysis(move || impact_impl(&workspace, &cache, params))
             .await
     }
 
@@ -287,7 +289,7 @@ impl RipseekServer {
     ) -> Result<CallToolResult, McpError> {
         let workspace = Arc::clone(&self.workspace);
         let cache = Arc::clone(&self.cache);
-        self.run_cpu(move || pack_impl(&workspace, &cache, params))
+        self.run_analysis(move || pack_impl(&workspace, &cache, params))
             .await
     }
 
@@ -325,7 +327,7 @@ impl RipseekServer {
             };
         }
         let cache = Arc::clone(&self.cache);
-        self.run_cpu(move || index_impl(&workspace, &cache, params))
+        self.run_analysis(move || index_impl(&workspace, &cache, params))
             .await
     }
 
@@ -346,7 +348,8 @@ impl RipseekServer {
         Parameters(params): Parameters<DiffParams>,
     ) -> Result<CallToolResult, McpError> {
         let workspace = Arc::clone(&self.workspace);
-        self.run_cpu(move || diff_impl(&workspace, params)).await
+        self.run_analysis(move || diff_impl(&workspace, params))
+            .await
     }
 
     /// Show compact line ownership from git blame.
@@ -366,7 +369,8 @@ impl RipseekServer {
         Parameters(params): Parameters<BlameParams>,
     ) -> Result<CallToolResult, McpError> {
         let workspace = Arc::clone(&self.workspace);
-        self.run_cpu(move || blame_impl(&workspace, params)).await
+        self.run_analysis(move || blame_impl(&workspace, params))
+            .await
     }
 
     /// Manage scoped repository facts.
@@ -386,8 +390,7 @@ impl RipseekServer {
         Parameters(params): Parameters<MemoryParams>,
     ) -> Result<CallToolResult, McpError> {
         let workspace = Arc::clone(&self.workspace);
-        let result = memory_impl(&workspace, params);
-        Ok(Self::inline_result(result))
+        self.run_cpu(move || memory_impl(&workspace, params)).await
     }
 
     /// Generate a safe, redacted bug report draft.
@@ -406,8 +409,7 @@ impl RipseekServer {
         &self,
         Parameters(params): Parameters<ReportParams>,
     ) -> Result<CallToolResult, McpError> {
-        let result = report_impl(params);
-        Ok(Self::inline_result(result))
+        self.run_cpu(move || report_impl(params)).await
     }
 
     /// List, preview, or restore an edit checkpoint.
@@ -427,7 +429,8 @@ impl RipseekServer {
         Parameters(params): Parameters<UndoParams>,
     ) -> Result<CallToolResult, McpError> {
         let workspace = Arc::clone(&self.workspace);
-        self.run_cpu(move || undo_impl(&workspace, params)).await
+        self.run_analysis(move || undo_impl(&workspace, params))
+            .await
     }
 }
 
@@ -452,8 +455,24 @@ impl ServerHandler for RipseekServer {
             ));
         };
         let recovery = argument_recovery(&tool.input_schema, request.arguments.as_ref());
+        // Only abandon read-only operations. Session reads can publish state,
+        // and edits, index builds and undo must finish their transactions.
+        let read_only = tool.annotations.as_ref().and_then(|a| a.read_only_hint) == Some(true)
+            || (request.name == "read"
+                && request.arguments.as_ref().is_some_and(|args| {
+                    !args.contains_key("session") && args.get("delta") != Some(&Value::Bool(true))
+                }));
+        let cancel = context.ct.clone();
         let call = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
-        let mut response = self.tool_router.call(call).await?;
+        let pending = self.tool_router.call(call);
+        let mut response = if read_only {
+            cancel
+                .run_until_cancelled(pending)
+                .await
+                .ok_or_else(|| McpError::internal_error("request cancelled", None))??
+        } else {
+            pending.await?
+        };
         // rmcp keeps deserialization failures at the tool-result level.
         if let CallToolResponse::Complete(result) = &mut response {
             if result.is_error == Some(true)
@@ -659,7 +678,11 @@ fn rewrite_read_target(workspace: &Workspace, raw: &str) -> Result<String, Strin
     workspace.resolve(raw)
 }
 
-fn read_impl(workspace: &Workspace, params: ReadParams) -> Result<String, String> {
+fn read_impl(
+    workspace: &Workspace,
+    params: ReadParams,
+    session: &Mutex<memory::SessionState>,
+) -> Result<String, String> {
     params.validate()?;
     let mut targets = Vec::with_capacity(params.targets.len());
     for raw in &params.targets {
@@ -674,7 +697,14 @@ fn read_impl(workspace: &Workspace, params: ReadParams) -> Result<String, String
         session: params.session,
         delta: params.delta,
     };
-    let outcome = read::read_text(workspace.root(), &args)?;
+    let outcome = if args.delta && args.session.is_none() {
+        let mut state = session
+            .lock()
+            .map_err(|_| "implicit read session poisoned")?;
+        read::read_text(workspace.root(), &args, Some(&mut state))?
+    } else {
+        read::read_text(workspace.root(), &args, None)?
+    };
     let mut text = outcome.output;
     for warning in &outcome.warnings {
         push_line(&mut text, warning.trim_end());
@@ -830,16 +860,8 @@ fn impact_impl(
 ) -> Result<String, Failure> {
     let options = impact_options(workspace, &params)?;
     let mapped = cache.get_detailed()?;
+    crate::work::checkpoint()?;
     render_impact(&mapped, &params.symbol, options, params.json)
-}
-
-fn impact_with_mapped(
-    workspace: &Workspace,
-    mapped: &MappedIndex,
-    params: ImpactParams,
-) -> Result<String, Failure> {
-    let options = impact_options(workspace, &params)?;
-    render_impact(mapped, &params.symbol, options, params.json)
 }
 
 fn impact_options(workspace: &Workspace, params: &ImpactParams) -> Result<ImpactOptions, Failure> {
