@@ -457,8 +457,103 @@ fn invalid_roots_fail_with_exit_two() {
         stderr(&file)
     );
 
-    // A direct file root is also rejected for --check/--stats, and no state is created.
+    // A direct file root is also rejected for --stats/--check, and no state is created.
     let check = ripseek(dir.path(), &["index", "--check", "file.rs"]);
     assert_eq!(check.status.code(), Some(2));
     assert!(!dir.path().join(".ripseek").exists());
+}
+
+#[test]
+fn build_diagnostics_report_sidecars_cache_reuse_and_optional_timings() {
+    let dir = TestDir::new();
+    dir.write("src/lib.rs", "pub fn example() -> i32 { 1 }\n");
+    dir.write("src/binary.rs", [0u8, 1, 2]);
+
+    let first = ripseek(dir.path(), &["index", "--json"]);
+    assert!(first.status.success(), "{}", stderr(&first));
+    let record = assert_single_json(&first);
+    let diagnostics = &record["diagnostics"];
+    assert_eq!(diagnostics["stamp_status"], "valid");
+    assert_eq!(diagnostics["metadata_status"], "valid");
+    assert_eq!(diagnostics["skipped_files"], 1);
+    assert_eq!(diagnostics["cache_reuse"]["metadata"], 0);
+    assert_eq!(diagnostics["cache_reuse"]["hash"], 0);
+    assert_eq!(diagnostics["fallback_reason"], "index_missing");
+    assert!(diagnostics.get("stages").is_none(), "{diagnostics}");
+    let generation = diagnostics["generation"]
+        .as_str()
+        .expect("generation digest");
+    assert_eq!(generation.len(), 64);
+
+    let cached = ripseek(dir.path(), &["index", "--json", "--timings"]);
+    assert!(cached.status.success(), "{}", stderr(&cached));
+    let cached_record = assert_single_json(&cached);
+    assert_eq!(cached_record["files_indexed"], 0);
+    assert_eq!(cached_record["files_reused"], 1);
+    let cached_diag = &cached_record["diagnostics"];
+    assert_eq!(cached_diag["generation"], generation);
+    assert_eq!(cached_diag["stamp_status"], "valid");
+    assert_eq!(cached_diag["metadata_status"], "valid");
+    assert_eq!(cached_diag["skipped_files"], 1);
+    assert_eq!(cached_diag["cache_reuse"]["metadata"], 1);
+    assert_eq!(cached_diag["cache_reuse"]["hash"], 0);
+    assert!(cached_diag["fallback_reason"].is_null(), "{cached_diag}");
+    let stages = &cached_diag["stages"];
+    for key in [
+        "discover_ms",
+        "load_existing_ms",
+        "read_extract_ms",
+        "graph_ms",
+        "save_index_ms",
+        "save_sidecars_ms",
+        "total_ms",
+    ] {
+        assert!(stages[key].is_number(), "missing stage {key}: {stages}");
+    }
+
+    let human = ripseek(dir.path(), &["index", "--rebuild", "--timings"]);
+    assert!(human.status.success(), "{}", stderr(&human));
+    let text = stdout(&human);
+    assert!(text.contains("index diagnostics:"), "{text}");
+    assert!(text.contains("fallback rebuild_requested"), "{text}");
+    assert!(text.contains("index stages:"), "{text}");
+
+    // Missing metadata sidecar: the build re-reads sources and reports why.
+    fs::remove_file(dir.path().join(".ripseek").join("index.meta")).unwrap();
+    let missing_meta = ripseek(dir.path(), &["index", "--json"]);
+    assert!(missing_meta.status.success(), "{}", stderr(&missing_meta));
+    let record = assert_single_json(&missing_meta);
+    assert_eq!(record["files_modified"], 1);
+    assert_eq!(
+        record["diagnostics"]["fallback_reason"],
+        "metadata_sidecar_missing"
+    );
+    assert_eq!(record["diagnostics"]["stamp_status"], "valid");
+    assert_eq!(record["diagnostics"]["metadata_status"], "valid");
+
+    // Stale metadata sidecar is detected against the archive digest.
+    dir.write(
+        ".ripseek/index.meta",
+        r#"{"version":1,"index_digest":"stale","files":{}}"#,
+    );
+    let stale_meta = ripseek(dir.path(), &["index", "--json", "--timings"]);
+    assert!(stale_meta.status.success(), "{}", stderr(&stale_meta));
+    let record = assert_single_json(&stale_meta);
+    assert_eq!(record["files_modified"], 1);
+    assert_eq!(
+        record["diagnostics"]["fallback_reason"],
+        "metadata_sidecar_stale"
+    );
+    assert!(record["diagnostics"]["stages"]["total_ms"].is_number());
+
+    // Invalid archive forces a full rebuild with a stable reason.
+    dir.write(".ripseek/index.bin", b"not an index");
+    let corrupt = ripseek(dir.path(), &["index", "--json"]);
+    assert!(corrupt.status.success(), "{}", stderr(&corrupt));
+    let record = assert_single_json(&corrupt);
+    assert_eq!(record["rebuilt"], true);
+    assert_eq!(record["files_indexed"], 1);
+    assert_eq!(record["diagnostics"]["fallback_reason"], "invalid_archive");
+    assert_eq!(record["diagnostics"]["skipped_files"], 1);
+    assert_eq!(record["diagnostics"]["cache_reuse"]["metadata"], 0);
 }

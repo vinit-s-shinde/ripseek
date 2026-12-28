@@ -60,6 +60,39 @@ pub struct BuildSummary {
     pub rebuilt: bool,
 }
 
+/// Breakdown of files reused without re-parsing.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub(crate) struct CacheReuseCounts {
+    pub metadata: usize,
+    pub hash: usize,
+}
+
+/// Optional stage timings captured by an index build.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub(crate) struct BuildStages {
+    pub discover_ms: f64,
+    pub load_existing_ms: f64,
+    pub read_extract_ms: f64,
+    pub graph_ms: f64,
+    pub save_index_ms: f64,
+    pub save_sidecars_ms: f64,
+    pub total_ms: f64,
+}
+
+/// Structured build diagnostics: archive generation, sidecar state, skipped
+/// files, cache reuse, fallback reason, and optional stage timings.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub(crate) struct BuildDiagnostics {
+    pub generation: String,
+    pub stamp_status: SidecarStatus,
+    pub metadata_status: SidecarStatus,
+    pub skipped_files: usize,
+    pub cache_reuse: CacheReuseCounts,
+    pub fallback_reason: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stages: Option<BuildStages>,
+}
+
 /// Freshness status returned by `ripseek index --check`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CheckStatus {
@@ -230,6 +263,10 @@ impl ExistingCache {
                 start_line: symbol.start_line.to_native(),
                 end_line: symbol.end_line.to_native(),
                 raw_calls,
+                context: rkyv::deserialize::<_, rkyv::rancor::Error>(
+                    archived.contexts.get(symbol_id)?,
+                )
+                .ok()?,
             });
         }
 
@@ -269,12 +306,18 @@ fn matching_file_meta<'a>(
         .then_some(entry)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn unchanged_summary(
     mapped: &MappedIndex,
     meta: &IndexMeta,
     candidates: &[CandidateMeta],
     started: Instant,
-) -> Option<BuildSummary> {
+    discover_ms: f64,
+    load_existing_ms: f64,
+    metadata_status: SidecarStatus,
+    fallback_reason: Option<&'static str>,
+    include_timings: bool,
+) -> Option<(BuildSummary, BuildDiagnostics)> {
     let archived = mapped.archived_validated();
     let files = archived.files.as_slice();
     // The walker and builder order rows by path. Require an exact one-to-one
@@ -294,7 +337,7 @@ fn unchanged_summary(
         return None;
     }
 
-    Some(BuildSummary {
+    let summary = BuildSummary {
         files_indexed: 0,
         files_reused: files.len(),
         files_removed: 0,
@@ -308,13 +351,35 @@ fn unchanged_summary(
         elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
         schema_version: mapped.schema_version(),
         rebuilt: false,
-    })
+    };
+    let diagnostics = BuildDiagnostics {
+        generation: store::hex_digest(mapped.digest()),
+        stamp_status: mapped.stamp_status,
+        metadata_status,
+        skipped_files: 0,
+        cache_reuse: CacheReuseCounts {
+            metadata: files.len(),
+            hash: 0,
+        },
+        fallback_reason,
+        stages: include_timings.then(|| BuildStages {
+            discover_ms,
+            load_existing_ms,
+            read_extract_ms: 0.0,
+            graph_ms: 0.0,
+            save_index_ms: 0.0,
+            save_sidecars_ms: 0.0,
+            total_ms: elapsed_ms(started),
+        }),
+    };
+    Some((summary, diagnostics))
 }
 
 struct ReadOutcome {
     stub: FileStub,
     meta: IndexedFileMeta,
     reused: bool,
+    from_metadata: bool,
 }
 
 pub(crate) struct ReadSource {
@@ -326,30 +391,73 @@ pub(crate) struct ReadSource {
 
 /// Build (or incrementally update) `.ripseek/index.bin` under `root`.
 pub fn build_index(root: &Path, rebuild: bool) -> Result<BuildSummary, String> {
+    build_index_detailed(root, rebuild, false).map(|(summary, _)| summary)
+}
+
+/// Build the index and return structured diagnostics alongside the summary.
+pub(crate) fn build_index_detailed(
+    root: &Path,
+    rebuild: bool,
+    include_timings: bool,
+) -> Result<(BuildSummary, BuildDiagnostics), String> {
     validate_root(root)?;
     let started = Instant::now();
+    let discover_started = Instant::now();
     let candidates = collect_metadata_candidates(root)?;
+    let discover_ms = elapsed_ms(discover_started);
     if candidates.is_empty() {
         crate::lang::missing_scope(root)?;
     }
+    let load_started = Instant::now();
+    let mut fallback_reason: Option<&'static str> = rebuild.then_some("rebuild_requested");
     let cache = if rebuild {
         None
     } else {
         let index_path = store::index_path(root);
-        if let Ok(mapped) = store::load_index(&index_path) {
-            let meta = store::load_index_meta(&index_path, &mapped);
-            if let Some(summary) = meta
-                .as_ref()
-                .and_then(|meta| unchanged_summary(&mapped, meta, &candidates, started))
-            {
-                return Ok(summary);
+        match store::load_index(&index_path) {
+            Ok(mapped) => {
+                let meta_result = store::load_index_meta_detailed(&index_path, &mapped);
+                let metadata_status = match &meta_result {
+                    Ok(_) => SidecarStatus::Valid,
+                    Err(status) => *status,
+                };
+                let meta = meta_result.ok();
+                if metadata_status != SidecarStatus::Valid {
+                    fallback_reason = Some(store::metadata_sidecar_reason(metadata_status));
+                } else if mapped.stamp_status != SidecarStatus::Valid && fallback_reason.is_none() {
+                    fallback_reason = Some(store::stamp_sidecar_reason(mapped.stamp_status));
+                }
+                let load_existing_ms = elapsed_ms(load_started);
+                if let Some((summary, diagnostics)) = meta.as_ref().and_then(|meta| {
+                    unchanged_summary(
+                        &mapped,
+                        meta,
+                        &candidates,
+                        started,
+                        discover_ms,
+                        load_existing_ms,
+                        metadata_status,
+                        fallback_reason,
+                        include_timings,
+                    )
+                }) {
+                    return Ok((summary, diagnostics));
+                }
+                Some(ExistingCache::new(mapped, meta))
             }
-            Some(ExistingCache::new(mapped, meta))
-        } else {
-            None
+            Err(err) => {
+                fallback_reason = Some(match err {
+                    store::StoreError::Missing(_) => "index_missing",
+                    store::StoreError::Io(_) => "index_unreadable",
+                    _ => "invalid_archive",
+                });
+                None
+            }
         }
     };
+    let load_existing_ms = elapsed_ms(load_started);
     let full_rebuild = cache.is_none();
+    let read_started = Instant::now();
     let mut outcomes: Vec<Option<ReadOutcome>> = (0..candidates.len()).map(|_| None).collect();
     let mut read_jobs = Vec::new();
     for (index, candidate) in candidates.iter().enumerate() {
@@ -366,6 +474,7 @@ pub fn build_index(root: &Path, rebuild: bool) -> Result<BuildSummary, String> {
                     hash,
                 },
                 reused: true,
+                from_metadata: true,
             });
         } else {
             read_jobs.push(index);
@@ -402,7 +511,12 @@ pub fn build_index(root: &Path, rebuild: bool) -> Result<BuildSummary, String> {
                         .and_then(|cache| cache.stub_for_hash(candidate, &read.hash));
                     (stub, read.hash, read.size, read.mtime_ns, true)
                 } else {
-                    let extracted = extract::extract_file(&read.source, candidate.language, parser);
+                    let extracted = extract::extract_at(
+                        &candidate.path,
+                        &read.source,
+                        candidate.language,
+                        parser,
+                    );
                     let stub = Some(FileStub {
                         file: FileEntry {
                             path: candidate.path.clone(),
@@ -435,6 +549,7 @@ pub fn build_index(root: &Path, rebuild: bool) -> Result<BuildSummary, String> {
                                 hash,
                             },
                             reused,
+                            from_metadata: false,
                         },
                     )
                 })
@@ -448,10 +563,14 @@ pub fn build_index(root: &Path, rebuild: bool) -> Result<BuildSummary, String> {
     for (index, outcome) in processed {
         outcomes[index] = Some(outcome);
     }
+    let read_extract_ms = elapsed_ms(read_started);
+    let graph_started = Instant::now();
 
     let mut files_added = 0usize;
     let mut files_modified = 0usize;
     let mut files_reused = 0usize;
+    let mut metadata_reuses = 0usize;
+    let mut hash_reuses = 0usize;
     let mut stubs = Vec::with_capacity(candidates.len());
     let mut meta_files = BTreeMap::new();
     let mut current_paths = HashSet::with_capacity(candidates.len());
@@ -461,11 +580,21 @@ pub fn build_index(root: &Path, rebuild: bool) -> Result<BuildSummary, String> {
             continue;
         };
         let candidate = &candidates[index];
-        let ReadOutcome { stub, meta, reused } = outcome;
+        let ReadOutcome {
+            stub,
+            meta,
+            reused,
+            from_metadata,
+        } = outcome;
         current_paths.insert(candidate.path.clone());
         meta_files.insert(candidate.path.clone(), meta);
         if reused {
             files_reused += 1;
+            if from_metadata {
+                metadata_reuses += 1;
+            } else {
+                hash_reuses += 1;
+            }
         } else if cache.is_some() {
             if cache
                 .as_ref()
@@ -499,6 +628,7 @@ pub fn build_index(root: &Path, rebuild: bool) -> Result<BuildSummary, String> {
     let mut imports = Vec::new();
     let mut raw_call_offsets = vec![0u32];
     let mut raw_call_names = Vec::new();
+    let mut contexts = Vec::new();
 
     for (file_index, stub) in stubs.into_iter().enumerate() {
         let file_id =
@@ -517,6 +647,7 @@ pub fn build_index(root: &Path, rebuild: bool) -> Result<BuildSummary, String> {
                 end_line: symbol.end_line,
             });
             raw_call_names.extend(symbol.raw_calls);
+            contexts.push(symbol.context);
             let offset = u32::try_from(raw_call_names.len())
                 .map_err(|_| "index has too many raw calls".to_string())?;
             raw_call_offsets.push(offset);
@@ -530,14 +661,24 @@ pub fn build_index(root: &Path, rebuild: bool) -> Result<BuildSummary, String> {
         }
     }
 
+    let skipped_files = candidates.len().saturating_sub(files_total);
     let mut index = Index::new(files, symbols, imports, raw_call_offsets, raw_call_names);
+    index.contexts = contexts;
     index.rebuild_edges()?;
+    let graph_ms = elapsed_ms(graph_started);
+    let save_started = Instant::now();
     let (index_size, digest) =
         store::save_index_with_digest(root, &index).map_err(|err| err.to_string())?;
-    let _ = store::save_index_sidecars(root, &digest, meta_files);
+    let save_index_ms = elapsed_ms(save_started);
+    let sidecars_started = Instant::now();
+    let sidecar_status = store::save_index_sidecars_detailed(root, &digest, meta_files);
+    let save_sidecars_ms = elapsed_ms(sidecars_started);
     let files_indexed = files_added + files_modified;
-
-    Ok(BuildSummary {
+    if (files_indexed > 0 || files_removed > 0) && fallback_reason.is_none() {
+        fallback_reason = Some("source_changed");
+    }
+    let elapsed = elapsed_ms(started);
+    let summary = BuildSummary {
         files_indexed,
         files_reused,
         files_removed,
@@ -548,10 +689,31 @@ pub fn build_index(root: &Path, rebuild: bool) -> Result<BuildSummary, String> {
         imports: index.imports.len(),
         edges: index.edge_count(),
         index_size,
-        elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
+        elapsed_ms: elapsed,
         schema_version: SCHEMA_VERSION,
         rebuilt: full_rebuild,
-    })
+    };
+    let diagnostics = BuildDiagnostics {
+        generation: store::hex_digest(&digest),
+        stamp_status: sidecar_status.stamp,
+        metadata_status: sidecar_status.metadata,
+        skipped_files,
+        cache_reuse: CacheReuseCounts {
+            metadata: metadata_reuses,
+            hash: hash_reuses,
+        },
+        fallback_reason,
+        stages: include_timings.then_some(BuildStages {
+            discover_ms,
+            load_existing_ms,
+            read_extract_ms,
+            graph_ms,
+            save_index_ms,
+            save_sidecars_ms,
+            total_ms: elapsed,
+        }),
+    };
+    Ok((summary, diagnostics))
 }
 
 /// Inspect an existing index without rebuilding it.
@@ -824,7 +986,9 @@ pub(crate) fn collect_metadata_candidates(root: &Path) -> Result<Vec<CandidateMe
         root: root.to_path_buf(),
         canonical_root,
     };
-    builder.build_parallel().visit(&mut collector);
+    crate::work::visit(builder, &mut collector);
+    // Never treat an interrupted metadata walk as a complete source snapshot.
+    crate::work::checkpoint()?;
     drop(collector);
 
     let mut candidates = Vec::new();

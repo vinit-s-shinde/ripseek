@@ -109,7 +109,7 @@ pub struct SearchParams {
     pub max_results: Option<usize>,
     /// Maximum matches per file (0 disables content/count hits).
     pub max_count: Option<usize>,
-    /// Worker thread count (must be at least 1).
+    /// Worker limit (at least 1). MCP traversal uses one shared-pool worker per request.
     pub threads: Option<usize>,
     /// Treat the pattern as a literal string instead of a regex.
     #[serde(default)]
@@ -217,7 +217,7 @@ pub struct ReadParams {
     pub json: bool,
     /// Track file hashes in `.ripseek/sessions/<ID>.json` and stub unchanged reads.
     pub session: Option<String>,
-    /// Shorthand for delta stubs using the default session ID.
+    /// Use delta stubs local to this MCP connection unless a session ID is supplied.
     #[serde(default)]
     pub delta: bool,
 }
@@ -541,6 +541,8 @@ pub struct ReportParams {
     pub error: Option<String>,
     /// Extra context or reproduction notes (truncated and redacted).
     pub notes: Option<String>,
+    /// Allowlisted timing metadata: inline JSON, key=value pairs, or @FILE.
+    pub timings: Option<serde_json::Value>,
     /// Emit the report draft as a single JSON record.
     #[serde(default)]
     pub json: bool,

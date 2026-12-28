@@ -240,6 +240,28 @@ fn read_continues_after_invalid_targets_and_directories() {
 }
 
 #[test]
+fn read_repeated_slices_from_one_invocation_preserve_request_order() {
+    let dir = TestDir::new();
+    let contents: String = (1..=200).map(|n| format!("line {n}\n")).collect();
+    dir.write("large.txt", contents);
+
+    let output = ripseek(dir.path(), &["read", "large.txt:150-152", "large.txt:2-3"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let out = stdout(&output);
+    let first = out.find("== large.txt:150-152 ==").expect("first block");
+    let second = out.find("== large.txt:2-3 ==").expect("second block");
+    assert!(first < second, "{out}");
+    assert!(
+        out.contains("150 | line 150\n151 | line 151\n152 | line 152"),
+        "{out}"
+    );
+    assert!(out.contains("2 | line 2\n3 | line 3"), "{out}");
+    assert!(!out.contains("line 1\n"), "{out}");
+    assert!(out.contains("-- lines 150-152 of 200 --"), "{out}");
+    assert!(out.contains("-- lines 2-3 of 200 --"), "{out}");
+}
+
+#[test]
 fn read_json_escapes_special_text_and_records_full_files() {
     let dir = TestDir::new();
     dir.write(

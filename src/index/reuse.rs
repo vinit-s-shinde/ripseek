@@ -10,16 +10,135 @@ use crate::index::build::{self, CandidateMeta, MAX_INDEX_FILE_BYTES};
 use crate::index::schema::{
     ArchivedImportEntry, ArchivedIndex, ArchivedSymbolEntry, SUPPORTED_SYMBOL_KINDS,
 };
-use crate::index::store::{self, IndexMeta, MappedIndex};
+use crate::index::store::{self, IndexMeta, MappedIndex, SidecarStatus};
+use crate::search::searcher::HitPath;
 use rayon::prelude::*;
+use serde::Serialize;
+use serde_json::json;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::ops::Range;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
+use std::time::Instant;
 
 /// Maximum indexed source file size (re-exported for map fallback checks).
 pub(crate) const MAX_INDEX_BYTES: u64 = MAX_INDEX_FILE_BYTES;
+
+/// Diagnostics captured while opening an index for a tool.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct OpenDiagnostics {
+    pub index_used: bool,
+    pub generation: Option<String>,
+    pub stamp_status: Option<SidecarStatus>,
+    pub metadata_status: Option<SidecarStatus>,
+    pub fallback_reason: Option<&'static str>,
+    pub open_ms: f64,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub(crate) struct ReuseCounters {
+    pub indexed_files: usize,
+    pub indexed_symbols: usize,
+    pub disk_files: usize,
+    pub disk_parses: usize,
+    pub fallbacks: usize,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub(crate) struct ReuseStages {
+    pub open_ms: f64,
+    pub work_ms: f64,
+    pub total_ms: f64,
+}
+
+/// Per-invocation reuse diagnostics emitted only when `--timings` is requested.
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct ReuseDiagnostics {
+    pub tool: &'static str,
+    pub index_used: bool,
+    pub generation: Option<String>,
+    pub stamp_status: Option<SidecarStatus>,
+    pub metadata_status: Option<SidecarStatus>,
+    pub fallback_reason: Option<&'static str>,
+    pub stages: ReuseStages,
+    pub counters: ReuseCounters,
+    #[serde(skip)]
+    started: Instant,
+}
+
+impl ReuseDiagnostics {
+    pub(crate) fn new(tool: &'static str) -> Self {
+        Self {
+            tool,
+            index_used: false,
+            generation: None,
+            stamp_status: None,
+            metadata_status: None,
+            fallback_reason: None,
+            stages: ReuseStages::default(),
+            counters: ReuseCounters::default(),
+            started: Instant::now(),
+        }
+    }
+
+    pub(crate) fn apply_open(&mut self, open: &OpenDiagnostics) {
+        if !open.index_used && self.index_used {
+            return;
+        }
+        self.index_used = open.index_used;
+        self.generation = open.generation.clone();
+        self.stamp_status = open.stamp_status;
+        self.metadata_status = open.metadata_status;
+        self.fallback_reason = open.fallback_reason;
+        self.stages.open_ms = open.open_ms;
+    }
+
+    pub(crate) fn fail(&mut self, reason: &'static str) {
+        if self.fallback_reason.is_none() {
+            self.fallback_reason = Some(reason);
+        }
+    }
+
+    pub(crate) fn finish(&mut self) {
+        let total = elapsed_ms(self.started);
+        self.stages.total_ms = total;
+        self.stages.work_ms = (total - self.stages.open_ms).max(0.0);
+    }
+
+    pub(crate) fn to_json_line(&self) -> String {
+        let record = json!({
+            "type": "timings",
+            "tool": self.tool,
+            "index_used": self.index_used,
+            "generation": self.generation,
+            "stamp_status": self.stamp_status,
+            "metadata_status": self.metadata_status,
+            "fallback_reason": self.fallback_reason,
+            "stages": self.stages,
+            "counters": self.counters,
+        });
+        record.to_string()
+    }
+}
+
+fn elapsed_ms(started: Instant) -> f64 {
+    let milliseconds = started.elapsed().as_secs_f64() * 1000.0;
+    (milliseconds * 100.0).round() / 100.0
+}
+
+fn store_error_reason(err: &store::StoreError) -> &'static str {
+    match err {
+        store::StoreError::Missing(_) => "index_missing",
+        store::StoreError::Io(_) => "index_unreadable",
+        _ => "invalid_archive",
+    }
+}
+
+fn record_generation(diag: &mut OpenDiagnostics, mapped: &MappedIndex) {
+    diag.generation = Some(store::hex_digest(mapped.digest()));
+    diag.stamp_status = Some(mapped.stamp_status);
+}
 
 /// Result of asking a warm provider for the index at a canonical root.
 pub(crate) enum ProviderIndex {
@@ -56,15 +175,28 @@ struct ScopeInfo {
     dir: PathBuf,
 }
 
-fn inspect_scope(scope: &Path) -> Option<ScopeInfo> {
-    let canonical = fs::canonicalize(scope).ok()?;
-    let metadata = fs::metadata(&canonical).ok()?;
+fn inspect_scope_detailed(scope: &Path, diag: &mut OpenDiagnostics) -> Option<ScopeInfo> {
+    let Some(canonical) = fs::canonicalize(scope).ok() else {
+        diag.fallback_reason = Some("source_unreadable");
+        return None;
+    };
+    let Some(metadata) = fs::metadata(&canonical).ok() else {
+        diag.fallback_reason = Some("source_unreadable");
+        return None;
+    };
     let is_file = metadata.is_file();
     let dir = if is_file {
-        canonical.parent()?.to_path_buf()
+        match canonical.parent() {
+            Some(parent) => parent.to_path_buf(),
+            None => {
+                diag.fallback_reason = Some("source_unreadable");
+                return None;
+            }
+        }
     } else if metadata.is_dir() {
         canonical.clone()
     } else {
+        diag.fallback_reason = Some("out_of_scope");
         return None;
     };
     Some(ScopeInfo {
@@ -93,18 +225,25 @@ fn candidate_roots(scope_dir: &Path) -> Vec<PathBuf> {
     roots
 }
 
-fn load_candidate_index(
+fn load_candidate_index_detailed(
     root: &Path,
     provider: Option<&dyn WarmIndexProvider>,
+    diag: &mut OpenDiagnostics,
 ) -> Option<Arc<MappedIndex>> {
     let index_path = store::index_path(root);
-    if !index_path.is_file() {
-        return None;
-    }
     match provider.map(|provider| provider.load_index(root)) {
         Some(ProviderIndex::Loaded(mapped)) => Some(mapped),
-        Some(ProviderIndex::Unavailable) => None,
-        Some(ProviderIndex::NotOwned) | None => store::load_index(&index_path).ok().map(Arc::new),
+        Some(ProviderIndex::Unavailable) => {
+            diag.fallback_reason = Some("index_unavailable");
+            None
+        }
+        Some(ProviderIndex::NotOwned) | None => match store::load_index(&index_path) {
+            Ok(mapped) => Some(Arc::new(mapped)),
+            Err(err) => {
+                diag.fallback_reason = Some(store_error_reason(&err));
+                None
+            }
+        },
     }
 }
 
@@ -182,15 +321,52 @@ impl FreshIndex {
     /// full workspace discovery because added or removed files can change
     /// their results.
     pub(crate) fn open(scope: &Path, provider: Option<&dyn WarmIndexProvider>) -> Option<Self> {
-        let scope_info = inspect_scope(scope)?;
+        Self::open_detailed(scope, provider).0
+    }
+
+    /// Discover and validate a fresh index while reporting why reuse failed or
+    /// which sidecars were involved.
+    pub(crate) fn open_detailed(
+        scope: &Path,
+        provider: Option<&dyn WarmIndexProvider>,
+    ) -> (Option<Self>, OpenDiagnostics) {
+        let started = Instant::now();
+        let mut diag = OpenDiagnostics::default();
+        let fresh = Self::open_inner(scope, provider, &mut diag);
+        if let Some(index) = &fresh {
+            diag.index_used = true;
+            diag.generation = Some(index.generation());
+        }
+        diag.open_ms = elapsed_ms(started);
+        (fresh, diag)
+    }
+
+    fn open_inner(
+        scope: &Path,
+        provider: Option<&dyn WarmIndexProvider>,
+        diag: &mut OpenDiagnostics,
+    ) -> Option<Self> {
+        let scope_info = inspect_scope_detailed(scope, diag)?;
         for root in candidate_roots(&scope_info.dir) {
-            let Some(mapped) = load_candidate_index(&root, provider) else {
+            let index_path = store::index_path(&root);
+            if !index_path.is_file() {
+                if diag.fallback_reason.is_none() {
+                    diag.fallback_reason = Some("index_missing");
+                }
+                continue;
+            }
+            diag.generation = None;
+            diag.stamp_status = None;
+            diag.metadata_status = None;
+            diag.fallback_reason = None;
+            let Some(mapped) = load_candidate_index_detailed(&root, provider, diag) else {
                 continue;
             };
+            record_generation(diag, &mapped);
             let fresh = if scope_info.is_file {
-                Self::validate_explicit_file(mapped, root, &scope_info)
+                Self::validate_explicit_file(mapped, root, &scope_info, diag)
             } else {
-                Self::validate_full(mapped, root, &scope_info)
+                Self::validate_full(mapped, root, &scope_info, diag)
             };
             if fresh.is_some() {
                 return fresh;
@@ -208,10 +384,38 @@ impl FreshIndex {
         paths: &[PathBuf],
         provider: Option<&dyn WarmIndexProvider>,
     ) -> Option<Self> {
+        Self::open_for_paths_detailed(scope, paths, provider).0
+    }
+
+    /// Path-scoped variant of [`FreshIndex::open_detailed`] for callers that
+    /// only depend on the files they touch.
+    pub(crate) fn open_for_paths_detailed(
+        scope: &Path,
+        paths: &[PathBuf],
+        provider: Option<&dyn WarmIndexProvider>,
+    ) -> (Option<Self>, OpenDiagnostics) {
+        let started = Instant::now();
+        let mut diag = OpenDiagnostics::default();
+        let fresh = Self::open_for_paths_inner(scope, paths, provider, &mut diag);
+        if let Some(index) = &fresh {
+            diag.index_used = true;
+            diag.generation = Some(index.generation());
+        }
+        diag.open_ms = elapsed_ms(started);
+        (fresh, diag)
+    }
+
+    fn open_for_paths_inner(
+        scope: &Path,
+        paths: &[PathBuf],
+        provider: Option<&dyn WarmIndexProvider>,
+        diag: &mut OpenDiagnostics,
+    ) -> Option<Self> {
         if paths.is_empty() {
+            diag.fallback_reason = Some("source_unreadable");
             return None;
         }
-        let scope_info = inspect_scope(scope)?;
+        let scope_info = inspect_scope_detailed(scope, diag)?;
         let mut seen = HashSet::new();
         let canonical_paths: Vec<PathBuf> = paths
             .iter()
@@ -219,14 +423,27 @@ impl FreshIndex {
             .filter(|path| seen.insert(path.clone()))
             .collect();
         if canonical_paths.is_empty() {
+            diag.fallback_reason = Some("source_unreadable");
             return None;
         }
         for root in candidate_roots(&scope_info.dir) {
-            let Some(mapped) = load_candidate_index(&root, provider) else {
+            let index_path = store::index_path(&root);
+            if !index_path.is_file() {
+                if diag.fallback_reason.is_none() {
+                    diag.fallback_reason = Some("index_missing");
+                }
+                continue;
+            }
+            diag.generation = None;
+            diag.stamp_status = None;
+            diag.metadata_status = None;
+            diag.fallback_reason = None;
+            let Some(mapped) = load_candidate_index_detailed(&root, provider, diag) else {
                 continue;
             };
+            record_generation(diag, &mapped);
             if let Some(fresh) =
-                Self::validate_contributing(mapped, root, &scope_info, &canonical_paths)
+                Self::validate_contributing(mapped, root, &scope_info, &canonical_paths, diag)
             {
                 return Some(fresh);
             }
@@ -234,21 +451,45 @@ impl FreshIndex {
         None
     }
 
+    fn generation(&self) -> String {
+        store::hex_digest(self.mapped.digest())
+    }
+
     fn validate_explicit_file(
         mapped: Arc<MappedIndex>,
         index_root: PathBuf,
         scope_info: &ScopeInfo,
+        diag: &mut OpenDiagnostics,
     ) -> Option<Self> {
         let index_path = store::index_path(&index_root);
-        let cached_meta = store::load_index_meta_cached(&index_path, &mapped);
+        let (cached_meta, metadata_status) =
+            match store::load_index_meta_cached_detailed(&index_path, &mapped) {
+                Ok(cached) => (Some(cached), SidecarStatus::Valid),
+                Err(status) => (None, status),
+            };
+        diag.metadata_status = Some(metadata_status);
+        let sidecar_reason = (metadata_status != SidecarStatus::Valid)
+            .then(|| store::metadata_sidecar_reason(metadata_status));
         let archived = mapped.archived_validated();
         let archived_files = archived.files.as_slice();
         let files_sorted = archived_files_sorted(archived);
         let unordered = (!files_sorted).then(|| unordered_file_ids(archived));
-        let rel = relative_forward_slash(&index_root, &scope_info.canonical)?;
-        let file_id = Self::lookup_file_id(archived, unordered.as_ref(), &rel)?;
-        let archived_file = archived_files.get(file_id as usize)?;
-        let language = LanguageId::from_path(&scope_info.canonical)?;
+        let Some(rel) = relative_forward_slash(&index_root, &scope_info.canonical) else {
+            diag.fallback_reason = Some("out_of_scope");
+            return None;
+        };
+        let Some(file_id) = Self::lookup_file_id(archived, unordered.as_ref(), &rel) else {
+            diag.fallback_reason = Some("file_not_indexed");
+            return None;
+        };
+        let Some(archived_file) = archived_files.get(file_id as usize) else {
+            diag.fallback_reason = Some("invalid_archive");
+            return None;
+        };
+        let Some(language) = LanguageId::from_path(&scope_info.canonical) else {
+            diag.fallback_reason = Some("file_not_indexed");
+            return None;
+        };
         let meta = cached_meta.as_ref().map(|cached| cached.meta.as_ref());
         if !direct_file_is_fresh(
             &scope_info.canonical,
@@ -257,9 +498,20 @@ impl FreshIndex {
             language,
             meta,
         ) {
+            diag.fallback_reason = Some("source_changed");
             return None;
         }
-        let scope_prefix = relative_forward_slash(&index_root, &scope_info.dir)?;
+        let Some(scope_prefix) = relative_forward_slash(&index_root, &scope_info.dir) else {
+            diag.fallback_reason = Some("out_of_scope");
+            return None;
+        };
+        diag.fallback_reason = if let Some(reason) = sidecar_reason {
+            Some(reason)
+        } else if mapped.stamp_status != SidecarStatus::Valid {
+            Some(store::stamp_sidecar_reason(mapped.stamp_status))
+        } else {
+            None
+        };
         #[cfg(test)]
         let sidecar_loads = cached_meta
             .as_ref()
@@ -282,18 +534,34 @@ impl FreshIndex {
         index_root: PathBuf,
         scope_info: &ScopeInfo,
         canonical_paths: &[PathBuf],
+        diag: &mut OpenDiagnostics,
     ) -> Option<Self> {
         if !scope_info.dir.starts_with(&index_root) {
+            diag.fallback_reason = Some("out_of_scope");
             return None;
         }
-        let scope_prefix = relative_forward_slash(&index_root, &scope_info.dir)?;
+        let Some(scope_prefix) = relative_forward_slash(&index_root, &scope_info.dir) else {
+            diag.fallback_reason = Some("out_of_scope");
+            return None;
+        };
         let scope_file = if scope_info.is_file {
-            Some(relative_forward_slash(&index_root, &scope_info.canonical)?)
+            let Some(file) = relative_forward_slash(&index_root, &scope_info.canonical) else {
+                diag.fallback_reason = Some("out_of_scope");
+                return None;
+            };
+            Some(file)
         } else {
             None
         };
         let index_path = store::index_path(&index_root);
-        let cached_meta = store::load_index_meta_cached(&index_path, &mapped);
+        let (cached_meta, metadata_status) =
+            match store::load_index_meta_cached_detailed(&index_path, &mapped) {
+                Ok(cached) => (Some(cached), SidecarStatus::Valid),
+                Err(status) => (None, status),
+            };
+        diag.metadata_status = Some(metadata_status);
+        let sidecar_reason = (metadata_status != SidecarStatus::Valid)
+            .then(|| store::metadata_sidecar_reason(metadata_status));
         let meta = cached_meta.as_ref().map(|cached| cached.meta.as_ref());
         let archived = mapped.archived_validated();
         let files_sorted = archived_files_sorted(archived);
@@ -315,8 +583,12 @@ impl FreshIndex {
                 // and diagnostics fall back to live parsing for this path.
                 continue;
             };
-            let archived_file = archived.files.as_slice().get(file_id as usize)?;
+            let Some(archived_file) = archived.files.as_slice().get(file_id as usize) else {
+                diag.fallback_reason = Some("invalid_archive");
+                return None;
+            };
             if !direct_file_is_fresh(canonical, &rel, archived_file.hash.as_str(), language, meta) {
+                diag.fallback_reason = Some("source_changed");
                 return None;
             }
             #[cfg(test)]
@@ -324,6 +596,13 @@ impl FreshIndex {
                 visited_files += 1;
             }
         }
+        diag.fallback_reason = if let Some(reason) = sidecar_reason {
+            Some(reason)
+        } else if mapped.stamp_status != SidecarStatus::Valid {
+            Some(store::stamp_sidecar_reason(mapped.stamp_status))
+        } else {
+            None
+        };
         #[cfg(test)]
         let sidecar_loads = cached_meta
             .as_ref()
@@ -345,14 +624,25 @@ impl FreshIndex {
         mapped: Arc<MappedIndex>,
         index_root: PathBuf,
         scope_info: &ScopeInfo,
+        diag: &mut OpenDiagnostics,
     ) -> Option<Self> {
         let archived = mapped.archived_validated();
         let archived_files = archived.files.as_slice();
         let index_path = store::index_path(&index_root);
-        let cached_meta = store::load_index_meta_cached(&index_path, &mapped);
+        let (cached_meta, metadata_status) =
+            match store::load_index_meta_cached_detailed(&index_path, &mapped) {
+                Ok(cached) => (Some(cached), SidecarStatus::Valid),
+                Err(status) => (None, status),
+            };
+        diag.metadata_status = Some(metadata_status);
+        let sidecar_reason = (metadata_status != SidecarStatus::Valid)
+            .then(|| store::metadata_sidecar_reason(metadata_status));
         let meta = cached_meta.as_ref().map(|cached| cached.meta.as_ref());
 
-        let candidates = build::collect_metadata_candidates(&index_root).ok()?;
+        let Some(candidates) = build::collect_metadata_candidates(&index_root).ok() else {
+            diag.fallback_reason = Some("source_unreadable");
+            return None;
+        };
         // Builders sort files by path. For an identical, metadata-confirmed
         // file set, validate in table order without allocating path maps.
         let files_sorted = archived_files_sorted(archived);
@@ -377,14 +667,28 @@ impl FreshIndex {
                         })
             });
         if !exact_metadata_match {
-            Self::validate_sources(&index_root, &candidates, archived, meta)?;
+            if let Err(reason) = Self::validate_sources(&index_root, &candidates, archived, meta) {
+                diag.fallback_reason = Some(reason);
+                return None;
+            }
         }
 
         if !scope_info.dir.starts_with(&index_root) {
+            diag.fallback_reason = Some("out_of_scope");
             return None;
         }
-        let scope_prefix = relative_forward_slash(&index_root, &scope_info.dir)?;
+        let Some(scope_prefix) = relative_forward_slash(&index_root, &scope_info.dir) else {
+            diag.fallback_reason = Some("out_of_scope");
+            return None;
+        };
         let unordered = (!files_sorted).then(|| unordered_file_ids(archived));
+        diag.fallback_reason = if let Some(reason) = sidecar_reason {
+            Some(reason)
+        } else if mapped.stamp_status != SidecarStatus::Valid {
+            Some(store::stamp_sidecar_reason(mapped.stamp_status))
+        } else {
+            None
+        };
         #[cfg(test)]
         let visited_files = candidates.len();
         #[cfg(test)]
@@ -412,12 +716,12 @@ impl FreshIndex {
         candidates: &[CandidateMeta],
         archived: &ArchivedIndex,
         meta: Option<&IndexMeta>,
-    ) -> Option<()> {
+    ) -> Result<(), &'static str> {
         let archived_files = archived.files.as_slice();
         if candidates.iter().any(|c| {
             c.language.pack_digest() != meta.and_then(|m| m.file(&c.path)?.grammar.as_deref())
         }) {
-            return None;
+            return Err("source_metadata_changed");
         }
         let candidate_by_path: HashMap<&str, &CandidateMeta> = candidates
             .iter()
@@ -428,7 +732,7 @@ impl FreshIndex {
             .map(|file| (file.path.as_str(), file.hash.as_str()))
             .collect();
         if archived_by_path.len() != archived_files.len() {
-            return None;
+            return Err("invalid_archive");
         }
 
         let meta_usable = meta.is_some_and(|meta| {
@@ -440,18 +744,22 @@ impl FreshIndex {
         });
 
         if meta_usable {
-            let meta = meta?;
+            let meta = meta.ok_or("metadata_sidecar_invalid")?;
             for file in archived_files {
+                if crate::work::cancelled() {
+                    return Err("cancelled");
+                }
                 let path = file.path.as_str();
-                let candidate = candidate_by_path.get(path)?;
-                let entry = meta.file(path)?;
+                let candidate = candidate_by_path.get(path).ok_or("source_changed")?;
+                let entry = meta.file(path).ok_or("source_metadata_changed")?;
                 let metadata_matches = entry.size == candidate.size
                     && entry.mtime_ns != 0
                     && entry.mtime_ns == candidate.mtime_ns;
                 if !metadata_matches {
-                    let read = build::read_text_candidate(&index_root.join(path))?;
+                    let read = build::read_text_candidate(&index_root.join(path))
+                        .ok_or("source_unreadable")?;
                     if read.hash != file.hash.as_str() {
-                        return None;
+                        return Err("source_changed");
                     }
                 }
             }
@@ -459,33 +767,51 @@ impl FreshIndex {
             // reflects the current workspace. Invalid/binary files are skipped
             // by both the index builder and this check.
             for candidate in candidates {
+                if crate::work::cancelled() {
+                    return Err("cancelled");
+                }
                 if archived_by_path.contains_key(candidate.path.as_str()) {
                     continue;
                 }
                 if build::read_text_candidate(&index_root.join(&candidate.path)).is_some() {
-                    return None;
+                    return Err("source_changed");
                 }
             }
         } else {
+            let stop = crate::work::stop_flag();
             let current: Vec<(String, String)> = candidates
                 .par_iter()
                 .filter_map(|candidate| {
+                    if stop
+                        .as_ref()
+                        .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed))
+                    {
+                        return None;
+                    }
                     let read = build::read_text_candidate(&index_root.join(&candidate.path))?;
                     Some((candidate.path.clone(), read.hash))
                 })
                 .collect();
+            if stop
+                .as_ref()
+                .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed))
+            {
+                return Err("cancelled");
+            }
             if current.len() != archived_files.len() {
-                return None;
+                return Err("source_changed");
             }
             for (path, hash) in current {
-                let archived_hash = archived_by_path.get(path.as_str())?;
+                let archived_hash = archived_by_path
+                    .get(path.as_str())
+                    .ok_or("source_changed")?;
                 if *archived_hash != hash.as_str() {
-                    return None;
+                    return Err("source_changed");
                 }
             }
         }
 
-        Some(())
+        Ok(())
     }
 
     fn lookup_file_id(
@@ -609,7 +935,8 @@ pub(crate) fn mapped_is_fresh(root: &Path, mapped: &Arc<MappedIndex>) -> bool {
         is_file: false,
         dir: canonical.clone(),
     };
-    FreshIndex::validate_full(Arc::clone(mapped), canonical, &scope_info).is_some()
+    let mut diag = OpenDiagnostics::default();
+    FreshIndex::validate_full(Arc::clone(mapped), canonical, &scope_info, &mut diag).is_some()
 }
 
 /// A loaded index bound to a directory scope, without validating the current
@@ -629,13 +956,36 @@ pub(crate) struct LoadedIndex {
 }
 
 impl LoadedIndex {
-    /// Discover and load the index covering the directory `scope`, preferring a
-    /// warm provider. Returns `None` when no usable index or metadata sidecar
-    /// exists for the scope.
-    pub(crate) fn open(scope: &Path, provider: Option<&dyn WarmIndexProvider>) -> Option<Self> {
-        let canonical_scope = fs::canonicalize(scope).ok()?;
-        let metadata = fs::metadata(&canonical_scope).ok()?;
+    pub(crate) fn open_detailed(
+        scope: &Path,
+        provider: Option<&dyn WarmIndexProvider>,
+    ) -> (Option<Self>, OpenDiagnostics) {
+        let started = Instant::now();
+        let mut diag = OpenDiagnostics::default();
+        let loaded = Self::open_inner(scope, provider, &mut diag);
+        if let Some(index) = &loaded {
+            diag.index_used = true;
+            diag.generation = Some(index.generation());
+        }
+        diag.open_ms = elapsed_ms(started);
+        (loaded, diag)
+    }
+
+    fn open_inner(
+        scope: &Path,
+        provider: Option<&dyn WarmIndexProvider>,
+        diag: &mut OpenDiagnostics,
+    ) -> Option<Self> {
+        let Some(canonical_scope) = fs::canonicalize(scope).ok() else {
+            diag.fallback_reason = Some("source_unreadable");
+            return None;
+        };
+        let Some(metadata) = fs::metadata(&canonical_scope).ok() else {
+            diag.fallback_reason = Some("source_unreadable");
+            return None;
+        };
         if !metadata.is_dir() {
+            diag.fallback_reason = Some("out_of_scope");
             return None;
         }
 
@@ -660,50 +1010,100 @@ impl LoadedIndex {
             // `LoadedIndex` relies on the metadata sidecar for per-file
             // freshness checks, so skip indexes that cannot provide one before
             // paying to map and validate a potentially large index file.
-            if !index_path.is_file() || !store::index_meta_path(&index_path).is_file() {
+            if !index_path.is_file() {
+                if diag.fallback_reason.is_none() {
+                    diag.fallback_reason = Some("index_missing");
+                }
+                continue;
+            }
+            diag.generation = None;
+            diag.stamp_status = None;
+            diag.metadata_status = None;
+            diag.fallback_reason = None;
+            if !store::index_meta_path(&index_path).is_file() {
+                diag.metadata_status = Some(SidecarStatus::Missing);
+                diag.fallback_reason = Some("metadata_sidecar_missing");
                 continue;
             }
             let mapped = match provider.map(|provider| provider.load_index(&root)) {
                 Some(ProviderIndex::Loaded(mapped)) => mapped,
-                Some(ProviderIndex::Unavailable) => continue,
+                Some(ProviderIndex::Unavailable) => {
+                    diag.fallback_reason = Some("index_unavailable");
+                    continue;
+                }
                 Some(ProviderIndex::NotOwned) | None => match store::load_index(&index_path) {
                     Ok(mapped) => Arc::new(mapped),
-                    Err(_) => continue,
+                    Err(err) => {
+                        diag.fallback_reason = Some(store_error_reason(&err));
+                        continue;
+                    }
                 },
             };
-            if let Some(loaded) = Self::from_mapped(mapped, root, &canonical_scope) {
+            record_generation(diag, &mapped);
+            if let Some(loaded) = Self::from_mapped(mapped, root, &canonical_scope, diag) {
                 return Some(loaded);
             }
         }
         None
     }
 
+    fn generation(&self) -> String {
+        store::hex_digest(self.mapped.digest())
+    }
+
     fn from_mapped(
         mapped: Arc<MappedIndex>,
         index_root: PathBuf,
         scope_dir: &Path,
+        diag: &mut OpenDiagnostics,
     ) -> Option<Self> {
         if !scope_dir.starts_with(&index_root) {
+            diag.fallback_reason = Some("out_of_scope");
             return None;
         }
-        let scope_prefix = relative_forward_slash(&index_root, scope_dir)?;
+        let Some(scope_prefix) = relative_forward_slash(&index_root, scope_dir) else {
+            diag.fallback_reason = Some("out_of_scope");
+            return None;
+        };
         let index_path = store::index_path(&index_root);
-        let meta = store::load_index_meta_cached(&index_path, &mapped)?.meta;
+        let meta = match store::load_index_meta_cached_detailed(&index_path, &mapped) {
+            Ok(cached) => {
+                diag.metadata_status = Some(SidecarStatus::Valid);
+                cached.meta
+            }
+            Err(status) => {
+                diag.metadata_status = Some(status);
+                diag.fallback_reason = Some(store::metadata_sidecar_reason(status));
+                return None;
+            }
+        };
         let archived = mapped.archived_validated();
         let files = archived.files.as_slice();
         let file_count = files.len();
         let mut file_ids = HashMap::with_capacity(file_count);
         for (file_id, file) in files.iter().enumerate() {
-            file_ids.insert(file.path.as_str().to_string(), u32::try_from(file_id).ok()?);
+            let Some(file_id) = u32::try_from(file_id).ok() else {
+                diag.fallback_reason = Some("invalid_archive");
+                return None;
+            };
+            file_ids.insert(file.path.as_str().to_string(), file_id);
         }
         let symbols = archived.symbols.as_slice();
-        let symbol_ranges = contiguous_file_ranges(symbols, file_count, |symbol| {
+        let Some(symbol_ranges) = contiguous_file_ranges(symbols, file_count, |symbol| {
             symbol.file_id.to_native() as usize
-        })?;
+        }) else {
+            diag.fallback_reason = Some("invalid_archive");
+            return None;
+        };
         let imports = archived.imports.as_slice();
-        let import_ranges = contiguous_file_ranges(imports, file_count, |import| {
+        let Some(import_ranges) = contiguous_file_ranges(imports, file_count, |import| {
             import.file_id.to_native() as usize
-        })?;
+        }) else {
+            diag.fallback_reason = Some("invalid_archive");
+            return None;
+        };
+        diag.fallback_reason = (mapped.stamp_status != SidecarStatus::Valid)
+            .then(|| store::stamp_sidecar_reason(mapped.stamp_status));
         Some(Self {
             mapped,
             scope_prefix,
@@ -896,8 +1296,8 @@ pub(crate) fn caller_count(index: &ArchivedIndex, symbol_id: usize) -> usize {
     end.saturating_sub(start)
 }
 
-/// Collect unique canonical paths of files referenced by line/shaped hits.
-pub(crate) fn unique_hit_paths(hits: &[crate::search::searcher::SearchHit]) -> Vec<PathBuf> {
+/// Collect unique hit paths while preserving their shared handles.
+pub(crate) fn unique_hit_paths(hits: &[crate::search::searcher::SearchHit]) -> Vec<HitPath> {
     let mut seen = HashSet::new();
     let mut paths = Vec::new();
     for hit in hits {
@@ -1101,7 +1501,7 @@ mod tests {
 
         let hit_path = canonical_root.join("src/lib.rs");
         let hits = vec![SearchHit::Line {
-            path: hit_path,
+            path: hit_path.into(),
             line_num: 2,
             text: "    let value = 1;".to_string(),
             match_offset: Some(8),

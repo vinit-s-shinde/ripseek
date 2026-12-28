@@ -51,6 +51,8 @@ pub(crate) enum SidecarStatus {
     Unreadable,
     Invalid,
     Stale,
+    /// A sidecar write could not be completed.
+    Failed,
 }
 
 impl SidecarStatus {
@@ -61,8 +63,40 @@ impl SidecarStatus {
             Self::Unreadable => "unreadable",
             Self::Invalid => "invalid",
             Self::Stale => "stale",
+            Self::Failed => "failed",
         }
     }
+}
+
+/// Stable fallback reason for a metadata sidecar that could not be used.
+pub(crate) fn metadata_sidecar_reason(status: SidecarStatus) -> &'static str {
+    match status {
+        SidecarStatus::Missing => "metadata_sidecar_missing",
+        SidecarStatus::Unreadable => "metadata_sidecar_unreadable",
+        SidecarStatus::Invalid => "metadata_sidecar_invalid",
+        SidecarStatus::Stale => "metadata_sidecar_stale",
+        SidecarStatus::Failed => "metadata_sidecar_failed",
+        SidecarStatus::Valid => "",
+    }
+}
+
+/// Stable fallback reason for a stamp sidecar that could not be used.
+pub(crate) fn stamp_sidecar_reason(status: SidecarStatus) -> &'static str {
+    match status {
+        SidecarStatus::Missing => "stamp_sidecar_missing",
+        SidecarStatus::Unreadable => "stamp_sidecar_unreadable",
+        SidecarStatus::Invalid => "stamp_sidecar_invalid",
+        SidecarStatus::Stale => "stamp_sidecar_stale",
+        SidecarStatus::Failed => "stamp_sidecar_failed",
+        SidecarStatus::Valid => "",
+    }
+}
+
+/// Outcome of best-effort sidecar writes after saving an index.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SidecarSaveStatus {
+    pub stamp: SidecarStatus,
+    pub metadata: SidecarStatus,
 }
 
 fn read_sidecar<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T, SidecarStatus> {
@@ -354,6 +388,7 @@ pub(crate) fn index_meta_path(index_path: &Path) -> PathBuf {
 }
 
 /// Load the per-file metadata sidecar when it is bound to `mapped`.
+#[cfg(test)]
 pub(crate) fn load_index_meta(index_path: &Path, mapped: &MappedIndex) -> Option<IndexMeta> {
     load_index_meta_detailed(index_path, mapped).ok()
 }
@@ -383,14 +418,20 @@ fn meta_cache() -> &'static Mutex<HashMap<MetaCacheKey, Arc<IndexMeta>>> {
 
 /// Load the metadata sidecar bound to `mapped`, caching decoded metadata by
 /// index path, archive digest, and sidecar file stamp.
-pub(crate) fn load_index_meta_cached(
+pub(crate) fn load_index_meta_cached_detailed(
     index_path: &Path,
     mapped: &MappedIndex,
-) -> Option<CachedIndexMeta> {
+) -> Result<CachedIndexMeta, SidecarStatus> {
     let meta_path = index_meta_path(index_path);
-    let metadata = fs::metadata(&meta_path).ok()?;
+    let metadata = match fs::metadata(&meta_path) {
+        Ok(metadata) => metadata,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            return Err(SidecarStatus::Missing);
+        }
+        Err(_) => return Err(SidecarStatus::Unreadable),
+    };
     if !metadata.is_file() {
-        return None;
+        return Err(SidecarStatus::Unreadable);
     }
     let key = MetaCacheKey {
         index_path: fs::canonicalize(index_path).unwrap_or_else(|_| index_path.to_path_buf()),
@@ -403,21 +444,21 @@ pub(crate) fn load_index_meta_cached(
         .ok()
         .and_then(|cache| cache.get(&key).cloned())
     {
-        return Some(CachedIndexMeta {
+        return Ok(CachedIndexMeta {
             meta,
             #[cfg(test)]
             sidecar_load: false,
         });
     }
 
-    let meta = Arc::new(load_index_meta_detailed(index_path, mapped).ok()?);
+    let meta = Arc::new(load_index_meta_detailed(index_path, mapped)?);
     if let Ok(mut cache) = meta_cache().lock() {
         if cache.len() >= META_CACHE_LIMIT {
             cache.clear();
         }
         cache.insert(key, Arc::clone(&meta));
     }
-    Some(CachedIndexMeta {
+    Ok(CachedIndexMeta {
         meta,
         #[cfg(test)]
         sidecar_load: true,
@@ -436,14 +477,12 @@ pub(crate) fn load_index_meta_detailed(
     }
 }
 
-/// Best-effort write of index stamp and per-file metadata sidecars.
-pub(crate) fn save_index_sidecars(
-    root: &Path,
+fn prepare_sidecars(
+    index_file: &Path,
     digest: &[u8; 32],
     files: BTreeMap<String, IndexedFileMeta>,
-) -> Result<(), StoreError> {
-    let index_file = index_path(root);
-    let metadata = fs::metadata(&index_file).map_err(|err| {
+) -> Result<(Vec<u8>, Vec<u8>), StoreError> {
+    let metadata = fs::metadata(index_file).map_err(|err| {
         StoreError::Io(format!("failed to inspect {}: {err}", index_file.display()))
     })?;
     let mtime_ns = metadata
@@ -461,15 +500,53 @@ pub(crate) fn save_index_sidecars(
     };
     let stamp_bytes = serde_json::to_vec(&stamp)
         .map_err(|err| StoreError::Io(format!("failed to encode index stamp: {err}")))?;
-    fs::write(state_sibling(&index_file, STAMP_FILE), stamp_bytes)
-        .map_err(|err| StoreError::Io(format!("failed to write index stamp: {err}")))?;
-
     let meta = IndexMeta::new(digest_hex, files);
     let meta_bytes = serde_json::to_vec(&meta)
         .map_err(|err| StoreError::Io(format!("failed to encode index metadata: {err}")))?;
+    Ok((stamp_bytes, meta_bytes))
+}
+
+/// Best-effort write of index stamp and per-file metadata sidecars.
+#[cfg(test)]
+pub(crate) fn save_index_sidecars(
+    root: &Path,
+    digest: &[u8; 32],
+    files: BTreeMap<String, IndexedFileMeta>,
+) -> Result<(), StoreError> {
+    let index_file = index_path(root);
+    let (stamp_bytes, meta_bytes) = prepare_sidecars(&index_file, digest, files)?;
+    fs::write(state_sibling(&index_file, STAMP_FILE), stamp_bytes)
+        .map_err(|err| StoreError::Io(format!("failed to write index stamp: {err}")))?;
     fs::write(state_sibling(&index_file, META_FILE), meta_bytes)
         .map_err(|err| StoreError::Io(format!("failed to write index metadata: {err}")))?;
     Ok(())
+}
+
+/// Best-effort sidecar writes that report each sidecar independently so a
+/// partial write failure stays visible in build diagnostics.
+pub(crate) fn save_index_sidecars_detailed(
+    root: &Path,
+    digest: &[u8; 32],
+    files: BTreeMap<String, IndexedFileMeta>,
+) -> SidecarSaveStatus {
+    let index_file = index_path(root);
+    let Ok((stamp_bytes, meta_bytes)) = prepare_sidecars(&index_file, digest, files) else {
+        return SidecarSaveStatus {
+            stamp: SidecarStatus::Failed,
+            metadata: SidecarStatus::Failed,
+        };
+    };
+    let stamp = if fs::write(state_sibling(&index_file, STAMP_FILE), stamp_bytes).is_ok() {
+        SidecarStatus::Valid
+    } else {
+        SidecarStatus::Failed
+    };
+    let metadata = if fs::write(state_sibling(&index_file, META_FILE), meta_bytes).is_ok() {
+        SidecarStatus::Valid
+    } else {
+        SidecarStatus::Failed
+    };
+    SidecarSaveStatus { stamp, metadata }
 }
 
 #[cfg(test)]

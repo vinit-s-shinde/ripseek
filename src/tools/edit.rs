@@ -3,7 +3,9 @@
 use crate::ast::syntax::LanguageId;
 use crate::cli::EditArgs;
 use crate::index::graph;
-use crate::index::reuse::{caller_count, FreshIndex, WarmIndexProvider};
+use crate::index::reuse::{
+    caller_count, FreshIndex, OpenDiagnostics, ReuseDiagnostics, WarmIndexProvider,
+};
 use crate::tools::{hash, hooks, memory, undo};
 use regex::Regex;
 use std::collections::{HashMap, HashSet};
@@ -553,7 +555,15 @@ pub fn run(args: EditArgs) -> Result<(), String> {
     let payload = read_payload(&args)?;
     let root = std::env::current_dir()
         .map_err(|err| format!("failed to determine current directory: {err}"))?;
-    let outcome = apply_edits(&root, &payload, args.no_hooks, args.rollback_on_hook_fail)?;
+    let mut diagnostics = args.timings.then(|| ReuseDiagnostics::new("edit"));
+    let outcome = apply_edits_with_diagnostics(
+        &root,
+        &payload,
+        args.no_hooks,
+        args.rollback_on_hook_fail,
+        None,
+        diagnostics.as_mut(),
+    )?;
 
     let stdout = io::stdout();
     let mut out = BufWriter::new(stdout.lock());
@@ -568,6 +578,10 @@ pub fn run(args: EditArgs) -> Result<(), String> {
     }
     for fact in &outcome.facts {
         eprintln!("fact [{}] {}", fact.glob, fact.fact);
+    }
+    if let Some(diagnostics) = diagnostics.as_mut() {
+        diagnostics.finish();
+        eprintln!("{}", diagnostics.to_json_line());
     }
     match outcome.error {
         Some(error) => Err(error),
@@ -593,6 +607,24 @@ pub(crate) fn apply_edits_with_provider(
     no_hooks: bool,
     rollback_on_hook_fail: bool,
     provider: Option<&dyn WarmIndexProvider>,
+) -> Result<EditOutcome, String> {
+    apply_edits_with_diagnostics(
+        root,
+        payload,
+        no_hooks,
+        rollback_on_hook_fail,
+        provider,
+        None,
+    )
+}
+
+fn apply_edits_with_diagnostics(
+    root: &Path,
+    payload: &str,
+    no_hooks: bool,
+    rollback_on_hook_fail: bool,
+    provider: Option<&dyn WarmIndexProvider>,
+    diagnostics: Option<&mut ReuseDiagnostics>,
 ) -> Result<EditOutcome, String> {
     let raw_edits = parse_edits(payload)?;
     if raw_edits.is_empty() {
@@ -645,11 +677,19 @@ pub(crate) fn apply_edits_with_provider(
         .filter(|file| file.changed)
         .map(|file| file.path.clone())
         .collect();
-    let fresh_index = if changed_paths.is_empty() {
-        None
+    let (fresh_index, open_diag) = if changed_paths.is_empty() {
+        (None, OpenDiagnostics::default())
     } else {
-        FreshIndex::open_for_paths(root, &changed_paths, provider)
+        FreshIndex::open_for_paths_detailed(root, &changed_paths, provider)
     };
+    if let Some(diag) = diagnostics {
+        diag.apply_open(&open_diag);
+        if fresh_index.is_some() {
+            diag.counters.indexed_files += changed_paths.len();
+        } else if !changed_paths.is_empty() {
+            diag.counters.fallbacks += 1;
+        }
+    }
 
     for file in applied_files.iter().filter(|file| file.changed) {
         let introduced = introduced_syntax_errors(file);

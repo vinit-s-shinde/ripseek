@@ -2,7 +2,7 @@
 
 use crate::ast::syntax::{extract_symbols_with_parser, python_import_name, LanguageId};
 use crate::cli::MapArgs;
-use crate::index::reuse::{self, LoadedIndex, WarmIndexProvider};
+use crate::index::reuse::{self, LoadedIndex, ReuseDiagnostics, WarmIndexProvider};
 use crate::index::schema::{ArchivedImportEntry, ArchivedSymbolEntry};
 use crate::index::store;
 use ignore::{DirEntry, ParallelVisitor, ParallelVisitorBuilder, WalkBuilder, WalkState};
@@ -63,19 +63,27 @@ struct MappedFile {
 
 /// Entry point for `ripseek map`.
 pub fn run(args: MapArgs) -> Result<(), String> {
-    let rendered = map_text_capped(
+    let mut diagnostics = args.timings.then(|| ReuseDiagnostics::new("map"));
+    let rendered = map_text_with_provider_diagnostics(
         &args.path,
         args.max_lines,
         args.max_filesize,
         args.max_per_file,
         args.json,
+        None,
+        diagnostics.as_mut(),
     )?;
     let stdout = io::stdout();
     let mut out = BufWriter::new(stdout.lock());
     out.write_all(rendered.as_bytes())
         .map_err(|err| format!("failed to write output: {err}"))?;
     out.flush()
-        .map_err(|err| format!("failed to write output: {err}"))
+        .map_err(|err| format!("failed to write output: {err}"))?;
+    if let Some(diagnostics) = diagnostics.as_mut() {
+        diagnostics.finish();
+        eprintln!("{}", diagnostics.to_json_line());
+    }
+    Ok(())
 }
 
 /// Render a structural map without touching process streams.
@@ -112,6 +120,26 @@ pub(crate) fn map_text_with_provider(
     json: bool,
     provider: Option<&dyn WarmIndexProvider>,
 ) -> Result<String, String> {
+    map_text_with_provider_diagnostics(
+        root,
+        max_lines,
+        max_filesize,
+        max_per_file,
+        json,
+        provider,
+        None,
+    )
+}
+
+fn map_text_with_provider_diagnostics(
+    root: &Path,
+    max_lines: usize,
+    max_filesize: u64,
+    max_per_file: usize,
+    json: bool,
+    provider: Option<&dyn WarmIndexProvider>,
+    mut diagnostics: Option<&mut ReuseDiagnostics>,
+) -> Result<String, String> {
     if !root.exists() {
         return Err(format!("path does not exist: {}", root.display()));
     }
@@ -121,11 +149,24 @@ pub(crate) fn map_text_with_provider(
     // The index is treated as a per-file symbol cache: the tree is walked
     // once, each file is confirmed against the metadata sidecar, and only
     // changed or unindexed files fall back to tree-sitter.
-    let loaded = if root.is_file() || max_filesize > reuse::MAX_INDEX_BYTES {
+    let loaded = if root.is_file() {
+        if let Some(diag) = diagnostics.as_deref_mut() {
+            diag.fail("explicit_file");
+        }
+        None
+    } else if max_filesize > reuse::MAX_INDEX_BYTES {
+        if let Some(diag) = diagnostics.as_deref_mut() {
+            diag.fail("max_filesize");
+        }
         None
     } else {
-        LoadedIndex::open(root, provider)
+        let (loaded, open_diag) = LoadedIndex::open_detailed(root, provider);
+        if let Some(diag) = diagnostics.as_deref_mut() {
+            diag.apply_open(&open_diag);
+        }
+        loaded
     };
+    let has_index = loaded.is_some();
     let mut entries = match loaded.as_ref() {
         Some(index) => collect_indexed_entries(root, max_filesize, index),
         None => collect_files(root, max_filesize)?
@@ -133,6 +174,33 @@ pub(crate) fn map_text_with_provider(
             .map(MapEntry::Disk)
             .collect(),
     };
+    if let Some(diag) = diagnostics {
+        let mut indexable_disk_parses = 0usize;
+        for entry in &entries {
+            match entry {
+                MapEntry::Indexed(file) => {
+                    diag.counters.indexed_files += 1;
+                    diag.counters.indexed_symbols += file.symbols.len() + file.imports.len();
+                }
+                MapEntry::Disk(file) => {
+                    diag.counters.disk_files += 1;
+                    if file.language.is_some() {
+                        diag.counters.disk_parses += 1;
+                        indexable_disk_parses += 1;
+                    }
+                }
+            }
+        }
+        if has_index {
+            if indexable_disk_parses > 0 {
+                diag.counters.fallbacks += indexable_disk_parses;
+                diag.fail("file_not_indexed");
+            }
+        } else {
+            diag.counters.fallbacks += 1;
+        }
+    }
+    crate::work::checkpoint()?;
     if entries.iter().all(|entry| entry.language().is_none()) {
         crate::lang::missing_scope(root)?;
     }
@@ -313,7 +381,7 @@ fn collect_indexed_entries<'a>(
         max_filesize,
         index,
     };
-    builder.build_parallel().visit(&mut collector);
+    crate::work::visit(builder, &mut collector);
     drop(collector);
 
     let mut entries = Vec::new();
@@ -460,7 +528,7 @@ fn collect_files(root: &Path, max_filesize: u64) -> Result<Vec<MappedFile>, Stri
         sender,
         max_filesize,
     };
-    builder.build_parallel().visit(&mut collector);
+    crate::work::visit(builder, &mut collector);
     drop(collector);
 
     let mut files = Vec::new();

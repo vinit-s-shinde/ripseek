@@ -7,6 +7,7 @@ pub mod mcp;
 mod recovery;
 pub mod search;
 pub mod tools;
+mod work;
 
 // Keep the original flat module paths working for library and bench callers.
 pub use ast::{map, sym, syntax};
@@ -15,7 +16,7 @@ pub use tools::{edit, err, git, hash, hooks, memory, read, report, setup, test, 
 
 pub use cli::{Cli, Commands};
 pub use search::searcher::{
-    SearchConfig, SearchContext, SearchHit, SearchMode, SearchStats, StatsSnapshot,
+    HitPath, SearchConfig, SearchContext, SearchHit, SearchMode, SearchStats, StatsSnapshot,
 };
 
 use crate::recovery::{Failure, Recovery};
@@ -135,6 +136,7 @@ pub struct SearchRequest {
     pub shape: bool,
     pub dedup: bool,
     pub stats: bool,
+    pub timings: bool,
 }
 
 impl SearchRequest {
@@ -178,6 +180,7 @@ impl SearchRequest {
             shape: cli.shape,
             dedup: cli.dedup,
             stats: cli.stats,
+            timings: cli.timings,
         }
     }
 }
@@ -220,6 +223,7 @@ pub(crate) fn search_text_with_provider(
 struct SearchCompletion {
     stats: Option<String>,
     no_match: Option<serde_json::Value>,
+    reuse: Option<crate::index::reuse::ReuseDiagnostics>,
 }
 
 fn search_with_writer(
@@ -322,7 +326,9 @@ fn search_with_writer(
     }
     let stats = SearchStats::tracking_failures(explain_no_match);
     let match_count = AtomicUsize::new(0);
-    let stop = AtomicBool::new(false);
+    let worker_stop = work::stop_flag();
+    let local_stop = AtomicBool::new(false);
+    let stop = worker_stop.as_deref().unwrap_or(&local_stop);
     let mut renderer = Renderer::new(
         writer,
         request.json,
@@ -332,21 +338,42 @@ fn search_with_writer(
     );
     let explicit_file = roots.len() == 1
         && std::fs::symlink_metadata(&roots[0]).is_ok_and(|metadata| metadata.is_file());
-    let mut hits = if explicit_file {
-        // Reuse the walker's explicit-root handling and scan its only
-        // entry on the calling thread.
-        let hits = OnceLock::new();
-        let ctx = SearchContext {
-            config: &config,
-            tx: &hits,
-            match_count: &match_count,
-            stop: &stop,
-            stats: &stats,
-        };
-        if let Some(entry) = builder.build().next() {
-            process_entry(entry, &ctx, &mut Scratch::new());
+    let mut hits = if explicit_file || worker_stop.is_some() {
+        // Single files and MCP requests reuse the calling worker. Consume
+        // one file at a time without a producer thread or another walker pool.
+        if !explicit_file && needs_sorted_walk(request, max_results, &roots) {
+            builder.sort_by_file_path(|a, b| a.cmp(b));
         }
-        hits.into_inner().unwrap_or_default()
+        let mut hits = Vec::new();
+        let mut scratch = Scratch::new();
+        for entry in builder.build() {
+            let batch = OnceLock::new();
+            let ctx = SearchContext {
+                config: &config,
+                tx: &batch,
+                match_count: &match_count,
+                stop,
+                stats: &stats,
+            };
+            let state = process_entry(entry, &ctx, &mut scratch);
+            if let Some(batch) = batch.into_inner() {
+                if collect_hits || explicit_file {
+                    hits.extend(batch);
+                } else {
+                    for hit in batch {
+                        renderer.render(&hit);
+                        if renderer.stopped() {
+                            break;
+                        }
+                    }
+                }
+            }
+            if renderer.stopped() || matches!(state, ignore::WalkState::Quit) {
+                break;
+            }
+        }
+        work::checkpoint()?;
+        hits
     } else {
         let threads = request.threads.unwrap_or_else(default_threads);
         let sorted_walk = needs_sorted_walk(request, max_results, &roots);
@@ -357,7 +384,7 @@ fn search_with_writer(
         let queue_capacity = worker_threads.clamp(1, 8);
         let (tx, rx) = mpsc::sync_channel::<Vec<SearchHit>>(queue_capacity);
         std::thread::scope(|scope| -> Result<Vec<SearchHit>, String> {
-            let (stats, match_count, stop) = (&stats, &match_count, &stop);
+            let (stats, match_count) = (&stats, &match_count);
             let config = &config;
             let producer = scope.spawn(move || {
                 let ctx = SearchContext {
@@ -407,6 +434,8 @@ fn search_with_writer(
     if request.dedup {
         hits = dedup::dedup_hits(hits);
     }
+    let mut reuse_diagnostics = (request.timings && request.shape)
+        .then(|| crate::index::reuse::ReuseDiagnostics::new("search_shape"));
     if request.shape {
         for root in &roots {
             crate::lang::require(root)?;
@@ -419,7 +448,15 @@ fn search_with_writer(
                 crate::lang::require(hit.path())?;
             }
         }
-        hits = shape::shape_hits_with_index(hits, &roots, provider);
+        hits = shape::shape_hits_with_index_detailed(
+            hits,
+            &roots,
+            provider,
+            reuse_diagnostics.as_mut(),
+        );
+    }
+    if let Some(diagnostics) = reuse_diagnostics.as_mut() {
+        diagnostics.finish();
     }
 
     for hit in hits {
@@ -471,6 +508,7 @@ fn search_with_writer(
             )
         }),
         no_match,
+        reuse: reuse_diagnostics,
     })
 }
 
@@ -538,6 +576,9 @@ fn run_search(cli: &Cli) -> Result<(), String> {
         })?;
     if let Some(stats) = completed.stats {
         eprint!("{stats}");
+    }
+    if let Some(diagnostics) = completed.reuse {
+        eprintln!("{}", diagnostics.to_json_line());
     }
     Ok(())
 }

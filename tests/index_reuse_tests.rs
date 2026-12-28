@@ -457,6 +457,256 @@ fn explicit_ignored_file_scope_uses_disk_without_sibling_leakage() {
     assert_eq!(stdout(&indexed), baseline_out);
 }
 
+fn timing_record(output: &Output) -> serde_json::Value {
+    let errors = stderr(output);
+    let line = errors
+        .lines()
+        .rev()
+        .find(|line| line.trim_start().starts_with('{'))
+        .unwrap_or_else(|| panic!("missing timings JSON line in stderr:\n{errors}"));
+    let record: serde_json::Value =
+        serde_json::from_str(line).expect("timings line must be valid JSON");
+    assert_eq!(record["type"], "timings", "{record}");
+    record
+}
+
+#[test]
+fn per_tool_timings_trace_fresh_index_reuse_without_changing_stdout() {
+    let dir = TestDir::new();
+    write_reuse_fixture(&dir);
+    build_index(&dir);
+
+    let cases: &[(&[&str], &[&str], &str)] = &[
+        (
+            &["sym", "target", "."],
+            &["sym", "target", ".", "--timings"],
+            "sym",
+        ),
+        (&["map", "."], &["map", ".", "--timings"], "map"),
+        (
+            &["-a", "-F", "--shape", "--sort", "needle", "src"],
+            &[
+                "-a",
+                "-F",
+                "--shape",
+                "--sort",
+                "--timings",
+                "needle",
+                "src",
+            ],
+            "search_shape",
+        ),
+    ];
+
+    for (plain_args, timed_args, tool) in cases {
+        let plain = ripseek(dir.path(), plain_args);
+        assert!(plain.status.success(), "{tool}: {}", stderr(&plain));
+        assert!(
+            stderr(&plain).is_empty(),
+            "{tool}: default stderr must stay empty: {}",
+            stderr(&plain)
+        );
+
+        let timed = ripseek(dir.path(), timed_args);
+        assert!(timed.status.success(), "{tool}: {}", stderr(&timed));
+        assert_eq!(
+            stdout(&timed),
+            stdout(&plain),
+            "{tool}: --timings must not change stdout"
+        );
+        let record = timing_record(&timed);
+        assert_eq!(record["tool"], *tool, "{record}");
+        assert_eq!(record["index_used"], true, "{tool}: {record}");
+        assert!(
+            record["generation"]
+                .as_str()
+                .is_some_and(|generation| generation.len() == 64),
+            "{tool}: {record}"
+        );
+        assert_eq!(record["stamp_status"], "valid", "{tool}: {record}");
+        assert_eq!(record["metadata_status"], "valid", "{tool}: {record}");
+        assert!(record["fallback_reason"].is_null(), "{tool}: {record}");
+        assert!(record["stages"]["open_ms"].is_number(), "{record}");
+        assert!(record["stages"]["work_ms"].is_number(), "{record}");
+        assert!(record["stages"]["total_ms"].is_number(), "{record}");
+        assert!(
+            record["counters"]["indexed_files"].as_u64().unwrap() > 0,
+            "{tool}: {record}"
+        );
+        assert!(
+            record["counters"]["indexed_symbols"].as_u64().unwrap() > 0,
+            "{tool}: {record}"
+        );
+        assert_eq!(record["counters"]["fallbacks"], 0, "{tool}: {record}");
+    }
+
+    // Edit validates the fresh index before applying writes and emits its
+    // timing record after the diff, preserving stdout and default stderr.
+    let plain_dir = TestDir::new();
+    write_edit_fixture(&plain_dir);
+    build_index(&plain_dir);
+    let patch = edit_patch("let private_value = 2;", "let private_value = 4;");
+    let plain = ripseek_with_stdin(plain_dir.path(), &["edit", "--stdin", "--no-hooks"], &patch);
+    assert!(plain.status.success(), "{}", stderr(&plain));
+    assert!(stderr(&plain).is_empty(), "{}", stderr(&plain));
+
+    let timed_dir = TestDir::new();
+    write_edit_fixture(&timed_dir);
+    build_index(&timed_dir);
+    let timed = ripseek_with_stdin(
+        timed_dir.path(),
+        &["edit", "--stdin", "--no-hooks", "--timings"],
+        &patch,
+    );
+    assert!(timed.status.success(), "{}", stderr(&timed));
+    assert_eq!(stdout(&timed), stdout(&plain));
+    let record = timing_record(&timed);
+    assert_eq!(record["tool"], "edit", "{record}");
+    assert_eq!(record["index_used"], true, "{record}");
+    assert_eq!(record["stamp_status"], "valid", "{record}");
+    assert_eq!(record["metadata_status"], "valid", "{record}");
+    assert!(record["fallback_reason"].is_null(), "{record}");
+    assert!(record["counters"]["indexed_files"].as_u64().unwrap() >= 1);
+}
+
+#[test]
+fn timings_report_missing_stale_corrupt_and_changed_index_fallbacks() {
+    // Missing index on a fresh workspace.
+    let fresh = TestDir::new();
+    write_reuse_fixture(&fresh);
+    let sym = ripseek(fresh.path(), &["sym", "target", ".", "--timings"]);
+    assert!(sym.status.success(), "{}", stderr(&sym));
+    let record = timing_record(&sym);
+    assert_eq!(record["tool"], "sym");
+    assert_eq!(record["index_used"], false);
+    assert!(record["generation"].is_null(), "{record}");
+    assert!(record["stamp_status"].is_null(), "{record}");
+    assert!(record["metadata_status"].is_null(), "{record}");
+    assert_eq!(record["fallback_reason"], "index_missing", "{record}");
+    assert!(record["counters"]["disk_parses"].as_u64().unwrap() >= 1);
+    assert!(record["counters"]["fallbacks"].as_u64().unwrap() >= 1);
+
+    let dir = TestDir::new();
+    write_reuse_fixture(&dir);
+    build_index(&dir);
+    let baseline_sym = stdout(&ripseek(dir.path(), &["sym", "target", "."]));
+    let baseline_map = stdout(&ripseek(dir.path(), &["map", "."]));
+
+    // Missing metadata sidecar still reuses FreshIndex callers after full hash
+    // validation, reporting the sidecar issue while LoadedIndex callers fall
+    // back to disk with the same explicit reason.
+    fs::remove_file(dir.path().join(".ripseek").join("index.meta")).unwrap();
+    let sym = ripseek(dir.path(), &["sym", "target", ".", "--timings"]);
+    assert!(sym.status.success(), "{}", stderr(&sym));
+    let record = timing_record(&sym);
+    assert_eq!(record["index_used"], true, "{record}");
+    assert_eq!(record["metadata_status"], "missing", "{record}");
+    assert_eq!(
+        record["fallback_reason"], "metadata_sidecar_missing",
+        "{record}"
+    );
+    assert_eq!(stdout(&sym), baseline_sym);
+
+    let map = ripseek(dir.path(), &["map", ".", "--timings"]);
+    assert!(map.status.success(), "{}", stderr(&map));
+    let record = timing_record(&map);
+    assert_eq!(record["tool"], "map");
+    assert_eq!(record["index_used"], false, "{record}");
+    assert_eq!(record["metadata_status"], "missing", "{record}");
+    assert_eq!(
+        record["fallback_reason"], "metadata_sidecar_missing",
+        "{record}"
+    );
+    assert_eq!(stdout(&map), baseline_map);
+
+    // Stale metadata sidecar is reported as stale rather than invalid.
+    dir.write(
+        ".ripseek/index.meta",
+        r#"{"version":1,"index_digest":"stale","files":{}}"#,
+    );
+    let sym = ripseek(dir.path(), &["sym", "target", ".", "--timings"]);
+    assert!(sym.status.success(), "{}", stderr(&sym));
+    let record = timing_record(&sym);
+    assert_eq!(record["index_used"], true, "{record}");
+    assert_eq!(record["metadata_status"], "stale", "{record}");
+    assert_eq!(
+        record["fallback_reason"], "metadata_sidecar_stale",
+        "{record}"
+    );
+    assert_eq!(stdout(&sym), baseline_sym);
+
+    let map = ripseek(dir.path(), &["map", ".", "--timings"]);
+    assert!(map.status.success(), "{}", stderr(&map));
+    let record = timing_record(&map);
+    assert_eq!(record["index_used"], false, "{record}");
+    assert_eq!(record["metadata_status"], "stale", "{record}");
+    assert_eq!(
+        record["fallback_reason"], "metadata_sidecar_stale",
+        "{record}"
+    );
+
+    // Explicit single-file map never consults the index.
+    build_index(&dir);
+    let map_file = ripseek(dir.path(), &["map", "src/lib.rs", "--timings"]);
+    assert!(map_file.status.success(), "{}", stderr(&map_file));
+    let record = timing_record(&map_file);
+    assert_eq!(record["index_used"], false, "{record}");
+    assert_eq!(record["fallback_reason"], "explicit_file", "{record}");
+
+    // Out-of-scope explicit file reports file_not_indexed.
+    let ignored = ripseek(dir.path(), &["sym", "target", "ignored.rs", "--timings"]);
+    assert!(ignored.status.success(), "{}", stderr(&ignored));
+    let record = timing_record(&ignored);
+    assert_eq!(record["index_used"], false, "{record}");
+    assert_eq!(record["fallback_reason"], "file_not_indexed", "{record}");
+
+    // Corrupt archive is reported as invalid_archive with no generation/sidecars.
+    dir.write(".ripseek/index.bin", b"corrupt index bytes");
+    let corrupt = ripseek(dir.path(), &["sym", "target", ".", "--timings"]);
+    assert!(corrupt.status.success(), "{}", stderr(&corrupt));
+    let record = timing_record(&corrupt);
+    assert_eq!(record["index_used"], false, "{record}");
+    assert!(record["generation"].is_null(), "{record}");
+    assert_eq!(record["fallback_reason"], "invalid_archive", "{record}");
+
+    // Changed source invalidates the fresh index with source_changed.
+    build_index(&dir);
+    dir.write(
+        "src/lib.rs",
+        "pub fn target() -> i32 {\n    let needle = 99;\n    needle\n}\n",
+    );
+    let changed = ripseek(dir.path(), &["sym", "target", ".", "--timings"]);
+    assert!(changed.status.success(), "{}", stderr(&changed));
+    let record = timing_record(&changed);
+    assert_eq!(record["index_used"], false, "{record}");
+    assert_eq!(record["metadata_status"], "valid", "{record}");
+    assert_eq!(record["fallback_reason"], "source_changed", "{record}");
+    assert!(record["counters"]["disk_parses"].as_u64().unwrap() >= 1);
+
+    // Partial shape fallback keeps using the index for covered hits while
+    // marking files outside the index with file_not_indexed.
+    build_index(&dir);
+    let partial = ripseek(
+        dir.path(),
+        &[
+            "-a",
+            "-F",
+            "--shape",
+            "--sort",
+            "--no-ignore",
+            "--timings",
+            "needle",
+            ".",
+        ],
+    );
+    assert!(partial.status.success(), "{}", stderr(&partial));
+    let record = timing_record(&partial);
+    assert_eq!(record["tool"], "search_shape");
+    assert_eq!(record["index_used"], true, "{record}");
+    assert_eq!(record["fallback_reason"], "file_not_indexed", "{record}");
+    assert!(record["counters"]["disk_parses"].as_u64().unwrap() >= 1);
+}
+
 #[test]
 fn edit_warns_on_public_api_symbol_with_callers_and_still_applies() {
     let dir = TestDir::new();

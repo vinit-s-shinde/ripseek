@@ -2,13 +2,16 @@ use crate::ast::syntax::Symbol;
 use crate::search::matcher::Matcher;
 use ignore::{DirEntry, WalkState};
 use memmap2::MmapOptions;
+use std::borrow::Borrow;
 use std::collections::VecDeque;
+use std::fmt;
 use std::fs::File;
 use std::io::{self, Read};
+use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::str;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{mpsc, OnceLock};
+use std::sync::{mpsc, Arc, OnceLock};
 
 /// Files at or above this size use the memory-mapped scan path by default.
 pub const MMAP_THRESHOLD: u64 = 64 * 1024;
@@ -56,11 +59,82 @@ pub struct SearchConfig {
     pub mode: SearchMode,
 }
 
+/// Cheap-to-clone path handle shared by every hit produced for one file.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct HitPath(Arc<Path>);
+
+impl HitPath {
+    /// Borrow the underlying path.
+    pub fn as_path(&self) -> &Path {
+        &self.0
+    }
+
+    /// Clone the path into an owned [`PathBuf`].
+    pub fn to_path_buf(&self) -> PathBuf {
+        self.0.to_path_buf()
+    }
+
+    /// True when both handles point to the same shared allocation.
+    pub fn ptr_eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Deref for HitPath {
+    type Target = Path;
+
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl AsRef<Path> for HitPath {
+    fn as_ref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Borrow<Path> for HitPath {
+    fn borrow(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl fmt::Display for HitPath {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0.display())
+    }
+}
+
+impl From<PathBuf> for HitPath {
+    fn from(path: PathBuf) -> Self {
+        Self(Arc::from(path.into_boxed_path()))
+    }
+}
+
+impl From<&Path> for HitPath {
+    fn from(path: &Path) -> Self {
+        Self(Arc::from(path.to_path_buf().into_boxed_path()))
+    }
+}
+
+impl From<&str> for HitPath {
+    fn from(path: &str) -> Self {
+        Self::from(PathBuf::from(path))
+    }
+}
+
+impl From<String> for HitPath {
+    fn from(path: String) -> Self {
+        Self::from(PathBuf::from(path))
+    }
+}
+
 #[derive(Debug)]
 pub enum SearchHit {
-    File(PathBuf),
+    File(HitPath),
     Line {
-        path: PathBuf,
+        path: HitPath,
         line_num: usize,
         text: String,
         /// Byte offset of the user-pattern match within `text`, used to center
@@ -70,7 +144,7 @@ pub enum SearchHit {
     },
     /// A content match enriched by `--shape` and/or collapsed by `--dedup`.
     ShapedLine {
-        path: PathBuf,
+        path: HitPath,
         line_num: usize,
         text: String,
         match_offset: Option<usize>,
@@ -86,7 +160,7 @@ pub enum SearchHit {
         files: usize,
     },
     Count {
-        path: PathBuf,
+        path: HitPath,
         count: usize,
     },
 }
@@ -117,15 +191,15 @@ impl HitGroup {
 /// A collapsed near-duplicate location attached to a canonical match.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SimilarLocation {
-    pub path: PathBuf,
+    pub path: HitPath,
     pub line: usize,
 }
 
 impl SearchHit {
     pub fn path(&self) -> &Path {
         match self {
-            SearchHit::File(path) | SearchHit::Count { path, .. } => path,
-            SearchHit::Line { path, .. } | SearchHit::ShapedLine { path, .. } => path,
+            SearchHit::File(path) | SearchHit::Count { path, .. } => path.as_path(),
+            SearchHit::Line { path, .. } | SearchHit::ShapedLine { path, .. } => path.as_path(),
             SearchHit::GroupSummary { .. } => Path::new(""),
         }
     }
@@ -302,7 +376,7 @@ pub fn process_entry(
         }
         ctx.stats.record_matched(1);
         return if claim_slot(ctx.match_count, config.max_results) {
-            ctx.tx.send(vec![SearchHit::File(path.to_path_buf())]);
+            ctx.tx.send(vec![SearchHit::File(HitPath::from(path))]);
             if at_cap(ctx.match_count, config.max_results) {
                 WalkState::Quit
             } else {
@@ -313,15 +387,17 @@ pub fn process_entry(
         };
     }
 
+    let hit_path = HitPath::from(path);
     match scan_file_contents(
         path,
+        &hit_path,
         config,
         IoStrategy::Auto,
         scratch,
         ctx.match_count,
         ctx.stop,
     ) {
-        Ok(result) => finish_scan(path, result, ctx),
+        Ok(result) => finish_scan(&hit_path, result, ctx),
         Err(_) => {
             ctx.stats.record_failure();
             WalkState::Continue
@@ -329,7 +405,7 @@ pub fn process_entry(
     }
 }
 
-fn finish_scan(path: &Path, result: FileScanResult, ctx: &SearchContext<'_>) -> WalkState {
+fn finish_scan(path: &HitPath, result: FileScanResult, ctx: &SearchContext<'_>) -> WalkState {
     ctx.stats.add_bytes(result.bytes);
 
     if result.aborted {
@@ -350,7 +426,7 @@ fn finish_scan(path: &Path, result: FileScanResult, ctx: &SearchContext<'_>) -> 
                 if !claim_slot(ctx.match_count, ctx.config.max_results) {
                     return WalkState::Quit;
                 }
-                ctx.tx.send(vec![SearchHit::File(path.to_path_buf())]);
+                ctx.tx.send(vec![SearchHit::File(path.clone())]);
             }
         }
         SearchMode::FilesWithoutMatch => {
@@ -358,7 +434,7 @@ fn finish_scan(path: &Path, result: FileScanResult, ctx: &SearchContext<'_>) -> 
                 if !claim_slot(ctx.match_count, ctx.config.max_results) {
                     return WalkState::Quit;
                 }
-                ctx.tx.send(vec![SearchHit::File(path.to_path_buf())]);
+                ctx.tx.send(vec![SearchHit::File(path.clone())]);
             }
         }
         SearchMode::Count => {
@@ -367,7 +443,7 @@ fn finish_scan(path: &Path, result: FileScanResult, ctx: &SearchContext<'_>) -> 
                     return WalkState::Quit;
                 }
                 ctx.tx.send(vec![SearchHit::Count {
-                    path: path.to_path_buf(),
+                    path: path.clone(),
                     count: result.file_matches,
                 }]);
             }
@@ -421,7 +497,7 @@ struct FileScanResult {
 }
 
 struct FileScanner<'a> {
-    path: &'a Path,
+    path: HitPath,
     config: &'a SearchConfig,
     match_count: &'a AtomicUsize,
     stop: &'a AtomicBool,
@@ -439,7 +515,7 @@ struct FileScanner<'a> {
 
 impl<'a> FileScanner<'a> {
     fn new(
-        path: &'a Path,
+        path: impl Into<HitPath>,
         config: &'a SearchConfig,
         match_count: &'a AtomicUsize,
         stop: &'a AtomicBool,
@@ -448,7 +524,7 @@ impl<'a> FileScanner<'a> {
             && config.max_count == Some(0);
 
         FileScanner {
-            path,
+            path: path.into(),
             config,
             match_count,
             stop,
@@ -544,7 +620,7 @@ impl<'a> FileScanner<'a> {
                     for (num, text) in self.before.drain(..) {
                         if num > self.last_printed_line {
                             self.hits.push(SearchHit::Line {
-                                path: self.path.to_path_buf(),
+                                path: self.path.clone(),
                                 line_num: num,
                                 text,
                                 match_offset: None,
@@ -556,7 +632,7 @@ impl<'a> FileScanner<'a> {
 
                     let text = text.expect("content mode has text").to_string();
                     self.hits.push(SearchHit::Line {
-                        path: self.path.to_path_buf(),
+                        path: self.path.clone(),
                         line_num: self.line_num,
                         text,
                         match_offset: Some(match_offset),
@@ -612,7 +688,7 @@ impl<'a> FileScanner<'a> {
     fn push_context(&mut self, line_num: usize, text: &str) {
         if line_num > self.last_printed_line {
             self.hits.push(SearchHit::Line {
-                path: self.path.to_path_buf(),
+                path: self.path.clone(),
                 line_num,
                 text: text.to_string(),
                 match_offset: None,
@@ -635,6 +711,7 @@ impl<'a> FileScanner<'a> {
 
 fn scan_file_contents(
     path: &Path,
+    hit_path: &HitPath,
     config: &SearchConfig,
     strategy: IoStrategy,
     scratch: &mut Scratch,
@@ -643,7 +720,7 @@ fn scan_file_contents(
 ) -> std::io::Result<FileScanResult> {
     let file = File::open(path)?;
     let len = file.metadata().map(|metadata| metadata.len()).unwrap_or(0);
-    let mut scanner = FileScanner::new(path, config, match_count, stop);
+    let mut scanner = FileScanner::new(hit_path.clone(), config, match_count, stop);
 
     let use_mmap = match strategy {
         IoStrategy::Mmap => true,
@@ -740,7 +817,16 @@ pub fn bench_scan_file(
     let counter = AtomicUsize::new(0);
     let stop = AtomicBool::new(false);
     let mut scratch = Scratch::new();
-    let result = scan_file_contents(path, config, strategy, &mut scratch, &counter, &stop)?;
+    let hit_path = HitPath::from(path);
+    let result = scan_file_contents(
+        path,
+        &hit_path,
+        config,
+        strategy,
+        &mut scratch,
+        &counter,
+        &stop,
+    )?;
     Ok(result.file_matches)
 }
 
@@ -810,6 +896,51 @@ mod tests {
             }
         }
         scanner.finish()
+    }
+
+    #[test]
+    fn hits_from_one_file_share_a_path_handle() {
+        let mut config = config(None, None);
+        config.context = 1;
+        let result = scan_lines(
+            &config,
+            &[b"before", b"needle one", b"between", b"needle two"],
+        );
+        assert_eq!(result.hits.len(), 4);
+
+        let mut first: Option<&HitPath> = None;
+        for hit in &result.hits {
+            let path = match hit {
+                SearchHit::Line { path, .. } | SearchHit::ShapedLine { path, .. } => path,
+                SearchHit::File(path) | SearchHit::Count { path, .. } => path,
+                SearchHit::GroupSummary { .. } => panic!("unexpected summary"),
+            };
+            match first {
+                Some(first) => assert!(
+                    first.ptr_eq(path),
+                    "all hits for one scanned file must share a path allocation"
+                ),
+                None => first = Some(path),
+            }
+            assert_eq!(path.as_path(), Path::new("test.txt"));
+            assert_eq!(hit.path(), Path::new("test.txt"));
+        }
+
+        let other = HitPath::from("test.txt");
+        assert!(!first.expect("at least one hit").ptr_eq(&other));
+    }
+
+    #[test]
+    fn hit_path_conversions_preserve_path_semantics() {
+        let from_string = HitPath::from(String::from("src/lib.rs"));
+        let from_path = HitPath::from(Path::new("src/lib.rs"));
+        assert_eq!(from_string, from_path);
+        assert!(!from_string.ptr_eq(&from_path));
+        assert_eq!(from_string.as_ref(), Path::new("src/lib.rs"));
+        assert_eq!(from_string.to_string_lossy(), "src/lib.rs");
+        assert_eq!(from_string.to_string(), "src/lib.rs");
+        assert_eq!(from_string.to_path_buf(), PathBuf::from("src/lib.rs"));
+        assert_eq!(HitPath::from(PathBuf::from("src/lib.rs")), from_string);
     }
 
     #[test]
