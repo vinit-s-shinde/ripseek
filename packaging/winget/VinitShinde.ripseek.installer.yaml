@@ -1,13 +1,13 @@
 # yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.6.0.schema.json
 
 PackageIdentifier: VinitShinde.ripseek
-PackageVersion: 1.4.0
+PackageVersion: 1.5.0
 InstallerType: portable
 Commands:
   - ripseek
 Installers:
   - Architecture: x64
-    InstallerUrl: https://github.com/vinit-s-shinde/ripseek/releases/download/v1.4.0/ripseek.exe
-    InstallerSha256: b4b903ff1cc699fa316d5c6b93d814a1833bd1b80eecaa822f76ff9f7d898ae6
+    InstallerUrl: https://github.com/vinit-s-shinde/ripseek/releases/download/v1.5.0/ripseek.exe
+    InstallerSha256: 39814288d66f4b634460e50f12ccf98b51b8e51d69538e548b9b289d15171c64
 ManifestType: installer
 ManifestVersion: 1.6.0
