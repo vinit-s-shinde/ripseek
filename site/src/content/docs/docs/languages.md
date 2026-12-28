@@ -142,7 +142,7 @@ ripseek -a -t cpp "int main" .
 
 Files with these extensions are parsed in parallel, one reused parser per worker. Installed optional packs (23 available) add their registered extensions through lazy-loaded native parsers; see [Optional grammar packs](#optional-grammar-packs). A supported file with no declarations is still reported with `supported: true` and an empty `symbols` array (text output: `(0 symbols)`).
 
-Existing binary indexes use the same schema-v2 format with sorted name postings. Run `ripseek index` to discover newly supported source files; files whose recorded grammar-pack digest changed are re-extracted, while unchanged files are reused by recorded language, grammar digest, size, nonzero mtime, and content hash (the archive and best-effort `index.stamp`/`index.meta` sidecars are left untouched when every file matches the strict unchanged fast path).
+Existing binary indexes use the same schema-v4 format with lexical owners, qualified names, reference spans, per-edge evidence, and sorted symbol-name/file-name/stem postings. Run `ripseek index` to discover newly supported source files; files whose recorded grammar-pack digest changed are re-extracted, while unchanged files are reused by recorded language, grammar digest, size, nonzero mtime, and content hash (the archive and best-effort `index.stamp`/`index.meta` sidecars are left untouched when every file matches the strict unchanged fast path).
 
 ### Recognized text/config files
 

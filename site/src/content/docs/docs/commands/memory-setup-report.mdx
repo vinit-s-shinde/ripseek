@@ -144,7 +144,7 @@ ripseek setup --project --yes
 ### Syntax
 
 ```
-ripseek report [--command <COMMAND>] [--error <TEXT>] [--notes <TEXT>] [--json]
+ripseek report [--command <COMMAND>] [--error <TEXT>] [--notes <TEXT>] [--timings <TIMINGS>] [--json]
 ```
 
 | Flag | Description |
@@ -152,7 +152,8 @@ ripseek report [--command <COMMAND>] [--error <TEXT>] [--notes <TEXT>] [--json]
 | `--command <COMMAND>` | Command line that triggered the issue (secrets and home paths are redacted). |
 | `--error <TEXT>` | Error message or traceback to include (truncated and redacted). |
 | `--notes <TEXT>` | Extra context or reproduction notes (truncated and redacted). |
-| `--json` | Emit the report draft as a single JSON record `{"type":"report","title","body","url","version","os","arch"}`. |
+| `--timings <TIMINGS>` | Optional timing metadata: inline JSON (including `{"timings":{"stages":{...},"counters":{...}}}`), `key=value` pairs (whitespace/comma/semicolon separated, optional `ms` suffix and `stages.`/`timing.`/`counters.` prefixes), or `@FILE` (local, capped at 64 KiB). |
+| `--json` | Emit the report draft as a single JSON record `{"type":"report","title","body","url","version","os","arch"}` plus `timings` when supplied. |
 
 
 ### Behavior
@@ -160,6 +161,7 @@ ripseek report [--command <COMMAND>] [--error <TEXT>] [--notes <TEXT>] [--json]
 - Generates a local, redacted Markdown bug-report draft and a prefilled `https://github.com/vinit-s-shinde/ripseek/issues/new` URL on **stdout only** — never sends network requests.
 - Redacts private keys, `Bearer` tokens, GitHub/AWS/Google tokens, secret assignments/flags/query params, and home paths.
 - Length bounds: `command` 500 chars, `error` 4000 chars, `notes` 2000 chars, `title` ~80 chars.
+- `--timings` accepts inline JSON (`{stages, counters}`, `{timings: ...}`, or flat stage/counter names), `key=value` pairs, or `@FILE`. Only fixed allowlisted stage names (`open_ms`, `work_ms`, `total_ms`, `discover_ms`, `load_existing_ms`, `read_extract_ms`, `graph_ms`, `save_index_ms`, `save_sidecars_ms`, `archive_load_ms`, `metadata_load_ms`, `walk_ms`, `validation_ms`, `search_ms`, `render_ms`, `index_ms`, `parse_ms`, `diff_ms`, `read_ms`) and counter names (`indexed_files`, `indexed_symbols`, `disk_files`, `disk_parses`, `fallbacks`, `files_indexed`, `files_reused`, `files_removed`, `files_total`, `files_added`, `files_modified`, `skipped_files`, `symbols`, `imports`, `edges`, `raw_calls`, `cache_metadata_reuses`, `cache_hash_reuses`, `metadata_reuses`, `hash_reuses`) are kept, and values must be finite, non-negative, and `<= 1e12`. Unknown names and malformed/negative/non-finite/oversized entries are silently ignored; if no valid entry remains, timing metadata is omitted. When present, Markdown appends `## Timing metadata` with `### Stages` and `### Counters`, and `--json` adds `timings: {stages, counters}`.
 
 ### Safe bug-reporting rule (exact)
 
@@ -169,7 +171,7 @@ This rule is embedded in the MCP server's `initialize` instructions and in `rips
 
 ## Warnings, error cases & exit codes
 
-- Exit `0`: `memory`, `setup`, and `report` completed successfully.
+- Exit `0`: `memory`, `setup`, and `report` completed successfully (including when `--timings` has no valid entries, which are silently ignored).
 - Exit `2`: CLI/validation error (missing `glob`/`fact` for `memory add`, malformed `.ripseek/facts.json`, etc.).
 
 ## When to use this vs...

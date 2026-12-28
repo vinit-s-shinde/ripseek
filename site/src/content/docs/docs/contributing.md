@@ -49,10 +49,10 @@ When changing the documentation site under `site/`, also run `npm run build` in 
 | `src/search/` | Ignore-aware traversal, byte matcher, mmap/buffered scanner, output renderers, greedy token budgets, symbol shaping, near-duplicate collapsing |
 | `src/ast/` | Shared tree-sitter grammar registry for built-in parsers, syntax errors, parallel structural `map` and exact `sym` extraction |
 | `src/lang.rs` | User-scoped optional native grammar packs: offline catalog inspection, trusted local `add`, HTTPS `install`/`update` verification, lazy loading, per-request lookup refresh |
-| `src/index/` | `rkyv` index build/schema/CSR extraction, validated mmap store, `hk-relax` diffusion, `impact`/`--changed` reports, `test` target selection, and token-budgeted `pack` (with zero-index disk fallback) |
+| `src/index/` | `rkyv` schema-v4 index build/schema/CSR extraction (lexical owners, qualified names, reference spans, edge evidence, sorted postings), save/health diagnostics, validated mmap store, `hk-relax` diffusion, `impact`/`--changed` reports, `test` target selection, and token-budgeted `pack` (with zero-index disk fallback) |
 | `src/loc.rs` | Ignore-aware physical line counts by extension, live scans, and opt-in `.ripseek/loc-v1.json` snapshots |
 | `src/tools/` | `read` sessions, atomic `edit` with checkpoints and hooks, `undo`, `memory`, `setup`, `err`, `report`, git `diff`/`blame`, `test` execution, standalone `update` orchestration/replacement, and SHA-256 helpers |
-| `src/mcp/` | `serve --mcp` endpoint: `RipseekServer` tool handlers, Tokio-to-rayon CPU bridge, warm validated index cache, workspace path confinement, typed parameters, and embedded instructions |
+| `src/mcp/` | `serve --mcp` endpoint: `RipseekServer` tool handlers, bounded Tokio-to-rayon CPU bridge with cancellation checkpoints, shared per-generation warm index cache stamped by size/timestamps/Unix `dev`+`ino`, workspace path confinement, typed parameters, and embedded instructions |
 | `tests/` | Integration suites using shared helpers in `tests/common/mod.rs` (including `mcp_tests.rs` for stdio JSON-RPC) |
 | `benches/benchmark.py` | Cross-platform mixed-corpus harness (`run` and `merge`) |
 | `benches/legacy-benchmarks.json` | Historical 100,000-file results retained only as labeled historical data |
@@ -73,7 +73,7 @@ For deeper internal details, see [How It Works](/docs/how-it-works/).
 
 ## Tests
 
-The suite has **180+ unit tests** and **140+ integration tests** across the binary suites (`search_tests`, `agent_tests`, `map_tests`, `builtin_grammars_tests`, `index_tests`, `index_reuse_tests`, `impact_tests`, `pack_tests`, `loc_tests`, `read_tests`, `edit_tests`, `undo_tests`, `hooks_tests`, `memory_tests`, `err_tests`, `setup_tests`, `report_tests`, `sym_tests`, `git_tests`, and `mcp_tests`).
+The suite has **248 unit tests** and **188 integration tests** across the binary suites (`search_tests`, `agent_tests`, `map_tests`, `builtin_grammars_tests`, `qualified_edges`, `index_tests`, `index_reuse_tests`, `impact_tests`, `pack_tests`, `loc_tests`, `read_tests`, `edit_tests`, `undo_tests`, `hooks_tests`, `memory_tests`, `err_tests`, `setup_tests`, `report_tests`, `sym_tests`, `git_tests`, and `mcp_tests`) — including 14 `mcp_tests` stdio JSON-RPC tests. The unit tests cover qualified reference resolution/evidence, index diagnostics and stamp/sidecar validation, `--timings` records and `report --timings` parsing, bounded MCP scheduling/cancellation, and serialized/implicit delta sessions alongside the parser, search, AST, edit, undo, hooks, memory, setup, and error-filtering suites.
 
 ```bash
 # Everything

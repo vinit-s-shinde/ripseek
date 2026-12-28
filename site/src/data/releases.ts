@@ -10,6 +10,22 @@ export interface ReleaseItem {
 
 export const releasesData: ReleaseItem[] = [
 	{
+		slug: 'v1-5-0',
+		version: 'v1.5.0',
+		date: '2026-12-28',
+		title: 'ripseek v1.5.0 — Qualified Edges & Evidence, Index Health Diagnostics, Opt-In Timings & MCP Scheduling',
+		description:
+			'Adds schema v4 lexical owners and per-edge evidence, structured index build/health diagnostics and source validation, opt-in --timings across tools and reports, bounded MCP scheduling with read-only cancellation and shared generation cache validation, and serialized/implicit delta read sessions.',
+		highlights: [
+			'Qualified edges: schema v4 lexical owners, qualified names, reference spans, and per-edge evidence in impact/impact --changed and pack JSON',
+			'Index diagnostics: build generation/stamp/metadata/fallback/stage fields plus --stats/--check health and --check source_validation reports',
+			'Opt-in timings: --timings on sym, map, edit, search --shape, index builds, and report (inline, key=value, or @FILE timing metadata)',
+			'MCP scheduling & cache: bounded analysis with reserved lightweight capacity, read-only cancellation checkpoints, shared size/timestamp/dev+inode stamp validation with retries',
+			'Read sessions: serialized per-session transactions, implicit per-connection MCP delta sessions, per-invocation buffer/cache reuse, and unchanged-save skipping',
+		],
+		content: `## What's New in v1.5.0\n\n- **Qualified Edges & Evidence**: The rkyv index schema advances to version 4, adding lexical owners, qualified symbol names, reference spans, and sorted symbol-name/file-name/stem postings. Qualified Rust reference resolution records evidence with source, target, path, spelling, kind (call/method/type/identifier), resolution (import/alias/path/local/receiver/same_file/name/import_stem), heuristic flag, line/end_line, and byte offsets. impact and impact --changed nodes include qualified and evidence fields, and pack snippets print representative edge lines plus optional qualified/evidence metadata.\n- **Index Health & Build Diagnostics**: index build JSON now includes a diagnostics object with generation, stamp_status, metadata_status, skipped_files, cache_reuse{metadata,hash}, fallback_reason, and optional stages{discover_ms,load_existing_ms,read_extract_ms,graph_ms,save_index_ms,save_sidecars_ms,total_ms}. index --stats and --check JSON add health (generation, stamp_status, metadata_status, archive_validation, archive_load_ms, metadata_load_ms), and --check adds source_validation (metadata_matches, contents_checked, skipped_candidates, walk_ms, validation_ms) when a usable archive is loaded (null otherwise).\n- **Opt-In Timings**: sym, map, edit, search --shape, index builds, and report accept --timings. Tool commands emit a stderr JSONL timing record with tool, index_used, generation, stamp_status, metadata_status, fallback_reason, stages{open_ms,work_ms,total_ms}, and counters{indexed_files,indexed_symbols,disk_files,disk_parses,fallbacks}. report --timings accepts inline JSON (including {"timings":{...}}), key=value pairs, or @FILE, validates allowlisted stage/counter names and finite non-negative numbers under a 64 KiB cap, and includes timings in JSON and a Timing metadata section in Markdown.\n- **MCP Scheduling, Cancellation & Cache**: Analysis calls share bounded Rayon capacity with reserved lightweight slots for read, memory, and report. Read-only requests observe cancellation checkpoints; read with session or delta is treated as non-read-only. The warm index cache stamps by file size, modified/created timestamps, and Unix dev/ino, shares one validated mapping per generation via OnceLock, and retries transient I/O/missing-file races up to 4 attempts.\n- **Read Session Concurrency & MCP Isolation**: Explicit read sessions serialize full load/observe/save transactions per session ID, skip saving unchanged state, and reuse per-invocation canonical-path buffers/caches. Implicit MCP delta reads keep isolated in-memory session state per connection instead of writing shared .ripseek/sessions files.\n- **Performance & Maintenance**: Separate index header/payload writes, shared hit paths, traversal ancestor reuse, compact qualified reference metadata, batched changed-impact diff/symbol lookup, and read buffer reuse improve indexing and analysis. The Gemini PR review and weekly scout workflows were removed while release-prep and benchmark automation remain.`,
+	},
+	{
 		slug: 'v1-4-0',
 		version: 'v1.4.0',
 		date: '2026-12-25',

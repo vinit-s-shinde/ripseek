@@ -1,6 +1,6 @@
 ---
 title: serve --mcp
-description: Run ripseek as a warm native MCP stdio server — 13 typed tools, newline-delimited JSON-RPC via rmcp, workspace confinement, structured recovery metadata, LOC snapshot parameters, per-request grammar-pack refresh, and a lazy race-safe warm index cache.
+description: Run ripseek as a warm native MCP stdio server — 13 typed tools, newline-delimited JSON-RPC via rmcp, bounded analysis scheduling with read-only cancellation, isolated implicit delta reads, workspace confinement, structured recovery metadata, LOC snapshot parameters, per-request grammar-pack refresh, and a shared per-generation warm index cache.
 ---
 
 # `ripseek serve --mcp`
@@ -30,7 +30,8 @@ Spawning `ripseek` as a CLI process per tool call pays startup, index-load, and 
 - **Zero cold start:** the engine and (lazily) the `.ripseek/index.bin` mapping stay warm in memory.
 - **One JSON-RPC channel:** newline-delimited `stdio` via `rmcp`; no HTTP/SSE port, no background daemon, no network calls.
 - **Single workspace:** one server instance per repository; use an absolute `--root` when the MCP host may launch from another directory.
-- **Bounded scheduling.** Analysis shares a pre-warmed Rayon pool with directory traversal. Multi-worker pools reserve capacity for `read`, `memory`, and `report`. Cancelling read-only requests releases queued work and signals running scans and graph loops at checkpoints.
+- **Bounded scheduling.** Analysis shares a pre-warmed Rayon pool with directory traversal and is gated by an analysis semaphore sized to `(pool_threads - 1).max(1)`; lightweight `read`, `memory`, and `report` calls use reserved capacity. Cancelling read-only requests releases queued work and signals running scans and graph loops at checkpoints; because `read` with `session` or `delta: true` mutates session state, it is treated as non-read-only and is not cancelled mid-flight.
+- **Implicit delta reads.** `read` with `delta: true` and no explicit `session` keeps an in-memory `SessionState` per server connection instead of writing shared `.ripseek/sessions/` files, so concurrent clients cannot clobber each other. An explicit `session` still uses the on-disk store and serializes per-session transactions.
 - **Runtime split:** `tokio` is used only inside `src/mcp/` for protocol I/O; heavier CPU-bound work (search, directory map/sym, `hk-relax` diffusion, `pack`, `index`) runs on a dedicated `rayon` pool via a `tokio::sync::oneshot` bridge so async executor threads never block.
 - **Optional grammar packs:** built-in parsers cover ten language families / eleven grammar variants; installed optional packs (23 available) are loaded lazily from the user-scoped cache. The server refreshes grammar lookups on every request and **never downloads or installs packs** (run `ripseek lang install <name>` or offline `ripseek lang add <file> --catalog <path>` from a terminal first).
 - **Official MCP Registry:** published as `io.github.vinit-s-shinde/ripseek` (`server.json` in repo root).
@@ -42,7 +43,7 @@ The server advertises 13 typed tools. `err`, `setup`, `test`, `lang`, and `updat
 | Tool | Key parameters | Annotations |
 | --- | --- | --- |
 | `search` | `pattern`, `paths`, `ext`, `types`, `mode`, `agent`, `json`, `explain_no_match`, `max_tokens`, `outline`, `max_results`, `max_count`, `threads`, `fixed_strings`, `ignore_case`, `case_sensitive`, `context`, `max_filesize`, `globs`, `hidden`, `no_ignore`, `follow`, `sort`, `shape`, `dedup`, `stats` | read-only |
-| `read` | `targets`, `skip`, `limit`, `lines`, `json`, `session`, `delta` | non-read-only (session state), non-destructive |
+| `read` | `targets`, `skip`, `limit`, `lines`, `json`, `session`, `delta` (implicit per-connection in-memory delta state when no `session` is given) | non-read-only (session state), non-destructive |
 | `map` | `path`, `max_lines`, `max_filesize`, `max_per_file`, `json` | read-only |
 | `sym` | `name`, `path`, `json`, `signature_only` | read-only |
 | `edit` | `operations` (`[{file, search, replace}]`), `no_hooks`, `rollback_on_hook_fail` | destructive |
@@ -52,7 +53,7 @@ The server advertises 13 typed tools. `err`, `setup`, `test`, `lang`, and `updat
 | `diff` | `path`, `staged`, `stat` | read-only |
 | `blame` | `target` (optional `:START-END`), `json` | read-only |
 | `memory` | `action` (`add`/`list`/`check`), `glob`, `fact`, `paths`, `json` | non-destructive mutator (`add` writes facts) |
-| `report` | `command`, `error`, `notes`, `json` | read-only |
+| `report` | `command`, `error`, `notes`, `timings`, `json` | read-only |
 | `undo` | `list`, `id`, `dry_run` | destructive |
 
 `read_only_hint`, `destructive_hint`, `idempotent_hint`, and `open_world_hint = false` are set per tool as shown above.
@@ -61,9 +62,9 @@ The server advertises 13 typed tools. `err`, `setup`, `test`, `lang`, and `updat
 
 One `IndexCache` per workspace backs `impact`, `pack`, `sym`, `map`, `search --shape`, and `edit`. It starts empty; the first indexed or reuse lookup lazily maps and validates `.ripseek/index.bin`, then retains the read-only `mmap` mapping for later tool calls.
 
-- **Shared validation.** Requests for the same file generation share one load. The cache checks size, timestamps, and Unix device and inode where available. A racing replacement triggers up to four attempts before returning an error. Transient I/O errors are retried on the next call.
+- **Shared validation.** Requests for the same file generation share one load through a `OnceLock`. The stamp checks size, modified/created timestamps, and Unix `(dev, ino)` where available. A racing replacement triggers up to four attempts before returning an error; transient I/O/missing races are retried, and transient errors are retried on the next call. The cache is in-memory per server process and never persisted.
 - **`impact`:** requires a valid index. Warm and cold graph work both use the CPU bridge. A missing or corrupt index returns a tool error with recovery metadata (`index_missing`, `index_corrupt`) and a `next_call` to `index` (`{}` or `{"rebuild":true}`); I/O failures use `index_io` with no suggestion or `next_call`. The CLI prints the corresponding missing/corrupt hint (`index_io` has no hint), and `impact --changed` prefixes a load failure with `impact --changed requires a valid index:`.
-- **`pack` and reuse tools:** `pack` uses a fresh index when available for the workspace root and otherwise falls back to disk Tree-sitter/path scoring without creating one. `sym`, `map`, `search --shape`, and `edit` silently fall back to disk when the index is missing, stale, corrupt, or out of scope. None of these tools writes to `.ripseek/`.
+- **`pack` and reuse tools:** `pack` uses a fresh index when available for the workspace root and otherwise falls back to disk Tree-sitter/path scoring without creating one; indexed snippets may carry `qualified`/`evidence` metadata. `sym`, `map`, `search --shape`, and `edit` silently fall back to disk when the index is missing, stale, corrupt, or out of scope. None of these tools writes to `.ripseek/` (except explicit read sessions).
 - **Explicit builds:** the `index` tool invalidates the cache before and after a build (`rebuild` default mode without `stats`/`check`; LOC modes are handled separately before this path and never touch the graph cache). `index --stats` and `index --check` are read-only and do not modify the cache. The server **never builds the index implicitly**: call the `index` tool first for graph-backed impact.
 - **Check/stats errors:** `index --check` failures return a tool error whose first block contains the check output and `index exited with status 2`, with recovery categories `index_missing`, `index_stale`, or `index_corrupt` and `next_call` (`index` with `{}` or `{"rebuild":true}`). `index --stats` load failures map to `index_missing`, `index_corrupt`, or `index_io` with the same `next_call` rules.
 

@@ -3,6 +3,27 @@
 All notable changes to ripseek are documented here. Releases are generated from
 Conventional Commits.
 
+## v1.5.0
+
+### Features
+
+- Upgrade the index schema to version `4` with lexical owners, qualified symbol names, reference spans, and per-edge resolution evidence alongside sorted symbol-name/file-name/stem postings; `impact`/`impact --changed` expose `qualified` nodes and `evidence` records, and `pack` surfaces representative evidence edges for qualified Rust references.
+- Add structured index diagnostics and health reporting: `index --stats` and `--check` JSON include `health` (generation, stamp/metadata status, archive validation mode and load timings) and `--check` adds `source_validation`; build JSON includes a `diagnostics` object with `generation`, `stamp_status`, `metadata_status`, `skipped_files`, cache reuse counts, `fallback_reason`, and optional stage timings.
+- Add opt-in `--timings` output on `sym`, `map`, `edit`, search `--shape`, `index` builds, and `report`: tool commands emit a stderr JSONL `timings` record with index used, generation/cache status, stage durations, and counters; `report --timings` accepts inline JSON, `key=value`, or `@FILE` timing metadata and renders it in JSON and Markdown drafts.
+- Improve MCP scheduling, cancellation, and cache validation: bound analysis concurrency with reserved lightweight capacity for `read`/`memory`/`report`, propagate cancellation checkpoints through read-only requests, validate the warm index mapping by size, timestamps, and Unix `dev`/`ino` with shared per-generation validation and bounded reload retries.
+- Serialize delta read sessions per session ID, add implicit per-connection in-memory delta sessions for MCP reads, reuse per-invocation read buffers and caches, and skip unchanged session saves.
+
+### Fixes and performance
+
+- Speed up indexing and impact analysis by writing the archive header and payload separately, sharing hit paths and read buffers, reusing traversal ancestors, compacting qualified reference metadata, and batching changed-impact diff and symbol lookups.
+- Fix cancellation handling during index reuse validation and ensure implicit delta sessions hash read content.
+
+### Documentation and maintenance
+
+- Remove the Gemini PR review and weekly scout workflows; release prep and benchmark workflows use GitHub App tokens where configured.
+- Document schema v4 diagnostics, timings, qualified edges and evidence, and read/MCP concurrency across the README, command and architecture docs, and AI metadata.
+- Add and stabilize tests for qualified edges, index reuse validation, timings, and report metadata.
+
 ## v1.4.0
 
 ### Features

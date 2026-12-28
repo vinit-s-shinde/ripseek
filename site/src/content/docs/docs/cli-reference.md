@@ -11,21 +11,21 @@ This page is a quick-lookup summary. Detailed flag tables, recipes, examples, ed
 
 ```
 ripseek [OPTIONS] [PATTERN] [PATHS]...
-ripseek index [PATH] [--rebuild | --stats | --check | --loc [--loc-cached | --loc-refresh]] [--json]
+ripseek index [PATH] [--rebuild | --stats | --check | --loc [--loc-cached | --loc-refresh]] [--json] [--timings]
 ripseek -c PATTERN [PATHS]... --loc [--json]
 ripseek impact <SYMBOL> [PATH] [--file <PATH>] [--depth N] [--time T] [--epsilon EPS] [--json]
 ripseek impact --changed [PATH] [--staged] [--depth N] [--time T] [--epsilon EPS] [--json]
 ripseek test [--dry-run] [--staged] [--json]
 ripseek pack --query <TEXT> [PATH] [--max-tokens N] [--json]
-ripseek map [PATH] [--max-lines N] [--max-filesize SIZE] [--max-per-file N] [--json]
+ripseek map [PATH] [--max-lines N] [--max-filesize SIZE] [--max-per-file N] [--json] [--timings]
 ripseek read <TARGETS>... [--skip N] [--limit N] [--lines START-END] [--json] [--session <ID>] [--delta]
-ripseek edit (--stdin | --patch-file <PATH>) [--no-hooks] [--rollback-on-hook-fail]
+ripseek edit (--stdin | --patch-file <PATH>) [--no-hooks] [--rollback-on-hook-fail] [--timings]
 ripseek undo [--list] [--id <BATCH_ID>] [--dry-run]
 ripseek memory [add <GLOB> <FACT> | list [--json] | check [PATHS]... [--json]]
 ripseek err [--warnings] -- <COMMAND>...
 ripseek setup [--global | --project] [--mcp] [--dry-run] [--yes]
-ripseek report [--command <COMMAND>] [--error <TEXT>] [--notes <TEXT>] [--json]
-ripseek sym <NAME> [PATH] [--json] [--signature-only]
+ripseek report [--command <COMMAND>] [--error <TEXT>] [--notes <TEXT>] [--timings <TIMINGS>] [--json]
+ripseek sym <NAME>... [PATH] [--json] [--signature-only] [--timings]
 ripseek diff [PATH] [--staged] [--stat]
 ripseek blame <PATH>[:START-END] [--json]
 ripseek serve --mcp [--root PATH]
@@ -157,6 +157,16 @@ Notable consequences:
 - **Suppression:** no record is emitted when matches exist, when `--max-results 0` or `--max-count 0` makes zero results deliberate, or when the token budget (`--max-tokens 0` or too small for the record) suppresses it.
 - **Diagnostics fail loudly:** with diagnostics enabled, missing or non-directory search roots and unreadable traversal entries exit `2` instead of producing a misleading zero-match record. Missing roots fail with parameter `paths`; unreadable entries fail as a search execution error.
 
+## Reuse timings and index health (`--timings`)
+
+`--timings` is opt-in and never changes stdout:
+
+- **Tool commands (`sym`, `map`, `edit`, search with `--shape`):** write one JSONL `type: "timings"` record to stderr with `tool`, `index_used`, `generation`, `stamp_status`, `metadata_status`, `fallback_reason`, `stages { open_ms, work_ms, total_ms }`, and `counters { indexed_files, indexed_symbols, disk_files, disk_parses, fallbacks }`.
+- **`index` builds:** include an optional `stages` object in the JSON `diagnostics` (or print an `index stages:` line in text mode) with `discover_ms`, `load_existing_ms`, `read_extract_ms`, `graph_ms`, `save_index_ms`, `save_sidecars_ms`, and `total_ms`. `index --stats` and `--check` report `health` (`generation`, `stamp_status`, `metadata_status`, `archive_validation`, load timings), and `--check` also reports `source_validation`.
+- **`report --timings <TIMINGS>`:** accepts inline JSON (including `{"timings":{"stages":{...},"counters":{...}}}`), `key=value` pairs (whitespace/comma/semicolon separated, optional `stages.`/`counters.` prefixes and `ms` suffix), or `@FILE` (read up to 64 KiB). Only allowlisted stage/counter names and finite non-negative numbers up to `1e12` are kept; unknown or malformed entries are silently ignored, and if nothing valid remains the report omits timing metadata. JSON reports include `timings`, and Markdown reports add a `## Timing metadata` section with `### Stages` and `### Counters`.
+
+Full field lists are in [JSON Output & Tooling Schemas](/docs/json-schemas/).
+
 ## Error hints and correction metadata
 
 On a CLI error, the message goes to stderr followed by the report hint and exit code `2`. In addition, `ripseek` prints advisory `Hint:` lines when a deterministic correction is available; stdout stays data-only.
@@ -186,7 +196,7 @@ On a CLI error, the message goes to stderr followed by the report hint and exit 
 
 ## Where the detail lives
 
-- [search](/docs/commands/search/) — multi-path search, smart-case, `--shape`/`--dedup`, `--max-tokens`, `--outline`, `--stats`, full JSONL schema
+- [search](/docs/commands/search/) — multi-path search, smart-case, `--shape`/`--dedup`, `--timings`, `--max-tokens`, `--outline`, `--stats`, full JSONL schema
 - [map & sym](/docs/commands/map/) — tree-sitter outlines, symbol kinds, `sym <NAME>`
 - [read](/docs/commands/read/) — line windows, `--session`/`--delta`, `@<short_hash>` stubs, facts
 - [edit & undo](/docs/commands/edit/) — atomic batch edits, `.ripseek/hooks.json`, undo checkpoints

@@ -1,13 +1,13 @@
 ---
 title: JSON Output & Tooling Schemas
-description: Exact JSON and JSONL schemas for search, map, read, sym, blame, index, impact, impact --changed, test, pack, memory, report, edit, stats, .ripseek state files, and exit codes.
+description: Exact JSON and JSONL schemas for search, map, read, sym, blame, index, impact, impact --changed, test, pack, memory, report, edit, stats, timings, .ripseek state files, and exit codes.
 ---
 
 `ripseek` emits newline-delimited JSON (JSONL) or single-line JSON when `--json` is passed across `search`, `map`, `read`, `sym`, `blame`, `index`, `impact` (including `impact --changed`), `test`, `pack`, `memory`, and `report`, consumes JSON for `edit` and `.ripseek/` config files, and prints condensed text for `diff`, `undo`, `err`, `lang`, and `update`. The stdout contract is consistent: **one standalone JSON object per stdout line**, no surrounding array, no summary footer, and diagnostics on stderr.
 
 Rules that apply across all commands:
 
-- **stdout is data only.** Warnings, errors, `--stats`, and `edit` syntax warnings go to stderr.
+- **stdout is data only.** Warnings, errors, `--stats`, `--timings` records, and `edit` syntax warnings go to stderr.
 - **JSONL is not an array.** Parse line by line; blank lines are not emitted by `--json`.
 - **Field order is not part of the contract.** Parse by key and ignore unknown fields added in future releases.
 - **Paths use the platform's display spelling** (`src/main.rs` on Unix, `src\main.rs` on Windows) unless a command strips a leading `./` or range suffix as noted below.
@@ -106,6 +106,8 @@ Targets are parsed by looking at the **last** `:`: a non-empty suffix of ASCII d
 
 Warnings (empty file, start beyond EOF, end clamped, malformed `facts.json`) go to stderr and still exit `0`. Invalid, missing, unreadable, directory, or malformed-session targets print `error:` to stderr, skip that target, continue with valid targets, and make the command exit `2`. Partial JSONL from valid targets may still be on stdout, so check the exit code as well as parsing.
 
+Session updates are serialized per session ID as a full load/observe/save transaction, so concurrent readers of the same explicit session cannot clobber each other; unchanged state is not rewritten. A single invocation reuses a canonical-path file cache (mapped/buffered bytes, line index, and revision hash) across targets. Over MCP, implicit `delta: true` reads keep `SessionState` in memory per connection and never write shared `.ripseek/sessions/` files; explicit `session` reads still use the on-disk store. A `read` request with `session` or `delta: true` is treated as non-read-only and is not cancellable mid-flight.
+
 ## Sym JSONL (`ripseek sym --json`)
 
 Each stdout line is one of two record types:
@@ -124,12 +126,14 @@ In text mode a fresh-index miss with suggestions prints ``symbol '<name>' not fo
 
 ## Index JSON (`ripseek index --json`)
 
-- **Build (`ripseek index --json`):** `{"type":"index","files_indexed","files_reused","files_removed","files_total","files_added","files_modified","symbols","imports","edges","index_size","elapsed_ms","schema_version","rebuilt","full_rebuild"}`
-  - `schema_version` is `2`; a version 1 archive is rebuilt from source by a normal build.
+- **Build (`ripseek index --json`):** `{"type":"index","files_indexed","files_reused","files_removed","files_total","files_added","files_modified","symbols","imports","edges","index_size","elapsed_ms","schema_version","rebuilt","full_rebuild","diagnostics"}`
+  - `schema_version` is `4`; older schema versions are rebuilt from source by a normal build.
   - `rebuilt` and `full_rebuild` are equal booleans in build output: both are `true` when no existing mapped archive was loaded for incremental reuse (first build, `--rebuild`, or an unreadable archive), and `false` when an existing archive was loaded (incremental update or unchanged reuse).
-  - When every candidate matches the existing version 2 archive and `index.meta` one-to-one (strictly sorted paths; path, language, grammar digest, size, nonzero mtime, and SHA-256 hash), the archive and sidecars are kept byte-for-byte: `files_indexed: 0`, `files_reused: <file count>`, `files_removed: 0`, `files_added: 0`, `files_modified: 0`, existing symbol/import/edge counts, `schema_version: 2`, and `rebuilt`/`full_rebuild: false`.
-- **Stats (`ripseek index --stats --json`):** `{"type":"index_stats","files","symbols","imports","raw_calls","edges","schema_version","index_size"}`. Read-only and does not check source freshness; exits `2` only for load failures (missing/corrupt/IO).
-- **Freshness check (`ripseek index --check --json`):** `{"type":"index_check","status":"fresh|stale|missing|corrupt","added","modified","removed","files_total","schema_version","index_size","message"}`. `schema_version` and `message` may be `null` when unavailable; unavailable sizes are `0`. `status: "fresh"` exits `0`; `stale`, `missing`, and `corrupt` still emit the JSON record when `--json` is passed and exit `2` with a stderr hint (`ripseek index` or `ripseek index --rebuild` for corrupt). Over MCP, a non-fresh check is a tool error whose first content block ends with `index exited with status 2` and whose `_meta["ripseek/recovery"]` category is `index_missing`, `index_stale`, or `index_corrupt`.
+  - `diagnostics` is `{"generation","stamp_status","metadata_status","skipped_files","cache_reuse":{"metadata","hash"},"fallback_reason","stages"?}`. `generation` is the payload digest hex; `stamp_status`/`metadata_status` are one of `"valid"`, `"missing"`, `"unreadable"`, `"invalid"`, `"stale"`, `"failed"`; `cache_reuse` counts files reused via metadata fast path vs content hash; `fallback_reason` is a stable reason string or `null`; `skipped_files` counts candidates filtered out before extraction.
+  - `stages` is present when `--timings` is passed with `discover_ms`, `load_existing_ms`, `read_extract_ms`, `graph_ms`, `save_index_ms`, `save_sidecars_ms`, and `total_ms`.
+  - When every candidate matches the existing version 4 archive and `index.meta` one-to-one (strictly sorted paths; path, language, grammar digest, size, nonzero mtime, and SHA-256 hash), the archive and sidecars are kept byte-for-byte: `files_indexed: 0`, `files_reused: <file count>`, `files_removed: 0`, `files_added: 0`, `files_modified: 0`, existing symbol/import/edge counts, `schema_version: 4`, and `rebuilt`/`full_rebuild: false`.
+- **Stats (`ripseek index --stats --json`):** `{"type":"index_stats","files","symbols","imports","raw_calls","edges","schema_version","index_size","health"}`. `health` is `{"generation","stamp_status","metadata_status","archive_validation","archive_load_ms","metadata_load_ms"}`, where `generation` is the payload digest hex and `archive_validation` is `"stamp"` or `"payload_digest"`. Read-only and does not check source freshness; exits `2` only for load failures (missing/corrupt/IO).
+- **Freshness check (`ripseek index --check --json`):** `{"type":"index_check","status":"fresh|stale|missing|corrupt","added","modified","removed","files_total","schema_version","index_size","message","health","source_validation"}`. `schema_version` and `message` may be `null` when unavailable; unavailable sizes are `0`. `health` has the same shape as `--stats`; `source_validation` is `{"metadata_matches","contents_checked","skipped_candidates","walk_ms","validation_ms"}` when a usable archive was loaded, or `null` otherwise. `status: "fresh"` exits `0`; `stale`, `missing`, and `corrupt` still emit the JSON record when `--json` is passed and exit `2` with a stderr hint (`ripseek index` or `ripseek index --rebuild` for corrupt). Over MCP, a non-fresh check is a tool error whose first content block ends with `index exited with status 2` and whose `_meta["ripseek/recovery"]` category is `index_missing`, `index_stale`, or `index_corrupt`.
 
 ## Repository line counts JSON (`ripseek index --loc --json`)
 
@@ -151,8 +155,8 @@ Single JSON object:
 | Field | Description |
 | --- | --- |
 | `type` | `"impact"` |
-| `target` | `{id, name, kind, path, line, end_line, signature, public}` |
-| `direct_callers`, `transitive_callers`, `callees`, `transitive_callees` | Arrays of `{id, name, kind, path, line, end_line, distance, score}` (scores formatted to 6 decimals). |
+| `target` | `{id, name, qualified, kind, path, line, end_line, signature, public}` |
+| `direct_callers`, `transitive_callers`, `callees`, `transitive_callees` | Arrays of `{id, name, qualified, kind, path, line, end_line, distance, score, evidence}` (scores formatted to 6 decimals). `qualified` is always a string (the lexical owner-qualified name when available); `evidence` is an edge-evidence object or `null`. |
 | `linked_tests` | Array of `{path, symbols: [{name, kind, line, distance, direct}]}` grouped by path. |
 | `contracts` | Array of `{kind: "public_api" \| "type_declaration" \| "import", name: string \| null, path, line, signature}`. |
 | `diffusion` | `{time, epsilon, iterations, visited, truncated}` |
@@ -166,8 +170,8 @@ Single JSON object:
 | --- | --- |
 | `type` | `"impact_changed"` |
 | `changed_files` | Array of `{path, ranges: [{side, start_line, end_line}]}` from the git diff. |
-| `symbols` | Array of touched indexed symbols `{id, name, kind, path, line, end_line, signature, public}`. |
-| `callers` | Array of impact nodes `{id, name, kind, path, line, end_line, distance, score}`. |
+| `symbols` | Array of touched indexed symbols `{id, name, qualified, kind, path, line, end_line, signature, public}`. |
+| `callers` | Array of impact nodes `{id, name, qualified, kind, path, line, end_line, distance, score, evidence}`. |
 | `public_api_contracts` | Array of `{kind, name, path, line, signature}`. |
 | `linked_tests` | Array of `{path, symbols: [{name, kind, line, distance, direct}]}` grouped by path. |
 
@@ -192,19 +196,49 @@ Single JSON object:
 | `type` | `"pack"` |
 | `query` | Trimmed query string (the human header separately sanitizes newlines and quotes). |
 | `max_tokens` | Positive rendered output token budget. |
-| `snippets` | Array of `{name, kind, path, start_line, end_line, mode: "full" \| "signature", relevance, signature, body?, tokens}` (`body` included only when `mode == "full"`). Snippets are ordered by relevance descending, then path/line/name/id. |
+| `snippets` | Array of `{name, kind, path, start_line, end_line, mode: "full" \| "signature", relevance, signature, body?, tokens, qualified?, evidence?}` (`body` included only when `mode == "full"`; `qualified` and `evidence` are included when available for the selected symbol). Snippets are ordered by relevance descending, then path/line/name/id. |
 | `stats` | `{candidates, selected, dropped_boilerplate, duplicate_pairs, swaps, lexical_seeds, diffusion: {iterations, visited, truncated}}` |
 
 - `stats.candidates` is the bounded candidate pool size (at most 200 QUBO candidates on either path); `stats.selected` matches the final rendered `snippets` count after token trimming. `stats.lexical_seeds` lists up to three seed names considered for diffusion (`hk-relax`), and `stats.diffusion` reports iterations, visited nodes, and truncation (`iterations: 0`, `visited: 0`, `truncated: false` on the disk fallback).
 - `stats.dropped_boilerplate` counts generated/boilerplate snippets dropped before optimization; `duplicate_pairs` counts clone pairs found while building the pair matrix; `swaps` counts accepted 2-opt swaps after the greedy fill (up to 512 swaps).
 - **Rendered cap:** trailing selected snippets are popped until the complete human or JSON envelope fits `max_tokens` (the empty-envelope check can yield empty output and still exit `0`). The indexed path caps roles at 260, seeds lexical candidates and bounded graph expansion/diffusion, groups reads by path through a one-file source cache, and caps source reads at 2 MiB. The fallback retains top seeds plus a bounded min-max heap of 200 signature candidates, replays the scan once only if the heap overflowed and the final lexical maximum differs from the initial normalizer, then uses the same QUBO/selection/render pipeline without creating an index.
+- **Edge evidence:** when an indexed snippet has graph evidence, human output appends an indented representative edge line such as `  crate::a -> crate::b [resolved Import Call \`b\` src/lib.rs:42 bytes 100..101]`; JSON includes the optional `qualified` string and `evidence` object described below.
 
 ## Blame, Memory, and Report JSON
 
 - **`ripseek blame --json` (JSONL):** `{"type":"blame","path","line","sha","author","date","text"}` (`date` uses `YYYY-MM-DD` adjusted by the author's timezone).
 - **`ripseek memory list --json` (JSONL):** `{"type":"fact","glob","fact"}`
 - **`ripseek memory check --json`:** With no paths, emits `{"type":"check","valid":true,"facts":N}`; with paths, emits `{"type":"fact_match","path","glob","fact"}` records (`glob` and `fact` are `null` when a path has no matching facts).
-- **`ripseek report --json`:** Single object `{"type":"report","title","body","url","version","os","arch"}` with secrets and home paths redacted.
+- **`ripseek report --json`:** Single object `{"type":"report","title","body","url","version","os","arch"}` with secrets and home paths redacted; when `--timings` metadata is supplied, `timings: {stages, counters}` is included.
+
+### Edge evidence object
+
+`evidence` on impact nodes and pack snippets is either `null` or:
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `source` | string | Source symbol qualified name. |
+| `target` | string | Target symbol qualified name (or spelling when unresolved). |
+| `path` | string | Display path of the reference site. |
+| `spelling` | string | Reference spelling as written in source. |
+| `kind` | string | `"call"`, `"method"`, `"type"`, or `"identifier"`. |
+| `resolution` | string | Lexical/import resolution: `"import"`, `"alias"`, `"path"`, `"local"`, `"receiver"`, `"same_file"`, `"name"`, or `"import_stem"`. |
+| `heuristic` | boolean | `true` for heuristic name/same-file/import-stem matches. |
+| `line`, `end_line` | number | 1-based inclusive line span. |
+| `start_byte`, `end_byte` | number | 0-based half-open file-relative byte offsets. |
+
+## Tool timings JSONL (`--timings`)
+
+`--timings` is available on `sym`, `map`, `edit`, search with `--shape`, `index` builds, and `report`. For tool commands, stdout stays unchanged and one compact JSONL record is written to **stderr**:
+
+```json
+{"type":"timings","tool":"map","index_used":true,"generation":"0f3d...","stamp_status":"valid","metadata_status":"valid","fallback_reason":null,"stages":{"open_ms":0.42,"work_ms":12.7,"total_ms":13.12},"counters":{"indexed_files":180,"indexed_symbols":1240,"disk_files":0,"disk_parses":0,"fallbacks":0}}
+```
+
+- `tool` is the command name; `index_used` reports whether a fresh validated index was reused; `generation` is the payload digest hex (`null` when not applicable); `stamp_status`/`metadata_status`/`fallback_reason` mirror index cache diagnostics (`stamp_status`/`metadata_status` are `null` when no index was opened).
+- `stages` contains `open_ms`, `work_ms`, and `total_ms` for tool commands; build records use the build stage set (`discover_ms`, `load_existing_ms`, `read_extract_ms`, `graph_ms`, `save_index_ms`, `save_sidecars_ms`, `total_ms`).
+- `counters` contains `indexed_files`, `indexed_symbols`, `disk_files`, `disk_parses`, and `fallbacks`.
+- `report --timings` does not emit a stderr record; it embeds validated timing metadata in the report as described below.
 
 ## Stats on stderr (`--stats`)
 
@@ -266,6 +300,7 @@ On success, changed files print a compact unified diff to stdout; unchanged file
 +    new_call();
 ```
 
+- With `--timings`, a `type: "timings"` JSONL record with `tool: "edit"` is written to stderr; stdout remains the unified diff only.
 - `---`/`+++` use the file path spelling from the first edit for each canonical file.
 - One hunk covers the changed middle between the common line prefix and suffix. The header uses `@@ -oldStart,oldLen +newStart,newLen @@` (1-based when that side is non-empty).
 - Lines start with ` ` (context), `-` (removed), or `+` (added). Very large changed middles (more than 250,000 LCS cells) switch to a linear all-removals-then-all-additions rendering.
@@ -274,12 +309,12 @@ On success, changed files print a compact unified diff to stdout; unchanged file
 
 ## Workspace state & config files (`.ripseek/`)
 
-- **`.ripseek/index.bin`:** 64-byte binary header (`RIPIDX\0\0` magic, schema version `2`, flags `0`, payload length, reserved `0`, SHA-256 checksum) followed by a zero-copy `rkyv`-archived symbol/import/raw-call and CSR call-graph payload mapped via `memmap2`, plus sorted symbol-name postings (`symbol_ids_by_name`) for exact `sym`/`impact` lookup without scanning all symbols.
+- **`.ripseek/index.bin`:** 64-byte binary header (`RIPIDX\0\0` magic, schema version `4`, flags `0`, payload length, reserved `0`, SHA-256 checksum) followed by a zero-copy `rkyv`-archived symbol/import/qualified-reference and CSR call-graph payload mapped via `memmap2`, including lexical owners, qualified names, reference spans, and sorted symbol-name/file-name/stem postings for exact lookup without scanning all symbols.
 - **`.ripseek/index.stamp` / `.ripseek/index.meta`:** best-effort sidecars that skip re-hashing unchanged index payloads and enable metadata-first freshness checks; `index.meta` records per-file size, nonzero mtime, hash, language, and optional grammar-pack digest so cached files are re-extracted when a pack changes. A strictly sorted unchanged archive matching these sidecars one-to-one is reused byte-for-byte without rewriting either sidecar.
 - **`.ripseek/loc-v1.json`:** JSON object mapping lowercase extensions (plus `(no extension)`) to `{ "files": number, "code": number, "blank": number, "total": number }`. Written atomically by `--loc-refresh` (always) or seeded by `--loc-cached` when the snapshot is missing; an existing invalid snapshot is not rewritten by `--loc-cached`. Valid groups require `files > 0`, `code + blank == total`, and no aggregate overflow. No source-freshness metadata is stored.
 - **`.ripseek/hooks.json`:** `{ "rollback_on_fail": false, "max_output_chars": 2000, "pre": [...], "post": [...] }` where each hook object is `{ "name"?: string, "command": string | string[], "strict"?: true }`. `max_output_chars` allows `1..=1,000,000`.
 - **`.ripseek/facts.json`:** `{ "version": 1, "facts": [{ "glob": string, "fact": string }] }`.
-- **`.ripseek/sessions/<ID>.json`:** Pretty JSON `{ "version": 1, "session": "<ID>", "files": { "<key>": { "hash": "<sha256>", "full": bool, "ranges": [[start, end]] } } }`.
+- **`.ripseek/sessions/<ID>.json`:** Pretty JSON `{ "version": 1, "session": "<ID>", "files": { "<key>": { "hash": "<sha256>", "full": bool, "ranges": [[start, end]] } } }`. Explicit sessions are updated under a per-session lock; unchanged saves are skipped and malformed files exit `2`. Implicit MCP `delta: true` reads keep this state in memory per connection instead.
 - **`.ripseek/undo/<batch-id>/`:** Stores `manifest.json` (version `1`, batch timestamp, file records with original relative paths, permissions, sizes, and SHA-256 digests) alongside `files/NNNN.snapshot`.
 
 ## MCP recovery metadata

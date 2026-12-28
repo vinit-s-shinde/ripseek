@@ -7,7 +7,7 @@ import { Tabs, TabItem } from '@astrojs/starlight/components';
 
 # `ripseek edit` & `ripseek undo`
 
-`ripseek edit (--stdin | --patch-file <PATH>) [--no-hooks] [--rollback-on-hook-fail]` applies a JSON batch of literal search-and-replace edits atomically. `ripseek undo [--list] [--id <BATCH_ID>] [--dry-run]` lists, previews, or restores automatic pre-edit checkpoints.
+`ripseek edit (--stdin | --patch-file <PATH>) [--no-hooks] [--rollback-on-hook-fail] [--timings]` applies a JSON batch of literal search-and-replace edits atomically. `ripseek undo [--list] [--id <BATCH_ID>] [--dry-run]` lists, previews, or restores automatic pre-edit checkpoints.
 
 **`edit` purpose:** Make all-or-nothing, uniqueness-checked search/replace changes across multiple files with checkpoints, optional hooks, syntax warnings, advisory public-API caller warnings (when a fresh `.ripseek/index.bin` exists), and a compact unified diff.
 
@@ -20,7 +20,7 @@ import { Tabs, TabItem } from '@astrojs/starlight/components';
 ### Syntax
 
 ```
-ripseek edit (--stdin | --patch-file <PATH>) [--no-hooks] [--rollback-on-hook-fail]
+ripseek edit (--stdin | --patch-file <PATH>) [--no-hooks] [--rollback-on-hook-fail] [--timings]
 ```
 
 | Flag | Description |
@@ -29,6 +29,7 @@ ripseek edit (--stdin | --patch-file <PATH>) [--no-hooks] [--rollback-on-hook-fa
 | `--patch-file <PATH>` | Read the JSON edit array from a file. Conflicts with `--stdin`. |
 | `--no-hooks` | Skip loading and running `.ripseek/hooks.json` pre/post hooks for this batch. |
 | `--rollback-on-hook-fail` | Restore the pre-edit checkpoint automatically if a strict `post` hook fails. |
+| `--timings` | Emit one `type: "timings"` JSONL record to stderr with public-API index reuse state, stages, and counters (stdout diff unchanged). |
 
 
 ## Quick-start recipes
@@ -111,6 +112,7 @@ Unknown extra fields are ignored. Malformed JSON, a non-array root, non-object i
 +    new_call();
 ```
 
+- With `--timings`, a `type: "timings"` JSONL record is written to stderr; stdout still carries only the unified diff.
 - `---`/`+++` use the file path as supplied (first spelling for grouped edits).
 - One hunk covers the changed middle between common line prefix/suffix. The header is `@@ -oldStart,oldLen +newStart,newLen @@`; `oldStart`/`newStart` are 1-based when the side is non-empty and equal the common prefix length when it is empty.
 - Lines begin with a space (context), `-` (removed), or `+` (added). Unchanged files emit no diff.

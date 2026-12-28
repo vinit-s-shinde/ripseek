@@ -288,7 +288,7 @@ ripseek err --warnings -- npm test
 
 ### 6. Beyond the basics — index, impact, test, pack, sym, undo, LOC, update, lang, and MCP
 
-- Build the local zero-copy CSR index and query blast radius, changed-impact linked tests, or token-budgeted context: `ripseek index .`, `ripseek index . --check`, `ripseek impact <SYMBOL>`, `ripseek impact --changed --staged --json`, `ripseek test --dry-run`, `ripseek pack --query "<text>" --max-tokens 3000`. `index` writes schema-v2 `.ripseek/index.bin` with sorted name postings and best-effort `index.stamp`/`index.meta` sidecars, reuses unchanged files by metadata and content hash, reports `files_reused`/`rebuilt`, and leaves the archive and sidecars untouched when every candidate matches the unchanged fast path. `pack` uses a fresh validated index when available and otherwise falls back to bounded disk scoring without creating one.
+- Build the local zero-copy CSR index and query blast radius, changed-impact linked tests, or token-budgeted context: `ripseek index .`, `ripseek index . --check`, `ripseek impact <SYMBOL>`, `ripseek impact --changed --staged --json`, `ripseek test --dry-run`, `ripseek pack --query "<text>" --max-tokens 3000`. `index` writes schema-v4 `.ripseek/index.bin` with lexical owners, qualified names, reference spans, per-edge evidence, and sorted symbol-name/file-name/stem postings plus best-effort `index.stamp`/`index.meta` sidecars, reuses unchanged files by metadata and content hash, reports `files_reused`/`rebuilt` and a `diagnostics` object, and leaves the archive and sidecars untouched when every candidate matches the unchanged fast path. `--stats`/`--check` JSON include `health` (and `--check` adds `source_validation`). `impact` nodes include `qualified`/`evidence`, and `--timings` emits stderr reuse diagnostics. `pack` uses a fresh validated index when available and otherwise falls back to bounded disk scoring without creating one.
 - Count repository lines and optionally cache a snapshot: `ripseek index . --loc`, `ripseek index . --loc --loc-refresh` (always scans live and atomically writes/replaces `.ripseek/loc-v1.json`), `ripseek index . --loc --loc-cached` (accepts only a structurally valid snapshot with no freshness check, warns and live-scans when missing/invalid, seeds only a missing snapshot), or `ripseek -c PATTERN . --loc`.
 - Diagnose empty searches and recover from errors: add `--explain-no-match` with `--json`/`--agent` for a `search_no_match` record; MCP recoverable tool errors and near-name `sym` hits carry `_meta["ripseek/recovery"]` (`category`, `parameter`, `suggestions`, optional `next_call` such as building/rebuilding `index`).
 - Extract exact symbol definitions directly: `ripseek sym <NAME> src [--signature-only]`.
@@ -329,11 +329,11 @@ Notes:
 | `ripseek edit (--stdin \| --patch-file <PATH>)` | Uniqueness-checked, atomic batch edits with checkpoints, hooks, diffs, and syntax warnings. |
 | `ripseek undo` | List, preview, or restore automatic edit checkpoints. |
 | `ripseek err [--warnings] -- <COMMAND>...` | Wraps build/test commands and condenses errors with context. |
-| `ripseek index` / `impact` / `test` / `pack` | Incremental schema-v2 call-graph index (including `--loc` reports/snapshots), blast-radius and changed-impact analysis, linked-test selection and execution, and bounded token-budgeted context packing. |
+| `ripseek index` / `impact` / `test` / `pack` | Incremental schema-v4 call-graph index with qualified edges and evidence (including diagnostics, `--timings`, and `--loc` reports/snapshots), blast-radius and changed-impact analysis, linked-test selection and execution, and bounded token-budgeted context packing. |
 | `ripseek sym` / `diff` / `blame` / `report` | Exact symbol extraction, compact git context, and redacted bug-report drafts. |
 | `ripseek lang` / `update` | Optional verified grammar-pack management (23 packs) and explicit standalone self-update (`--check`/`--force`). |
 | `ripseek memory` / `setup` | Scoped repository facts and safe AI-agent instruction setup. |
-| `ripseek serve --mcp [--root PATH]` | Warm native MCP `stdio` server exposing 13 typed, workspace-confined tools with a cached validated index and structured recovery metadata. |
+| `ripseek serve --mcp [--root PATH]` | Warm native MCP `stdio` server exposing 13 typed, workspace-confined tools with bounded scheduling, read-only cancellation, a shared per-generation validated index cache, isolated implicit delta reads, and structured recovery metadata. |
 
 ## Next steps
 

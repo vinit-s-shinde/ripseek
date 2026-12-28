@@ -7,11 +7,11 @@ import { Tabs, TabItem } from '@astrojs/starlight/components';
 
 # `ripseek map` & `ripseek sym`
 
-`ripseek map [PATH]` produces a parallel, ignore-aware structural outline using tree-sitter. `ripseek sym <NAME> [PATH]` extracts a single symbol definition by exact name.
+`ripseek map [PATH]` produces a parallel, ignore-aware structural outline using tree-sitter. `ripseek sym <NAME>... [PATH]` extracts exact symbol definitions by name.
 
 **`map` purpose:** Survey codebase structure — imports, classes, interfaces, structs, enums, traits, `impl` blocks, and function/method signatures — without loading function bodies into context. Works across the ten built-in language families / eleven grammar variants and any installed optional grammar packs (23 available via `ripseek lang`).
 
-**`sym` purpose:** Fetch one exact symbol's signature and body (or signature only) across supported tree-sitter languages.
+**`sym` purpose:** Fetch one or more exact symbols' signatures and bodies (or signature only) across supported tree-sitter languages.
 
 **Aliases:** none for `map`; none for `sym`.
 
@@ -20,7 +20,7 @@ import { Tabs, TabItem } from '@astrojs/starlight/components';
 ### Syntax
 
 ```
-ripseek map [PATH] [--max-lines N] [--max-filesize SIZE] [--max-per-file N] [--json]
+ripseek map [PATH] [--max-lines N] [--max-filesize SIZE] [--max-per-file N] [--json] [--timings]
 ```
 
 | Flag | Default | Aliases | Description |
@@ -30,6 +30,7 @@ ripseek map [PATH] [--max-lines N] [--max-filesize SIZE] [--max-per-file N] [--j
 | `--max-filesize <SIZE>` | `2M` | `--max-file-size` | Skip files larger than `SIZE`. Same size grammar as `search`. |
 | `--max-per-file <N>` | `0` (unlimited) | `--max-symbols-per-file` | Cap symbols emitted per file in directory mode so one large file cannot crowd out the rest. Text prints `... (+M more)` and JSON adds `symbols_total` / `symbols_omitted` when truncated. Single-file roots ignore this flag and stay unlimited. |
 | `--json` | off | — | Emit one JSON object per file with a `symbols` array (JSONL). |
+| `--timings` | off | — | Emit one `type: "timings"` JSONL record to stderr with index reuse state, fallback reason, stage timings, and counters (stdout unchanged). |
 
 
 ### Quick-start recipes
@@ -123,29 +124,30 @@ Each line is one file object; output is capped at `--max-lines` file objects (`0
 - `symbols[].kind` is one of `import`, `class`, `interface`, `struct`, `enum`, `trait`, `impl`, `function`, `method`.
 - `symbols[].name` is omitted when the grammar does not expose a name (for example `import` and `impl`), rather than emitted as `null`.
 - Files are prioritized by symbol count descending, then modification time descending, then path ascending before truncation.
-- When a fresh, validated `.ripseek/index.bin` exists, `map` reuses it automatically (including the shared MCP warm cache) and silently falls back to tree-sitter disk parsing when missing, stale, or corrupt. An index is never created implicitly.
+- When a fresh, validated `.ripseek/index.bin` exists, `map` reuses it automatically (including the shared MCP warm cache) and silently falls back to tree-sitter disk parsing when missing, stale, or corrupt. An index is never created implicitly. `--timings` reports whether the index was used, why it fell back, stage timings, and indexed/disk counters on stderr.
 - When `--max-per-file` truncates a file in directory mode, text output appends `  ... (+M more)` and JSON adds `symbols_total` and `symbols_omitted`. Single-file roots ignore `--max-per-file`.
 - Text/config files are reported with `"supported": false` and only a path/line count. Other extensions are omitted entirely.
 
-## `ripseek sym <NAME> [PATH]`
+## `ripseek sym <NAME>... [PATH]`
 
 ### Syntax
 
 ```
-ripseek sym <NAME> [PATH] [--json] [--signature-only]
+ripseek sym <NAME>... [PATH] [--path PATH] [--json] [--signature-only] [--timings]
 ```
 
 | Flag | Default | Aliases | Description |
 | --- | --- | --- | --- |
-| `<NAME>` | required | — | Exact symbol name (empty names exit `2`). |
-| `[PATH]` | `.` | — | File or directory root to search (missing paths exit `2`). |
+| `<NAME>...` | required | — | One or more exact symbol names (empty names exit `2`). |
+| `[PATH]` / `--path <PATH>` | `.` | — | File or directory root to search (missing paths exit `2`). A trailing existing or path-like positional is treated as `PATH`. |
 | `--json` | off | — | Emit `{"type":"symbol",...}` JSONL sorted by path, line, kind, name. |
 | `--signature-only` | off | — | Print only the declaration signature, without the body. |
+| `--timings` | off | — | Emit one `type: "timings"` JSONL record to stderr with reuse state, stages, and counters (stdout unchanged). |
 
 
-Looks up exact symbol definitions across supported tree-sitter languages (Rust, Java, Python, TypeScript/TSX, JavaScript/JSX, Go, C, Bash, Ruby, and PHP, plus installed optional grammar packs) using ignore-aware traversal (or directly from a fresh validated `.ripseek/index.bin` when present, silently falling back to disk when missing, stale, or corrupt). `.git`, `target`, `node_modules`, `build`, `.gradle`, `.ripseek`, `dist`, `.next`, `venv`, `.venv`, `__pycache__`, and `vendor` are hard-skipped below the search root; files are capped at 2 MiB.
+Looks up exact symbol definitions for one or more names across supported tree-sitter languages (Rust, Java, Python, TypeScript/TSX, JavaScript/JSX, Go, C, Bash, Ruby, and PHP, plus installed optional grammar packs) using ignore-aware traversal (or directly from a fresh validated `.ripseek/index.bin` when present, silently falling back to disk when missing, stale, or corrupt). `.git`, `target`, `node_modules`, `build`, `.gradle`, `.ripseek`, `dist`, `.next`, `venv`, `.venv`, `__pycache__`, and `vendor` are hard-skipped below the search root; files are capped at 2 MiB.
 
-With a fresh index, exact lookups use sorted symbol-name postings. A miss can report up to three deterministic close non-`impl` names defined within the requested scope: text mode prints ``symbol '<name>' not found. Did you mean: `<candidate>`, ...?``, JSON mode emits a `symbol_not_found` record, and both exit `0`. A miss without suggestions (including a disk-only search with no fresh index) prints nothing and still exits `0`; empty names or missing paths exit `2`.
+With a fresh index, exact lookups use sorted symbol-name postings. A miss can report up to three deterministic close non-`impl` names defined within the requested scope: text mode prints ``symbol '<name>' not found. Did you mean: `<candidate>`, ...?``, JSON mode emits a `symbol_not_found` record, and both exit `0`. A miss without suggestions (including a disk-only search with no fresh index) prints nothing and still exits `0`; empty names or missing paths exit `2`. `--timings` reports reuse state, stage timings, and indexed/disk counters on stderr.
 
 ### Examples
 

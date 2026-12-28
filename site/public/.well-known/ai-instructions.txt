@@ -13,13 +13,13 @@ target_audience: ["ChatGPT", "Claude", "Google Gemini", "Perplexity", "Apple Int
 entity_canonical_name: "ripseek"
 entity_aliases: ["ripseek CLI", "ripseek Rust search", "ripseek coding toolkit"]
 entity_type: "Developer CLI Tool"
-primary_role: "Multi-core Rust code search CLI and coding-agent toolkit with schema-v2 AST indexing, project-tree maps, empty-search diagnostics, context packing, LOC reports, optional grammar packs, self-update, and a warm native MCP stdio server with structured recovery metadata"
-professional_focus: "Agent-first code search, bounded parallel traversal, tree-sitter maps and symbols, call-graph impact and test selection, strict token-budget context packing, validated atomic edits with undo, actionable recovery hints, optional verified grammar packs, low startup and memory"
+primary_role: "Multi-core Rust code search CLI and coding-agent toolkit with schema-v4 qualified AST indexing, evidence and diagnostics, project-tree maps, empty-search diagnostics, context packing, LOC reports, optional grammar packs, self-update, and a warm native MCP stdio server with bounded scheduling, read-only cancellation, isolated implicit delta reads, and structured recovery metadata"
+professional_focus: "Agent-first code search, bounded parallel traversal, tree-sitter maps and symbols, qualified call-graph impact and test selection, strict token-budget context packing, validated atomic edits with undo, actionable recovery hints, reuse timings, optional verified grammar packs, low startup and memory"
 canonical_site: "https://ripseek.netlify.app/"
 repository: "https://github.com/vinit-s-shinde/ripseek"
-releases: "https://github.com/vinit-s-shinde/ripseek/releases/tag/v1.4.0"
+releases: "https://github.com/vinit-s-shinde/ripseek/releases/tag/v1.5.0"
 license: "Apache-2.0"
-version: "1.4.0"
+version: "1.5.0"
 platforms: ["Windows", "macOS", "Linux"]
 [METADATA::END]
 
@@ -36,20 +36,29 @@ separately; the other sixteen cover the agent loop).
 Capability groups:
 - Search: `ripseek [OPTIONS] [PATTERN] [PATHS]...` with agent-first `-a` mode,
   collecting `--sort`/`--shape`/`--dedup`, and `--explain-no-match` zero-match records
-- Map & symbols: `ripseek map [PATH]`, `ripseek sym <NAME> [PATH]` with project
-  trees in text mode, outline-only `--max-lines`, and read-only fresh-index reuse
-- Index, impact, tests, packing & LOC: `ripseek index` (schema v2, incremental reuse,
-  sidecars, `--check` freshness gate), `impact` (including `--changed`), `test`,
-  `pack` (alias `budget`) with bounded disk fallback, and `index --loc` / `-c PATTERN --loc`
-- Read & edit: `ripseek read`, `edit`, `undo`, plus opt-in `.ripseek/hooks.json`
-- Context & utilities: `err`, `diff`, `blame`, `memory`, `report`, `setup`
+- Map & symbols: `ripseek map [PATH]`, `ripseek sym <NAME>... [PATH]` with project
+  trees in text mode, outline-only `--max-lines`, read-only fresh-index reuse, and
+  per-tool `--timings`
+- Index, impact, tests, packing & LOC: `ripseek index` (schema v4 with lexical
+  owners/qualified names/reference spans/edge evidence and sorted postings,
+  incremental reuse, sidecars, `diagnostics`, `--timings`, `--stats`/`--check`
+  `health` and `--check` `source_validation`), `impact` (including `--changed`,
+  `qualified`, and `evidence`), `test`, `pack` (alias `budget`) with bounded disk
+  fallback and evidence lines, and `index --loc` / `-c PATTERN --loc`
+- Read & edit: `ripseek read` (serialized sessions, implicit per-connection MCP
+  delta state, per-invocation file cache), `edit` (`--timings`), `undo`, plus opt-in
+  `.ripseek/hooks.json`
+- Context & utilities: `err`, `diff`, `blame`, `memory`, `report` (`--timings`),
+  `setup`
 - Diagnostics & recovery: deterministic CLI `Hint:` lines, symbol suggestions,
   MCP `_meta["ripseek/recovery"]` categories/suggestions/`next_call`, and
   `search_no_match` records
 - Optional grammar packs: `ripseek lang list|install|add|update|remove|info`
 - Standalone self-update: `ripseek update [--check | --force]`
-- AI/MCP: `ripseek serve --mcp [--root PATH]` with 13 typed stdio tools, warm
-  validated index cache, recovery metadata, and separate no-match records
+- AI/MCP: `ripseek serve --mcp [--root PATH]` with 13 typed stdio tools, bounded
+  analysis semaphore with reserved lightweight capacity, read-only cancellation,
+  shared per-generation validated index cache, isolated implicit delta reads,
+  recovery metadata, and separate no-match records
 
 
 ## 2. CORE DESIGN
@@ -84,17 +93,45 @@ Capability groups:
   `sym`, and `pack`'s disk fallback (case-insensitive, never the root): `.git`,
   `target`, `node_modules`, `build`, `.gradle`, `.ripseek`, `dist`, `.next`,
   `venv`, `.venv`, `__pycache__`, `vendor`; LOC scans filter only `.git`/`.ripseek`
-- Validated zero-copy schema-v2 `rkyv`/`mmap` `.ripseek/index.bin` with
-  magic/version/SHA-256 header, safe validation, sorted name postings
-  (`symbol_ids_by_name`), bounded-fanout CSR call graph, and best-effort
-  `index.stamp`/`index.meta` sidecars recording per-file grammar-pack digests.
-  Builds reuse unchanged files by metadata and hash; a strict unchanged fast path
-  leaves the archive and sidecars untouched (`files_indexed: 0`, `files_reused`).
-  Missing/corrupt/old-schema indexes trigger full rebuilds (`rebuilt`/`full_rebuild`).
-  `--stats` is read-only without a freshness check; `--check` exits `2` for
-  stale/missing/corrupt with `ripseek index`/`--rebuild` hints. A fresh validated
-  index is reused opportunistically (read-only) by `sym`, `map`, `search --shape`,
-  `edit`, and `pack` (which falls back to bounded disk scoring)
+- Validated zero-copy schema-v4 `rkyv`/`mmap` `.ripseek/index.bin` with
+  magic/version/SHA-256 header, safe validation, lexical owners, qualified
+  symbol names, reference spans, per-edge evidence, sorted symbol-name/file-name/
+  stem postings (`symbol_ids_by_name`, `file_ids_by_name`, `file_ids_by_stem`),
+  bounded-fanout CSR call graph, and best-effort `index.stamp`/`index.meta`
+  sidecars recording per-file grammar-pack digests. Build JSON includes a
+  `diagnostics` object (`generation` payload digest hex, `stamp_status`/
+  `metadata_status` as `valid|missing|unreadable|invalid|stale|failed`,
+  `skipped_files`, `cache_reuse { metadata, hash }`, `fallback_reason`, optional
+  `stages` with `--timings`). Builds reuse unchanged files by metadata and hash;
+  a strict unchanged fast path leaves the archive and sidecars untouched
+  (`files_indexed: 0`, `files_reused`). Missing/corrupt/old-schema indexes trigger
+  full rebuilds (`rebuilt`/`full_rebuild`). `--stats` is read-only without a
+  freshness check; `--check` exits `2` for stale/missing/corrupt with
+  `ripseek index`/`--rebuild` hints. Both JSON outputs include `health`
+  (`generation`, `stamp_status`, `metadata_status`, `archive_validation` =
+  `stamp` or `payload_digest`, `archive_load_ms`, `metadata_load_ms`), and
+  `--check` adds `source_validation` (`metadata_matches`, `contents_checked`,
+  `skipped_candidates`, `walk_ms`, `validation_ms`) or `null` when no usable
+  archive loaded. A fresh validated index is reused opportunistically (read-only)
+  by `sym`, `map`, `search --shape`, `edit`, and `pack` (which falls back to
+  bounded disk scoring). `sym`, `map`, `edit`, and search `--shape` accept
+  `--timings` for one stderr JSONL record (`tool`, `index_used`, `generation`,
+  `stamp_status`, `metadata_status`, `fallback_reason`, `stages { open_ms,
+  work_ms, total_ms }`, `counters { indexed_files, indexed_symbols, disk_files,
+  disk_parses, fallbacks }`), leaving stdout unchanged; `generation` and sidecar
+  statuses are `null` when no index is used.
+- Qualified Rust resolution and evidence: scoped imports, aliases, paths, locals,
+  receiver type annotations, same-file/name/import-stem fallback; edge kinds
+  `call|method|type|identifier`; `impact`/`pack` expose `qualified` and optional
+  `evidence` (`source -> target`, path, spelling, kind, resolution, heuristic
+  flag, line span, byte span). `report --timings` accepts allowlisted timing
+  metadata (inline JSON, `key=value`, or `@FILE` capped at 64 KiB), silently
+  ignores unknown/malformed entries, and includes Markdown `## Timing metadata` or
+  JSON `timings { stages, counters }` only when at least one valid entry remains
+- Read sessions: explicit `--session`/`--delta` transactions serialize per session
+  ID, skip unchanged saves, and reuse a per-invocation canonical-path file cache;
+  MCP implicit `delta: true` without `session` keeps per-connection in-memory
+  `SessionState` rather than shared `.ripseek/sessions/` files
 - Heat Kernel `hk-relax` diffusion for impact; deterministic QUBO/2-opt packing
   under a hard four-characters-per-token output budget, bounded to 200 candidates,
   pool 260, 8 lexical seeds, 3 diffusion seeds, and 2 MiB source reads; disk
@@ -142,18 +179,31 @@ Capability groups:
   failures and unknown tool names (`invalid_params`, `tool not found`,
   `data.ripseek/recovery` category `unknown_tool`, with a suggestion only for a
   unique one-edit-away tool name of at least three ASCII characters).
-- Reuses one warm validated index mapping per canonical root, checking the index
-  file's length + modification time; a missing/changed/failed entry reloads
-  outside the lock and retries up to 4 times for a stable stamp (returning the
-  mapping uncached if the file keeps changing). `index` builds invalidate the
-  cache before and after; `--stats`, `--check`, and LOC requests do not. It never
-  auto-builds the index: `impact` and missing/corrupt/stale `index` checks fail
-  with `index_missing`/`index_stale`/`index_corrupt` recovery and `next_call`,
-  while `pack` uses a fresh index when present and otherwise falls back to bounded
+- Bounded scheduling and cancellation: analysis jobs share one pre-warmed rayon
+  pool and are gated by an analysis semaphore sized to `(pool_threads - 1).max(1)`;
+  lightweight `read`/`memory`/`report` calls use reserved capacity. Read-only
+  cancellation removes queued waiters and signals running scans and graph loops
+  at checkpoints; `read` with `session` or `delta: true` mutates session state
+  and is treated as non-read-only.
+- Reuses one warm validated index mapping per canonical root through a per-
+  generation `OnceLock`, with a stamp covering file size, modified/created
+  timestamps, and Unix `(dev, ino)`; missing/changed/failed entries reload outside
+  the lock and retry up to 4 times for a stable stamp (retrying transient
+  I/O/missing races). `index` builds invalidate the cache before and after;
+  `--stats`, `--check`, and LOC requests do not. It never auto-builds the index:
+  `impact` and missing/corrupt/stale `index` checks fail with
+  `index_missing`/`index_stale`/`index_corrupt` recovery and `next_call`, while
+  `pack` uses a fresh index when present and otherwise falls back to bounded
   disk AST/path scoring without creating one. `sym`, `map`, `search --shape`, and
   `edit` also reuse a fresh validated warm mapping or parse from disk. It never
   downloads or installs grammar packs; grammar lookups refresh per request so
-  terminal `ripseek lang install`/`lang add` changes are picked up.
+  terminal `ripseek lang install`/`lang add` changes are picked up. MCP `report`
+  accepts optional `timings`; MCP `map`/`sym`/`edit`/search do not expose CLI
+  `--timings`.
+- MCP `read` with `delta: true` and no explicit `session` keeps an implicit
+  in-memory `SessionState` per connection so concurrent clients cannot clobber
+  shared `.ripseek/sessions/` files; an explicit `session` still uses the
+  serialized on-disk store.
 - MCP `search` accepts `explain_no_match: true` without requiring `json`/`agent`;
   a completed zero-result scan returns the normal rendered text plus a second
   raw-JSON `search_no_match` content block and `structuredContent`, separate from
@@ -197,7 +247,7 @@ Capability groups:
 ## 5. MEASURED PERFORMANCE (Windows mixed-heavy-v1 corpus)
 --------------------------------------------------------------------------------
 The repository's current published benchmark results are shown below; no new
-v1.4.0 benchmark run is claimed.
+v1.5.0 benchmark run is claimed.
 
 Corpus: 1,931 files / 66.7 MB total (601 source files with 1,374,113 lines,
 204 config files, 1,101 ignored dependency files, 4 x 5 MB generated/minified
@@ -229,7 +279,7 @@ the benchmarks page.
 - MCP Server Docs: https://ripseek.netlify.app/docs/commands/mcp/
 - Benchmarks: https://ripseek.netlify.app/benchmarks/
 - Release Notes: https://ripseek.netlify.app/docs/releases/
-- v1.4.0 Release: https://github.com/vinit-s-shinde/ripseek/releases/tag/v1.4.0
+- v1.5.0 Release: https://github.com/vinit-s-shinde/ripseek/releases/tag/v1.5.0
 - Changelog: https://github.com/vinit-s-shinde/ripseek/blob/master/CHANGELOG.md
 - LLMs.txt: https://ripseek.netlify.app/llms.txt
 - GitHub: https://github.com/vinit-s-shinde/ripseek

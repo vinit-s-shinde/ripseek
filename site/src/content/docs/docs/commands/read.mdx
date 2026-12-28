@@ -1,6 +1,6 @@
 ---
 title: read
-description: Batch file and line-range reads with `--skip`/`--limit`/`--lines` windows, `--session`/`--delta` unchanged stubs, automatic `.ripseek/facts.json` attachment, and JSONL output.
+description: Batch file and line-range reads with `--skip`/`--limit`/`--lines` windows, serialized `--session`/`--delta` unchanged stubs, per-invocation buffer/line-index reuse, automatic `.ripseek/facts.json` attachment, and JSONL output.
 ---
 
 import { Tabs, TabItem } from '@astrojs/starlight/components';
@@ -168,9 +168,12 @@ Each stdout line is a `line` record, an `unchanged` delta stub (with `--session`
 ## `--session` / `--delta` deep dive
 
 - `--session <ID>` tracks file hashes and read ranges in `.ripseek/sessions/<ID>.json`. IDs start with `[A-Za-z0-9_]` followed by `[A-Za-z0-9_.-]`, max 128 chars.
+- Full load/observe/save transactions are serialized per session ID, so concurrent readers of the same explicit session cannot clobber each other. Unchanged session state is not rewritten.
 - When content and range coverage are unchanged, `read` emits a compact `@<short_hash>` unchanged stub instead of re-sending the lines (`{"type":"unchanged",...}` in JSONL mode).
 - `--delta` is shorthand for `--session default`.
-- Content changes invalidate coverage automatically. Malformed session files exit `2`; malformed `.ripseek/facts.json` warns rather than failing `read`.
+- Content changes invalidate coverage automatically. A single invocation reuses a canonical-path file cache for mapped/buffered bytes, line indexes, and revision hashes while file metadata still matches.
+- Over MCP, `read` with `delta: true` and no explicit `session` keeps an implicit in-memory `SessionState` per server connection instead of writing shared `.ripseek/sessions/` files; an explicit `session` still uses the on-disk store. Because delta/session reads mutate state, those requests are treated as non-read-only and are not cancelled mid-flight.
+- Malformed session files exit `2`; malformed `.ripseek/facts.json` warns rather than failing `read`.
 
 ## Automatic `.ripseek/facts.json` attachment
 
@@ -190,7 +193,7 @@ Scoped facts stored via `ripseek memory add <GLOB> <FACT>` are matched against r
 | Task | Use | Why |
 | --- | --- | --- |
 | Several specific line ranges in one call | `read` | Batch slices, `LINE | TEXT` rows, `total_lines` footer. |
-| Avoid re-sending unchanged files across turns | `read --session` / `--delta` | `@<short_hash>` unchanged stubs via `.ripseek/sessions/`. |
+| Avoid re-sending unchanged files across turns | `read --session` / `--delta` | `@<short_hash>` unchanged stubs via serialized `.ripseek/sessions/` state; MCP implicit `delta` stays in memory per connection. |
 | Attach scoped repo rules to reads | `read` + `.ripseek/facts.json` | Facts auto-attach to matching paths. |
 | Find which files contain a token first | `search -l` | List matching paths; see <a href="/docs/commands/search/">search</a>. |
 | Structure overview before reading bodies | `map` | Tree-sitter outline; see <a href="/docs/commands/map/">map & sym</a>. |

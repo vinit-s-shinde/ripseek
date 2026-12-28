@@ -21,15 +21,15 @@ description: Under the hood of ripseek — parallel ignore-aware traversal, memc
 | `read.rs` | Batch target/range parser, memory-mapped or buffered reading, lazy `memchr` line scanning, human/JSONL output. |
 | `edit.rs` | Edit JSON parsing, uniqueness validation, whitespace fallback, conflict reporting, syntax warnings, atomic temp-file writes, guarded diffs. |
 | `err.rs` | Child-process capture, byte-based ANSI stripping, noise/warning filtering, error grouping, exit-code passthrough. |
-| `index/` | Incremental schema-v2 `rkyv` index build/schema/CSR extract (sorted name postings), validated mmap store, exact-name graph resolution, `hk-relax` diffusion, impact reports (including changed-diff aggregation), and token-budgeted `pack` with bounded zero-index disk fallback. |
+| `index/` | Incremental schema-v4 `rkyv` index build/schema/CSR extract (lexical owners, qualified names, reference spans, edge evidence, sorted symbol-name/file-name/stem postings), validated mmap store, build/health diagnostics, exact-name and qualified graph resolution, `hk-relax` diffusion, impact reports (including changed-diff aggregation), and token-budgeted `pack` with bounded zero-index disk fallback. |
 | `tools/` | `read` sessions/facts, linked-test selection/execution (`test`), atomic `edit` with checkpoints/hooks/rollback, `undo`, `memory`, `report`, read-only `git diff`/`blame`, standalone `update`, and `setup`. |
 | `loc.rs` | Parallel physical-line counts by extension for `index --loc`/`-c --loc`, plus opt-in `.ripseek/loc-v1.json` snapshots with validation, live-scan fallback, missing-snapshot seeding, and explicit refresh. |
 | `lang.rs` | User-scoped optional native grammar packs: offline `list`/`info`/`remove`/trusted-catalog `add`, HTTPS `install`/`update` verification, lazy loading and lookup refresh. |
 | `tools/update/transport.rs` | The only HTTP/TLS module (`ureq` + Rustls), shared by the updater and explicit grammar-pack downloads with an official-host allowlist. |
 | `mcp/mod.rs` | `serve --mcp` entrypoint: validates `--mcp`, canonicalizes `--root`, switches the process directory to the root, starts a 2-worker Tokio runtime, and serves `rmcp` over stdio until EOF. |
 | `mcp/server.rs` | `RipseekServer` + `ToolRouter`: 13 tool handlers, MCP annotations, `initialize` instructions, captured text output, structured `ripseek/recovery` metadata, and tool-level vs protocol error mapping. |
-| `mcp/bridge.rs` | `CpuBridge`: sends closures to a dedicated `rayon` pool and awaits completion via a `tokio::sync::oneshot` channel. |
-| `mcp/cache.rs` | `IndexCache`: per-workspace generation cache of validated `Arc<MappedIndex>` keyed by file length + modification time, with outside-lock reload racing checks/retries, `get_warm`, and explicit invalidation. |
+| `mcp/bridge.rs` | `CpuBridge`: sends closures to a dedicated `rayon` pool and awaits completion via a `tokio::sync::oneshot` channel, bounds analysis concurrency with reserved capacity for lightweight `read`/`memory`/`report` work, and propagates read-only cancellation checkpoints. |
+| `mcp/cache.rs` | `IndexCache`: per-workspace generation cache of validated `Arc<MappedIndex>` stamped by file size, timestamps, and Unix `(dev, ino)`, sharing one validation per generation through a `OnceLock`, with outside-lock reloads, transient retry attempts, `get_warm`, and explicit invalidation. |
 | `mcp/paths.rs` | `Workspace`: canonical root, lexical normalization, nearest-ancestor/symlink escape checks, normalized `/`-separated root-relative path output. |
 | `mcp/params.rs` | Typed `Deserialize + JsonSchema` tool parameter structs, defaults, validation, and schema-derived argument recovery hints. |
 | `mcp/instructions.rs` | Embedded server instructions plus the exact safe bug-reporting rule verified by tests. |
@@ -182,11 +182,12 @@ Paths that are not valid ranges (including Windows drive paths like `C:\work\fil
 
 For each readable file:
 
-- **Loading:** empty files return an empty buffer; non-empty files are mapped with `memmap2` and fall back to a buffered full read if mapping fails.
+- **Loading:** empty files return an empty buffer; non-empty files are mapped with `memmap2` and fall back to a buffered full read if mapping fails. A single invocation reuses a canonical-path file cache for mapped/buffered bytes, line indexes, and revision hashes while file metadata still matches.
 - **Lazy line scanning:** a `RawLines` iterator finds `\n` positions with `memchr` and yields lines on demand. For a ranged target it stops once `line.number >= END`. Only selected lines are decoded as lossy UTF-8. A trailing `\r` is removed from newline-terminated lines (CRLF); a final line without a newline keeps any trailing `\r`, matching `str::lines` semantics.
 - **Human output:** blocks start with `== <raw target> ==` and lines print as `LINE | TEXT`, with a blank line between multiple file blocks.
 - **JSONL output:** no headers; each selected line emits `{"type":"line","path":"<displayed path>","line":N,"text":"..."}` where `path` omits any range suffix and `type` is always `line`.
 - **Range notes:** after scanning, the actual line total is compared with the request. `END` past EOF is clamped and prints `warning: ...; clamped to N`; a `START` past EOF prints `warning: ...: start line X is beyond end of file (N lines)` and emits no lines; an empty file prints a warning. Warnings do not change exit code `0`; only target errors produce exit code `2`.
+- **Sessions and concurrency:** explicit `--session`/`--delta` updates serialize the full load/observe/save transaction per session ID, skip saving unchanged state, and keep session state under `.ripseek/sessions/`. Over MCP, implicit `delta: true` reads keep in-memory `SessionState` per connection instead of writing shared session files.
 
 ## Atomic `edit` internals
 
@@ -213,6 +214,15 @@ Example diff:
 ```
 
 Files are never partially rewritten: the rename makes each replacement atomic, and the in-memory validation phase ensures no target is staged until the whole batch is valid.
+
+## Index diagnostics, timings, and qualified edges
+
+`index` writes schema version `4` `.ripseek/index.bin`: the archived payload adds lexical owners, qualified symbol names, reference spans, and edge evidence alongside sorted symbol-name/file-name/stem postings. Qualified Rust references resolve through scoped imports and paths before bounded name fallback, and each edge carries an optional `Evidence` record (source, target, path, spelling, kind, resolution, heuristic flag, line span, and byte span). `impact`/`impact --changed` nodes include `qualified` and `evidence`, and `pack` snippets may include both plus a representative edge line.
+
+- **Build diagnostics:** `index --json` includes a `diagnostics` object with the archive `generation` (payload digest hex), `stamp_status`/`metadata_status` (`valid`, `missing`, `unreadable`, `invalid`, `stale`, or `failed`), `skipped_files`, `cache_reuse { metadata, hash }`, `fallback_reason`, and optional `stages` (`discover_ms`, `load_existing_ms`, `read_extract_ms`, `graph_ms`, `save_index_ms`, `save_sidecars_ms`, `total_ms`) when `--timings` is passed.
+- **Health and source validation:** `index --stats` and `--check` JSON include `health` (`generation`, `stamp_status`, `metadata_status`, `archive_validation` = `"stamp"` or `"payload_digest"`, `archive_load_ms`, `metadata_load_ms`); `--check` also includes `source_validation` (`metadata_matches`, `contents_checked`, `skipped_candidates`, `walk_ms`, `validation_ms`) or `null` when no usable archive loaded.
+- **Tool timings:** `--timings` on `sym`, `map`, `edit`, or search with `--shape` writes one stderr JSONL `type: "timings"` record (`tool`, `index_used`, `generation`, `stamp_status`, `metadata_status`, `fallback_reason`, `stages { open_ms, work_ms, total_ms }`, `counters { indexed_files, indexed_symbols, disk_files, disk_parses, fallbacks }`) without altering stdout. `report --timings` accepts validated timing metadata (inline JSON, `key=value`, or `@FILE`) and embeds it in JSON/Markdown drafts.
+- **Rendering and perf:** `index` writes the archive header and payload separately, index traversal reuses ancestor paths, and changed-impact analysis batches its diff and symbol lookups.
 
 ## `err` internals
 
@@ -282,14 +292,15 @@ Built-in parsing covers eleven tree-sitter grammar variants across ten language 
 
 **Startup and transport.** `src/mcp/mod.rs` requires `--mcp` (otherwise it returns an error mapped to exit code `2`), builds a `RipseekServer`, creates a 2-worker `tokio::runtime::Builder::new_multi_thread()` runtime named `ripseek-mcp-async`, and serves `rmcp::transport::stdio()`. `tokio` is used only inside `src/mcp/`.
 
-**CPU bridge.** `CpuBridge` uses asynchronous semaphores to limit jobs submitted to Rayon. Directory walks reuse the worker running the request. Multi-worker pools reserve capacity for lightweight calls. Read-only cancellation removes waiters and signals running work to stop at checkpoints.
+**CPU bridge.** `CpuBridge` uses asynchronous semaphores to limit jobs submitted to Rayon; analysis concurrency is bounded by `(pool_threads - 1).max(1)` while lightweight `read`/`memory`/`report` calls use reserved capacity. Directory walks reuse the worker running the request. Read-only cancellation removes waiters and signals running work to stop at checkpoints; a `read` request with `session` or `delta: true` mutates session state and is treated as non-read-only.
 
 **Warm index cache.** `IndexCache` selects the current generation of `.ripseek/index.bin` under a mutex.
 
-1. A matching file stamp allows reuse of the validated mapping. The stamp includes size, timestamps and, on Unix, device and inode.
-2. Concurrent misses share a `OnceLock` and load outside the mutex. The cache rechecks the generation and stamp after validation and reports an error after four unstable attempts.
+1. A matching file stamp allows reuse of the validated mapping. The stamp includes size, modified/created timestamps and, on Unix, device and inode.
+2. Concurrent misses share a `OnceLock` and load outside the mutex. The cache rechecks the generation and stamp after validation, retrying transient I/O/missing races up to four attempts before reporting an error.
 3. Transient I/O failures clear the entry. Validation failures persist for the generation. The server maps `StoreError` through `index::load_failure`: missing indexes report the `index` recovery hint, I/O errors use category `index_io` without a `next_call`, and corrupt/incompatible indexes report the `index --rebuild` hint (`index_corrupt` + `next_call` rebuild). `pack` treats an unavailable/invalid index as a cache miss and falls back to bounded disk scoring without creating one.
 4. `index` builds invalidate the cache before and after rebuilding; `--stats`, `--check`, and LOC requests do not invalidate the graph cache (`index --loc` is routed directly to the LOC path). The server never auto-builds the index.
+5. `read` with `delta: true` and no explicit `session` keeps in-memory session state per connection so concurrent MCP clients don't share or clobber `.ripseek/sessions/` files; explicit `session` reads still use the on-disk store.
 
 **Tool execution.** `src/mcp/params.rs` defines one `Deserialize + JsonSchema` struct per tool, so schemas and defaults are generated and exposed in `tools/list`. Handlers validate option combinations, resolve and rewrite path arguments through `Workspace` (preserving `read`/`blame` range suffixes and sanitizing `edit` file paths into the JSON payload), and call the shared CLI engines. Warning/fact/stats channels are captured into the returned text; handlers never print to process stdout or stderr. Engine errors (invalid input, missing files, unknown symbols, missing/corrupt index on index-backed tools such as `impact`, aborted edits, index check exit `2`) become `CallToolResult::error` with the diagnostic text; bridge/transport failures become protocol errors. `rmcp`'s `ToolRouter` converts parameter deserialization failures into tool-level errors; the server intercepts them to add recovery hints when the schema mismatch is unique.
 

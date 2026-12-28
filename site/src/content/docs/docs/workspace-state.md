@@ -1,6 +1,6 @@
 ---
 title: Workspace State (.ripseek/)
-description: Every file under `.ripseek/` — schema-v2 index.bin, index.stamp, index.meta, loc-v1.json, hooks.json, facts.json, sessions/, undo/ — with exact schema and reuse summaries, a recommended `.gitignore` split (commit for the team vs ignore locally), and derived-state cleanup/reset guidance.
+description: Every file under `.ripseek/` — schema-v4 index.bin, index.stamp, index.meta, loc-v1.json, hooks.json, facts.json, sessions/, undo/ — with exact schema and reuse summaries, a recommended `.gitignore` split (commit for the team vs ignore locally), and derived-state cleanup/reset guidance.
 ---
 
 # Workspace State (`.ripseek/`)
@@ -11,23 +11,23 @@ Optional repo-local state and configuration lives explicitly under `.ripseek/`. 
 
 | File / directory | Created by | Purpose |
 | --- | --- | --- |
-| `.ripseek/index.bin` | `index` | Zero-copy schema-v2 `rkyv` + `memmap2` CSR call-graph index with sorted name postings (required by `impact`/`test`; used by `pack` when fresh with disk fallback, and reused automatically by `sym`/`map`/`search --shape`/`edit` when fresh). |
+| `.ripseek/index.bin` | `index` | Zero-copy schema-v4 `rkyv` + `memmap2` CSR call-graph index with lexical owners, qualified names, reference spans, per-edge evidence, and sorted symbol-name/file-name/stem postings (required by `impact`/`test`; used by `pack` when fresh with disk fallback, and reused automatically by `sym`/`map`/`search --shape`/`edit` when fresh). |
 | `.ripseek/index.stamp` / `.ripseek/index.meta` | `index` | Best-effort sidecars that skip re-hashing unchanged index payloads and enable metadata-first freshness checks; `index.meta` also records per-file grammar-pack digests so cached files are re-extracted after pack changes. |
 | `.ripseek/loc-v1.json` | Explicit `index --loc --loc-refresh` (MCP `loc_refresh`), or a cached read whose snapshot is missing | Per-extension line counts; explicit refresh always writes/replaces it, while `--loc-cached`/`loc_cached` validates it, live-scans with a warning on failure, and seeds it only when it did not exist. |
 | `.ripseek/hooks.json` | you (hand-edited) | Opt-in pre/post edit quality hooks. |
 | `.ripseek/facts.json` | `memory add` | Scoped repository facts auto-attached to matching `read`/`edit` paths. |
-| `.ripseek/sessions/<ID>.json` | `read --session` / `--delta` | Read-hash and range coverage tracks for unchanged-stub deduplication. |
+| `.ripseek/sessions/<ID>.json` | `read --session` / `--delta` | Read-hash and range coverage tracks for unchanged-stub deduplication, updated under a per-session lock. Implicit MCP `delta: true` reads keep this state in memory per connection instead. |
 | `.ripseek/undo/<batch-id>/` | `edit` | Pre-edit checkpoints (`manifest.json` + `files/NNNN.snapshot`) restorable via `undo`. |
 
 ### `.ripseek/index.bin`
 
-- **64-byte header:** magic `RIPIDX\0\0`, schema version `2`, flags `0`, payload length, reserved `0`, and SHA-256 digest of the payload.
-- **Payload:** zero-copy `rkyv`-archived files, symbols, imports, raw call references, and forward/reverse CSR call-graph arrays, plus `symbol_ids_by_name` (symbol IDs sorted by name, then ID) for exact-name and suggestion lookups. The file is mapped via `memmap2`, so the OS page cache handles paging outside heap RSS.
-- **Incremental reuse:** a default build loads the existing validated index and its `index.meta` sidecar (bound to the index digest). The unchanged fast path requires strictly sorted candidate paths, equal candidate/archive/meta file counts, and a one-to-one match on path, language, grammar-pack digest, size, nonzero mtime, and content hash; it reports `files_indexed: 0` and `files_reused: <total>` without rewriting `index.bin` or either sidecar. Otherwise files whose recorded grammar-pack digest, size, nonzero mtime, and content hash match are reused without reading, files re-read with an unchanged hash reuse stored stubs without re-extraction, and files whose optional grammar-pack digest changed are re-extracted. Writes are atomic, and `index.stamp`/`index.meta` are best-effort sidecars.
+- **64-byte header:** magic `RIPIDX\0\0`, schema version `4`, flags `0`, payload length, reserved `0`, and SHA-256 digest of the payload.
+- **Payload:** zero-copy `rkyv`-archived files, symbols, imports, lexical owners, qualified names, reference spans, per-edge evidence, and forward/reverse CSR call-graph arrays, plus sorted symbol-name, file-name, and stem postings for exact-name and suggestion lookups. The file is mapped via `memmap2`, so the OS page cache handles paging outside heap RSS.
+- **Incremental reuse:** a default build loads the existing validated index and its `index.meta` sidecar (bound to the index digest). The unchanged fast path requires strictly sorted candidate paths, equal candidate/archive/meta file counts, and a one-to-one match on path, language, grammar-pack digest, size, nonzero mtime, and content hash; it reports `files_indexed: 0` and `files_reused: <total>` without rewriting `index.bin` or either sidecar. Otherwise files whose recorded grammar-pack digest, size, nonzero mtime, and content hash match are reused without reading, files re-read with an unchanged hash reuse stored stubs without re-extraction, and files whose optional grammar-pack digest changed are re-extracted. Writes are atomic, and `index.stamp`/`index.meta` are best-effort sidecars. Build JSON reports a `diagnostics` object (generation digest, stamp/metadata sidecar status, skipped files, metadata/hash cache-reuse counts, fallback reason, and optional stage timings with `--timings`).
 - **Full vs incremental JSON:** `rebuilt` and `full_rebuild` are equal booleans. They are `true` when no existing validated index was loaded into the build (first build, `--rebuild`, or a missing/corrupt/unsupported-schema index that falls back to a full rebuild) and `false` for an incremental update of an existing index.
-- **Consumers:** `impact`, `impact --changed`, and `test` require a valid index. `pack` uses a fresh validated index when available and otherwise falls back to bounded Tree-sitter/file-path scoring from disk without creating one. `sym`, `map`, `search --shape`, and `edit` reuse it only when it is proven fresh for the requested scope and silently fall back to disk parsing otherwise. The MCP server keeps one validated mapping warm in memory.
+- **Consumers:** `impact`, `impact --changed`, and `test` require a valid index. `pack` uses a fresh validated index when available and otherwise falls back to bounded Tree-sitter/file-path scoring from disk without creating one. `sym`, `map`, `search --shape`, and `edit` reuse it only when it is proven fresh for the requested scope and silently fall back to disk parsing otherwise. The MCP server keeps one validated mapping warm in memory, shared per generation with a `OnceLock` and revalidated by file size, timestamps, and Unix `dev`/`ino` (retrying transient races up to 4 attempts).
 - **Hard-skipped directories:** `map`, `index` builds, `sym`, and `pack`'s disk fallback share the list `.git`, `target`, `node_modules`, `build`, `.gradle`, `.ripseek`, `dist`, `.next`, `venv`, `.venv`, `__pycache__`, and `vendor` (case-insensitive below the root, never the root itself). LOC scans filter only `.git` and `.ripseek`.
-- **Read-only inspection:** `index --stats` loads the validated index without a freshness check, while `index --check` compares it against current files. Both load read-only and exit `2` when the index is missing or corrupt (`--check` also exits `2` when stale); run `index` (or `index --rebuild`) to build or repair. MCP `index` builds invalidate the warm cache before and after the operation; `--stats`, `--check`, and LOC requests do not invalidate it.
+- **Read-only inspection:** `index --stats` loads the validated index without a freshness check, while `index --check` compares it against current files. Both load read-only and exit `2` when the index is missing or corrupt (`--check` also exits `2` when stale); run `index` (or `index --rebuild`) to build or repair. JSON output includes `health` (`generation`, `stamp_status`, `metadata_status`, `archive_validation`, `archive_load_ms`, `metadata_load_ms`), and `--check` adds `source_validation` (`metadata_matches`, `contents_checked`, `skipped_candidates`, `walk_ms`, `validation_ms`) when a usable archive loaded. MCP `index` builds invalidate the warm cache before and after the operation; `--stats`, `--check`, and LOC requests do not invalidate it.
 
 ### `.ripseek/loc-v1.json`
 
@@ -106,7 +106,9 @@ Pretty JSON:
 
 - `read --session <ID>` (or `--delta` for the `default` session) tracks read hashes and ranges.
 - When content and range coverage are unchanged, `read` emits a compact `@<short_hash>` unchanged stub instead of re-sending lines.
-- Content changes invalidate coverage automatically. Malformed session files exit `2`; IDs start with `[A-Za-z0-9_]` followed by `[A-Za-z0-9_.-]`, max 128 chars.
+- Content changes invalidate coverage automatically; the per-invocation file cache reuses mapped/buffered bytes, line indexes, and revision hashes only when file metadata still matches.
+- Full load/observe/save transactions are serialized per session ID, so concurrent readers do not clobber each other, and unchanged sessions are not rewritten. Malformed session files exit `2`; IDs start with `[A-Za-z0-9_]` followed by `[A-Za-z0-9_.-]`, max 128 chars.
+- Implicit MCP `delta: true` reads isolate their `SessionState` in memory per connection instead of writing `sessions/` files; an explicit MCP `session` still uses the on-disk store.
 
 ### `.ripseek/undo/<batch-id>/`
 
