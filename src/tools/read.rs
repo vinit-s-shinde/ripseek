@@ -448,7 +448,7 @@ pub fn read_text(
     let mut touched_paths: Vec<String> = Vec::new();
     let mut cache = ReadCache::default();
     let mut session_dirty = false;
-    let session_active = session_id.is_some();
+    let session_active = session_state.is_some();
 
     for raw in &args.targets {
         crate::work::checkpoint()?;
