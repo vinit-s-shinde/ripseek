@@ -379,6 +379,7 @@ impl FreshIndex {
     ///
     /// Used by result shaping and edit diagnostics, whose output only depends
     /// on the files they touch rather than every source file in the workspace.
+    #[cfg(test)]
     pub(crate) fn open_for_paths(
         scope: &Path,
         paths: &[PathBuf],
