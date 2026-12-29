@@ -46,7 +46,7 @@ The server advertises 13 typed tools. `err`, `setup`, `test`, `lang`, and `updat
 | `read` | `targets`, `skip`, `limit`, `lines`, `json`, `session`, `delta` (implicit per-connection in-memory delta state when no `session` is given) | non-read-only (session state), non-destructive |
 | `map` | `path`, `max_lines`, `max_filesize`, `max_per_file`, `json` | read-only |
 | `sym` | `name`, `path`, `json`, `signature_only` | read-only |
-| `edit` | `operations` (`[{file, search, replace}]`), `no_hooks`, `rollback_on_hook_fail` | destructive |
+| `edit` | `operations` (`[{file, search, replace, expected_hash?, expected_span?, expected_symbol?}]`), `no_hooks`, `rollback_on_hook_fail`, `dry_run`, `plan` (standalone plan commits use `operations: []`) | destructive |
 | `impact` | `symbol`, `file`, `depth`, `time`, `epsilon`, `json` | read-only |
 | `pack` | `query`, `max_tokens`, `json` | read-only |
 | `index` | `rebuild`, `stats`, `check`, `loc`, `loc_cached`, `loc_refresh`, `json` | non-destructive mutator |
@@ -128,6 +128,7 @@ Common tool-specific recovery:
 - **`search`:** option validation uses `invalid_argument` on the offending option (`pattern`, `ignore_case`, `outline`, `mode`, `threads`, etc.); invalid regex syntax uses `invalid_pattern` on `pattern` (suggesting a corrected regex or `fixed_strings: true`), oversized regexes use `pattern_too_large`; missing/non-directory roots with `explain_no_match` use `invalid_path` on `paths`; inaccessible roots or unreadable traversals use `search_execution` on `paths`.
 - **`sym`:** empty `name` returns `invalid_argument` (`name`); an invalid/missing `path` returns `invalid_path` (`path`); a miss with no suggestions returns tool error `no symbol named '<name>' found` with `symbol_not_found` (`name`, empty suggestions); a miss with fresh-index close names succeeds with `symbol_not_found` (`name`) and suggestions like ``Set name to `<candidate>`.``. Missing `path` for `map` also uses `invalid_path` (`path`).
 - **`impact`:** empty `symbol`, bad `depth`/`time`/`epsilon` use `invalid_argument` on that field; unknown symbols use `symbol_not_found` (`symbol`, up to three ``Set symbol to `<name>`.`` suggestions); ambiguous names use `ambiguous_symbol` (`file`, with a suggestion only when a file filter would select one definition); index load failures use `index_missing`/`index_corrupt`/`index_io` on `index`.
+- **`edit`:** revision/span/symbol precondition failures, stale plans, payload/plan mismatches, ambiguous matches, and not-found searches return tool errors (`isError: true`) with `structuredContent` shaped as `{"type":"edit_conflict","conflicts":[...]}`. Each conflict carries `kind`, `edit`, `file`, `message`, optional `cause`/`expected_revision`/`expected_symbol`/`actual_symbol`/`plan`, plus the latest file revision (`latest_revision`, full SHA-256) and `expected_range`/`affected_range` so an agent can refresh the target and retry. `dry_run: true` validates in memory and appends `plan: rsp1.<payload>.<checksum>` to the tool text without hooks, checkpoints, or writes; pass that token as `plan` (with `operations: []` or the matching payload) to revalidate and commit. Plan operations are confined to the workspace root.
 
 ## Search no-match over MCP
 

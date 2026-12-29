@@ -181,11 +181,13 @@ This is the all-or-nothing safety guarantee. No target was written and every pro
 
 ### `invalid edit JSON` or schema errors
 
-The payload must be a JSON array of objects with string fields `file`, non-empty `search`, and `replace` (`replace` may be empty to delete text). Unknown extra fields are ignored. An empty array is a success no-op. Malformed JSON, a non-array root, non-object items, missing/non-string fields, and empty `search` exit `2` before any write. Provide exactly one of `--patch-file <PATH>` or `--stdin`.
+The payload must be a JSON array of objects with string fields `file`, non-empty `search`, and `replace` (`replace` may be empty to delete text), plus optional `expected_hash`, `expected_span`, and `expected_symbol` guards. Unknown extra fields are ignored. An empty array is a success no-op. Malformed JSON, a non-array root, non-object items, missing/non-string fields, invalid guard values, and empty `search` exit `2` before any write. Provide `--patch-file <PATH>`, `--stdin`, or `--plan <TOKEN>` (`--stdin` and `--patch-file` conflict; `--plan` may be combined with either payload or used alone).
+
+Revision, span, symbol, and plan failures exit `2` without writes and report the latest file revision and affected range; refresh the target and retry, or re-run `--dry-run` to obtain a fresh `plan: rsp1...` token. `--dry-run` never runs hooks, creates checkpoints, or writes files.
 
 ### `warning: <file>: edit introduced syntax error(s) at line(s) ...`
 
-The edit was written, but a tree-sitter syntax check found a newly introduced `ERROR` node in a supported file. Existing syntax errors are ignored, and warnings do not block the write. Review the diff and warnings; fix the edit before running tests.
+The edit was written, but a tree-sitter syntax check found a newly introduced `ERROR` node in a supported file. Original diagnostics are mapped forward through the sequential edits, diagnostics touched by an edited span are not carried over, and moved pre-existing errors are ignored; only newly introduced errors warn. Warnings do not block the write. Review the diff and warnings; fix the edit before running tests.
 
 ### No diff is shown for a file
 

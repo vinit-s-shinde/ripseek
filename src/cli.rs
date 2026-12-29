@@ -582,7 +582,7 @@ pub struct EditArgs {
     /// Read the JSON edit array from stdin
     #[arg(
         long,
-        required_unless_present = "patch_file",
+        required_unless_present_any = ["patch_file", "plan"],
         conflicts_with = "patch_file"
     )]
     pub stdin: bool,
@@ -590,6 +590,14 @@ pub struct EditArgs {
     /// Read the JSON edit array from a file
     #[arg(long = "patch-file", value_name = "PATH")]
     pub patch_file: Option<PathBuf>,
+
+    /// Validate and diff edits without writing files; prints a reusable plan token
+    #[arg(long = "dry-run")]
+    pub dry_run: bool,
+
+    /// Revalidate and commit a dry-run plan token (optionally with the original payload)
+    #[arg(long = "plan", value_name = "TOKEN")]
+    pub plan: Option<String>,
 
     /// Skip configured pre/post hooks in .ripseek/hooks.json
     #[arg(long = "no-hooks")]
@@ -1231,6 +1239,33 @@ mod tests {
         assert!(Cli::try_parse_from(["ripseek", "edit", "--stdin"]).is_ok());
         assert!(Cli::try_parse_from(["ripseek", "edit"]).is_err());
         assert!(Cli::try_parse_from(["ripseek", "edit", "--stdin", "--patch-file", "x"]).is_err());
+        let dry =
+            Cli::try_parse_from(["ripseek", "edit", "--patch-file", "edits.json", "--dry-run"])
+                .expect("edit dry-run");
+        match dry.command {
+            Some(Commands::Edit(args)) => {
+                assert!(args.dry_run);
+                assert!(args.plan.is_none());
+            }
+            other => panic!("expected edit command, got {other:?}"),
+        }
+        let plan = Cli::try_parse_from(["ripseek", "edit", "--plan", "rsp1.abc.def"])
+            .expect("standalone plan");
+        match plan.command {
+            Some(Commands::Edit(args)) => {
+                assert!(!args.stdin);
+                assert!(args.patch_file.is_none());
+                assert_eq!(args.plan.as_deref(), Some("rsp1.abc.def"));
+            }
+            other => panic!("expected edit command, got {other:?}"),
+        }
+        let plan_dry =
+            Cli::try_parse_from(["ripseek", "edit", "--plan", "rsp1.abc.def", "--dry-run"])
+                .expect("plan dry-run");
+        assert!(matches!(
+            plan_dry.command,
+            Some(Commands::Edit(args)) if args.plan.is_some() && args.dry_run
+        ));
 
         let err = Cli::try_parse_from([
             "ripseek",

@@ -302,6 +302,38 @@ fn initialize_exposes_instructions_and_exact_tool_schemas() {
         .expect("required array")
         .contains(&json!("query")));
 
+    let edit_props = &by_name["edit"]["inputSchema"]["properties"];
+    assert!(edit_props.get("dry_run").is_some(), "{edit_props}");
+    assert!(edit_props.get("plan").is_some(), "{edit_props}");
+    let edit_schema = &by_name["edit"]["inputSchema"];
+    let items = &edit_props["operations"]["items"];
+    let operation_schema = if items.get("properties").is_some() {
+        items
+    } else {
+        let reference = items["$ref"].as_str().unwrap_or_else(|| {
+            panic!("operation items must inline properties or use $ref: {items}")
+        });
+        let name = reference
+            .rsplit('/')
+            .next()
+            .unwrap_or_else(|| panic!("unexpected operation schema reference: {reference}"));
+        edit_schema
+            .get("$defs")
+            .and_then(|defs| defs.get(name))
+            .or_else(|| {
+                edit_schema
+                    .get("definitions")
+                    .and_then(|defs| defs.get(name))
+            })
+            .unwrap_or_else(|| {
+                panic!("operation schema reference {reference} not found in {edit_schema}")
+            })
+    };
+    let operation_props = &operation_schema["properties"];
+    for field in ["expected_hash", "expected_span", "expected_symbol"] {
+        assert!(operation_props.get(field).is_some(), "{operation_props}");
+    }
+
     let stderr = client.close();
     assert!(stderr.is_empty(), "MCP server wrote stderr: {stderr}");
 }
@@ -1030,5 +1062,169 @@ fn mcp_recovery_identifies_schema_index_and_symbol_failures() {
         recovery(&stale)["next_call"],
         json!({"name": "index", "arguments": {}})
     );
+    assert!(client.close().is_empty());
+}
+
+#[test]
+fn edit_preconditions_plans_and_typed_conflicts_are_structured() {
+    let dir = TestDir::new();
+    let original = "pub fn demo() {\n    let value = 1;\n}\n";
+    dir.write("src/lib.rs", original);
+    let latest = ripseek::hash::hash_bytes(original.as_bytes());
+    let mut client = McpClient::spawn_default(dir.path());
+    client.handshake();
+
+    let stale_hash = client.call_tool(
+        "edit",
+        json!({
+            "operations": [{
+                "file": "src/lib.rs",
+                "search": "let value = 1;",
+                "replace": "let value = 2;",
+                "expected_hash": "0".repeat(64)
+            }],
+            "no_hooks": true
+        }),
+    );
+    assert_tool_error(&stale_hash, "edit revision mismatch");
+    let structured = &stale_hash["structuredContent"];
+    assert_eq!(structured["type"], "edit_conflict", "{structured}");
+    let conflict = &structured["conflicts"][0];
+    assert_eq!(conflict["type"], "edit_conflict", "{conflict}");
+    assert_eq!(conflict["kind"], "revision_mismatch", "{conflict}");
+    assert_eq!(conflict["edit"], 1);
+    assert_eq!(conflict["file"], "src/lib.rs");
+    assert_eq!(conflict["latest_revision"], latest.as_str());
+    assert_eq!(conflict["expected_revision"], "0".repeat(64));
+    assert_eq!(conflict["affected_range"]["start_line"], 2);
+    assert_eq!(conflict["affected_range"]["end_line"], 2);
+    assert_eq!(
+        fs::read_to_string(dir.path().join("src/lib.rs")).unwrap(),
+        original
+    );
+
+    let wrong_span = client.call_tool(
+        "edit",
+        json!({
+            "operations": [{
+                "file": "src/lib.rs",
+                "search": "let value = 1;",
+                "replace": "let value = 2;",
+                "expected_span": [0, 3]
+            }],
+            "no_hooks": true
+        }),
+    );
+    assert_tool_error(&wrong_span, "edit span mismatch");
+    let conflict = &wrong_span["structuredContent"]["conflicts"][0];
+    assert_eq!(conflict["kind"], "span_mismatch", "{conflict}");
+    assert_eq!(conflict["expected_range"]["start_byte"], 0);
+    assert_eq!(conflict["expected_range"]["end_byte"], 3);
+    assert_eq!(conflict["affected_range"]["start_line"], 2);
+
+    let wrong_symbol = client.call_tool(
+        "edit",
+        json!({
+            "operations": [{
+                "file": "src/lib.rs",
+                "search": "let value = 1;",
+                "replace": "let value = 2;",
+                "expected_symbol": "other"
+            }],
+            "no_hooks": true
+        }),
+    );
+    assert_tool_error(&wrong_symbol, "edit symbol mismatch");
+    let conflict = &wrong_symbol["structuredContent"]["conflicts"][0];
+    assert_eq!(conflict["kind"], "symbol_mismatch", "{conflict}");
+    assert_eq!(conflict["expected_symbol"], "other");
+    assert_eq!(conflict["actual_symbol"], "demo");
+    assert_eq!(conflict["affected_range"]["start_line"], 2);
+
+    let dry = client.call_tool(
+        "edit",
+        json!({
+            "operations": [{
+                "file": "src/lib.rs",
+                "search": "let value = 1;",
+                "replace": "let value = 2;",
+                "expected_hash": &latest[..12],
+                "expected_symbol": "demo"
+            }],
+            "dry_run": true,
+            "no_hooks": true
+        }),
+    );
+    let dry_text = assert_tool_ok(&dry, "edit dry-run");
+    assert!(dry_text.contains("--- src/lib.rs"), "{dry_text}");
+    assert!(dry_text.contains("+    let value = 2;"), "{dry_text}");
+    let token = dry_text
+        .lines()
+        .find_map(|line| line.strip_prefix("plan: "))
+        .map(str::trim)
+        .filter(|line| line.starts_with("rsp1."))
+        .unwrap_or_else(|| panic!("missing plan token in {dry_text}"))
+        .to_string();
+    assert_eq!(
+        fs::read_to_string(dir.path().join("src/lib.rs")).unwrap(),
+        original
+    );
+    assert!(!dir.path().join(".ripseek/undo").exists());
+
+    let commit = client.call_tool(
+        "edit",
+        json!({"operations": [], "plan": token, "no_hooks": true}),
+    );
+    let commit_text = assert_tool_ok(&commit, "edit plan commit");
+    assert!(commit_text.contains("--- src/lib.rs"), "{commit_text}");
+    assert!(commit_text.contains("+    let value = 2;"), "{commit_text}");
+    assert!(commit_text.contains("checkpoint: "), "{commit_text}");
+    let updated = "pub fn demo() {\n    let value = 2;\n}\n";
+    assert_eq!(
+        fs::read_to_string(dir.path().join("src/lib.rs")).unwrap(),
+        updated
+    );
+
+    let next_dry = client.call_tool(
+        "edit",
+        json!({
+            "operations": [{
+                "file": "src/lib.rs",
+                "search": "let value = 2;",
+                "replace": "let value = 3;"
+            }],
+            "dry_run": true,
+            "no_hooks": true
+        }),
+    );
+    let next_dry_text = assert_tool_ok(&next_dry, "edit next dry-run");
+    let stale_token = next_dry_text
+        .lines()
+        .find_map(|line| line.strip_prefix("plan: "))
+        .map(str::trim)
+        .filter(|line| line.starts_with("rsp1."))
+        .unwrap_or_else(|| panic!("missing plan token in {next_dry_text}"))
+        .to_string();
+    let external = "pub fn demo() {\n    let value = 20;\n}\n";
+    dir.write("src/lib.rs", external);
+    let stale_plan = client.call_tool(
+        "edit",
+        json!({"operations": [], "plan": stale_token, "no_hooks": true}),
+    );
+    assert_tool_error(&stale_plan, "stale plan commit");
+    let structured = &stale_plan["structuredContent"];
+    let conflict = &structured["conflicts"][0];
+    assert_eq!(conflict["kind"], "stale_plan", "{conflict}");
+    assert_eq!(conflict["cause"], "revision", "{conflict}");
+    assert_eq!(conflict["plan"], true);
+    assert_eq!(
+        conflict["latest_revision"],
+        ripseek::hash::hash_bytes(external.as_bytes())
+    );
+    assert_eq!(
+        fs::read_to_string(dir.path().join("src/lib.rs")).unwrap(),
+        external
+    );
+
     assert!(client.close().is_empty());
 }

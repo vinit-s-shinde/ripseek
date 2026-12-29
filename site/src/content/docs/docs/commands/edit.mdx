@@ -1,15 +1,15 @@
 ---
 title: edit & undo
-description: Validated, atomic batch search-and-replace edits from JSON, `.ripseek/hooks.json` quality gates, automatic undo checkpoints, and `ripseek undo` restore/preview.
+description: Validated, atomic batch search-and-replace edits from JSON with revision/span/symbol preconditions, typed conflicts, reusable dry-run plans, `.ripseek/hooks.json` quality gates, automatic undo checkpoints, and `ripseek undo` restore/preview.
 ---
 
 import { Tabs, TabItem } from '@astrojs/starlight/components';
 
 # `ripseek edit` & `ripseek undo`
 
-`ripseek edit (--stdin | --patch-file <PATH>) [--no-hooks] [--rollback-on-hook-fail] [--timings]` applies a JSON batch of literal search-and-replace edits atomically. `ripseek undo [--list] [--id <BATCH_ID>] [--dry-run] [--force]` lists, previews, or restores automatic pre-edit checkpoints.
+`ripseek edit ((--stdin | --patch-file <PATH>) [--plan <TOKEN>] | --plan <TOKEN>) [--dry-run] [--no-hooks] [--rollback-on-hook-fail] [--timings]` applies a JSON batch of literal search-and-replace edits atomically, optionally guarded by revision/span/symbol preconditions or a reusable dry-run plan. `ripseek undo [--list] [--id <BATCH_ID>] [--dry-run] [--force]` lists, previews, or restores automatic pre-edit checkpoints.
 
-**`edit` purpose:** Make all-or-nothing, uniqueness-checked search/replace changes across multiple files with checkpoints, optional hooks, syntax warnings, advisory public-API caller warnings (when a fresh `.ripseek/index.bin` exists), and a compact unified diff.
+**`edit` purpose:** Make all-or-nothing, uniqueness-checked search/replace changes across multiple files with optional revision/span/symbol guards, reusable dry-run plans, typed conflicts, checkpoints, optional hooks, syntax warnings, advisory public-API caller warnings (when a fresh `.ripseek/index.bin` exists), and a compact unified diff.
 
 **`undo` purpose:** Restore files from an automatic pre-edit checkpoint, or inspect the saved checkpoints.
 
@@ -20,13 +20,15 @@ import { Tabs, TabItem } from '@astrojs/starlight/components';
 ### Syntax
 
 ```
-ripseek edit (--stdin | --patch-file <PATH>) [--no-hooks] [--rollback-on-hook-fail] [--timings]
+ripseek edit ((--stdin | --patch-file <PATH>) [--plan <TOKEN>] | --plan <TOKEN>) [--dry-run] [--no-hooks] [--rollback-on-hook-fail] [--timings]
 ```
 
 | Flag | Description |
 | --- | --- |
-| `--stdin` | Read the JSON edit array from standard input. Conflicts with `--patch-file`; one of the two is required. |
-| `--patch-file <PATH>` | Read the JSON edit array from a file. Conflicts with `--stdin`. |
+| `--stdin` | Read the JSON edit array from standard input. Conflicts with `--patch-file`; supply `--stdin`, `--patch-file`, or `--plan`. |
+| `--patch-file <PATH>` | Read the JSON edit array from a file. Supply `--stdin`, `--patch-file`, or `--plan`. |
+| `--dry-run` | Validate, diff, and emit a reusable `plan: rsp1...` token on stderr without running hooks, creating checkpoints, or writing files. |
+| `--plan <TOKEN>` | Revalidate and commit or re-preview a token previously printed by `--dry-run`. May be used alone or with the original `--stdin`/`--patch-file` payload (the payload must match the plan). |
 | `--no-hooks` | Skip loading and running `.ripseek/hooks.json` pre/post hooks for this batch. |
 | `--rollback-on-hook-fail` | Restore the pre-edit checkpoint automatically if a strict `post` hook fails. |
 | `--timings` | Emit one `type: "timings"` JSONL record to stderr with public-API index reuse state, stages, and counters (stdout diff unchanged). |
@@ -40,6 +42,12 @@ ripseek edit (--stdin | --patch-file <PATH>) [--no-hooks] [--rollback-on-hook-fa
 ```powershell
 # Apply a saved batch of edits
 ripseek edit --patch-file edits.json
+
+# Preview without writing and print a reusable plan token on stderr
+ripseek edit --patch-file edits.json --dry-run
+
+# Commit a previously previewed plan (revalidated before any write)
+ripseek edit --plan rsp1.<payload>.<checksum>
 
 # Pipe an edit payload from a tool
 '[{"file":"src/main.rs","search":"old()","replace":"new()"}]' | ripseek edit --stdin
@@ -57,6 +65,12 @@ ripseek edit --patch-file edits.json --rollback-on-hook-fail
 ```bash
 # Apply a saved batch of edits
 ripseek edit --patch-file edits.json
+
+# Preview without writing and print a reusable plan token on stderr
+ripseek edit --patch-file edits.json --dry-run
+
+# Commit a previously previewed plan (revalidated before any write)
+ripseek edit --plan rsp1.<payload>.<checksum>
 
 # Pipe an edit payload from a tool
 printf '%s' '[{"file":"src/main.rs","search":"old()","replace":"new()"}]' | ripseek edit --stdin
@@ -89,8 +103,76 @@ The payload must be a JSON **array** of objects. An empty array is a successful 
 | `file` | string | Required. Path to a readable UTF-8 text file (or symlink target). Missing/unreadable file aborts the whole batch. |
 | `search` | string | Required, non-empty. Treated as a literal, not a regex. Must resolve to exactly one match after earlier edits in the batch. |
 | `replace` | string | Required; may be empty to delete text. |
+| `expected_hash` | string (optional) | Expected full-file revision: SHA-256 with 64 hex characters or a unique 12-64 hex prefix, optionally prefixed with `@` or `sha256:`. Mismatch returns a `revision_mismatch` conflict. |
+| `expected_span` | object/array (optional) | Expected 0-based half-open byte span of the resolved match in the original file: `{"start":N,"end":N}`, `{"start_byte":N,"end_byte":N}`, or `[N,N]`. Mismatch returns a `span_mismatch` conflict. |
+| `expected_symbol` | string (optional) | Expected exact enclosing declaration name for the resolved match (non-empty). Mismatch returns a `symbol_mismatch` conflict. |
 
-Unknown extra fields are ignored. Malformed JSON, a non-array root, non-object items, missing fields, non-string fields, and empty `search` all fail with exit `2` before any writes.
+Unknown extra fields are ignored. Null guard fields are treated as omitted. Malformed JSON, a non-array root, non-object items, missing fields, non-string fields, invalid guard values, and empty `search` all fail with exit `2` before any writes.
+
+Guarded example:
+
+```json
+[
+  {
+    "file": "src/lib.rs",
+    "search": "let value = 1;",
+    "replace": "let value = 2;",
+    "expected_hash": "@<12-or-more-hex-prefix>",
+    "expected_span": { "start": 24, "end": 37 },
+    "expected_symbol": "demo"
+  }
+]
+```
+
+## Revision preconditions, typed conflicts, and dry-run plans
+
+Any operation may carry optional preconditions. They are checked against the original file before the replacement is applied; failed guards abort the entire batch with no files modified.
+
+- `expected_hash` verifies the original file's SHA-256 revision (case-insensitive; full 64 hex or 12-64 hex prefix).
+- `expected_span` verifies the resolved match's 0-based half-open byte span in the original file, after accounting for earlier operations in the same file.
+- `expected_symbol` verifies the exact name of the innermost enclosing non-import tree-sitter declaration for the resolved match (supported code files only).
+
+Conflicts are returned as typed records. Over MCP they are exposed as `structuredContent`:
+
+```json
+{
+  "type": "edit_conflict",
+  "conflicts": [
+    {
+      "type": "edit_conflict",
+      "kind": "revision_mismatch",
+      "edit": 1,
+      "file": "src/lib.rs",
+      "message": "conflict: edit #1 in src/lib.rs: expected revision ...",
+      "expected_revision": "...",
+      "latest_revision": "<full 64-hex sha256 of latest file>",
+      "expected_range": { "start_byte": 0, "end_byte": 3, "start_line": 1, "end_line": 1 },
+      "affected_range": { "start_byte": 24, "end_byte": 37, "start_line": 2, "end_line": 2 }
+    }
+  ]
+}
+```
+
+| Conflict field | Description |
+| --- | --- |
+| `type` | Always `edit_conflict`. |
+| `kind` | One of `revision_mismatch`, `span_mismatch`, `symbol_mismatch`, `stale_plan`, `plan_mismatch`, `ambiguous_match`, or `not_found`. |
+| `cause` | Optional finer cause such as `revision`, `span`, `payload`, `path`, or `operations` for plan failures. |
+| `edit` / `file` | 1-based operation number and display path. |
+| `message` | Human-readable conflict text; CLI stderr keeps legacy substrings such as `2 times`, `line(s) ...`, `0 matches`, `not found`, and `whitespace-normalized`. |
+| `expected_revision` | Optional expected hash from the guard or plan. |
+| `latest_revision` | Full SHA-256 of the latest file revision so an agent can refresh and retry. |
+| `expected_range` / `affected_range` | Optional 0-based byte and 1-based inclusive line ranges for the expected and current/affected locations. |
+| `expected_symbol` / `actual_symbol` | Optional symbol names for `symbol_mismatch`. |
+| `plan` | `true` when the conflict came from a plan token. |
+
+### Dry-run plans
+
+- `--dry-run` validates the batch in memory, prints the unified diff to stdout, and prints `plan: rsp1.<hex-payload>.<sha256-checksum>` to stderr (appended to the MCP tool text). It skips hooks, checkpoints, and file writes.
+- A plan token is a stateless, checksummed encoding of the ordered operations, original display path, canonical path key, `search`, `replace`, full original `expected_hash`, and resolved original-byte `span`.
+- Commit a plan with `--plan <TOKEN>` alone, or together with `--stdin`/`--patch-file` (the payload must match the plan's paths, searches, and replacements; use `operations: []` for a standalone plan commit over MCP).
+- Before hooks, checkpoints, or writes, commit revalidates the payload match, the original file revision hash, and each operation's resolved span. A formatter/developer change that alters the file revision or span returns a `stale_plan` conflict with the latest revision and affected range, and no files are modified.
+- A successful plan commit produces the same diff as the dry-run that created it. `--dry-run` with `--plan` revalidates and re-previews the plan. Over MCP, plan operations are confined to the workspace root.
 
 ## Validation, whitespace fallback, and atomic commit
 
@@ -98,7 +180,7 @@ Unknown extra fields are ignored. Malformed JSON, a non-array root, non-object i
 2. Exact matches include overlapping occurrences (for example `aa` in `aaa` matches twice). Exactly one match is replaced. Multiple exact matches create a conflict listing the count and matching line numbers.
 3. If there are zero exact matches, a whitespace-normalized fallback is built: literal chunks are escaped and each whitespace run becomes `\s+` (so it can span line breaks). Exactly one fallback match is replaced; zero matches report `search not found (0 matches)`; multiple fallback matches report the count and line numbers.
 4. All errors and conflicts across the whole batch are collected. If any exist, `edit` prints `edit aborted (N problem(s)); no files were modified:` plus one line per problem and exits `2`. No target file is modified.
-5. Changed files with supported code extensions are reparsed with tree-sitter; newly introduced `ERROR` node lines print `warning: <file>: edit introduced syntax error(s) at line(s) ...` on stderr. Warnings do not block the write, and pre-existing syntax errors are ignored.
+5. Changed files with supported code extensions are reparsed with tree-sitter; original and updated `ERROR` byte/line spans are compared after mapping original diagnostics forward through the sequential edits. Pre-existing errors that only move to new lines are ignored, diagnostics touched by an edited span are not carried forward, and only newly introduced `ERROR` spans print `warning: <file>: edit introduced syntax error(s) at line(s) ...` on stderr. Warnings do not block the write.
 6. Changed files are staged to unique same-directory hidden temp files (`.name.ripseek-<pid>-<nonce>.tmp`), written with `flush` and `sync_all`, given the original permissions, then atomically renamed into place. Unchanged files are skipped.
 7. A compact unified diff is printed to stdout for each changed file.
 
@@ -123,11 +205,16 @@ Unknown extra fields are ignored. Malformed JSON, a non-array root, non-object i
 ```
 validate
   │
-  ├─ parse JSON payload (array of {file, search, replace})
+  ├─ parse JSON payload and/or decode --plan token
+  ├─ reject mismatched payload vs plan (when both supplied); confine plan paths
   ├─ group by canonical file path, apply edits in input order (in-memory)
+  ├─ guard order: expected_hash → match/span → expected_span → expected_symbol
+  ├─ plan guards: original revision hash → resolved span
   └─ uniqueness check: exact match, else whitespace-normalized fallback
       │
-      └─ any conflict or zero/multiple matches → abort, exit 2, nothing written
+      └─ any conflict or zero/multiple matches → abort, exit 2, typed conflicts, nothing written
+  │
+  ├─ --dry-run → skip hooks/checkpoint/writes; stdout diff + stderr plan token → done
   │
   ▼
 pre-hook (.ripseek/hooks.json "pre" hooks)
@@ -184,7 +271,7 @@ Schema:
 | `max_output_chars` | number | Hook output compression cap, `1..=1,000,000` (default `2000`). |
 | `pre` / `post` | array | Hook objects: `{ "name"?: string, "command": string \| string[], "strict"?: true }`. |
 
-- Pre hooks run after validation succeeds and before checkpoints/writes; a strict pre-hook failure aborts with exit `2` and modifies nothing.
+- Pre hooks run after validation and plan revalidation succeed and before checkpoints/writes; a strict pre-hook failure aborts with exit `2` and modifies nothing. `--dry-run` never runs pre or post hooks.
 - Post hooks run after writes and receive `RIPSEEK_BATCH_ID` alongside `RIPSEEK_HOOK_PHASE`, `RIPSEEK_FILES`, and `RIPSEEK_ROOT`; if a strict post hook fails, `edit` prints the diff and keeps the checkpoint unless rollback is enabled (which restores/removes the checkpoint and suppresses the diff).
 - Hook diagnostics go to stderr using the `err` compression pipeline (`max_output_chars` default `2000`).
 - Hooks are skipped with `--no-hooks`.
@@ -206,22 +293,23 @@ Validates manifest version `2` (legacy version `1` manifests remain readable), j
 
 ## Warnings, error cases & exit codes
 
-- Exit `0`: empty/no-op batch or applied edits.
-- Exit `2`: CLI parse/validation error, malformed JSON or schema error, missing/unreadable file, `search` conflict or `0`/multiple matches, strict hook failure, undo tamper/schema error, or undo live-content conflict. Failed `edit` batches leave all target files untouched (or rolled back if `--rollback-on-hook-fail` restored a strict post-hook failure); undo conflicts preserve intervening edits and keep the checkpoint unless `--force` is used.
-- Newly introduced tree-sitter syntax errors print as non-blocking stderr warnings; they do not block the write — run your compiler and tests.
+- Exit `0`: empty/no-op batch, successful dry-run, or applied edits.
+- Exit `2`: CLI parse/validation error, malformed JSON or schema error, missing/unreadable file, invalid plan token/checksum/version, precondition conflict (`revision_mismatch`, `span_mismatch`, `symbol_mismatch`), stale or mismatched plan (`stale_plan`, `plan_mismatch`), `search` conflict or `0`/multiple matches, strict hook failure, undo tamper/schema error, or undo live-content conflict. Failed `edit` batches leave all target files untouched (or rolled back if `--rollback-on-hook-fail` restored a strict post-hook failure); undo conflicts preserve intervening edits and keep the checkpoint unless `--force` is used.
+- Revision, span, symbol, plan, match, and not-found conflicts return typed conflict records with the latest revision and affected range; over MCP they are attached as `structuredContent`.
+- Newly introduced tree-sitter syntax errors print as non-blocking stderr warnings; moved pre-existing errors are ignored. They do not block the write — run your compiler and tests.
 - Matched scoped facts from `.ripseek/facts.json` print to stderr as `fact [<glob>] <fact>`.
 
 ## When to use this vs...
 
 | Task | Use | Why |
 | --- | --- | --- |
-| All-or-nothing multi-file literal replacements | `edit` | Unique-match validation, atomic rename, undo checkpoint. |
+| All-or-nothing multi-file literal replacements | `edit` | Unique-match validation, revision/span/symbol guards, reusable dry-run plans, atomic rename, undo checkpoint. |
 | Revert the last edit batch | `undo` | Restore `.ripseek/undo/<batch-id>/` snapshots. |
 | Type-aware refactoring (rename, extract) | your IDE / LSP | `edit` is literal and uniqueness-enforced, not semantic. |
 | Find text to change first | `search` / `sym` | Locate exact text; see <a href="/docs/commands/search/">search</a> and <a href="/docs/commands/map/">map & sym</a>. |
 
 
-`edit` and `undo` are exposed over MCP as the `edit` and `undo` tools (`undo` accepts `list`, `id`, `dry_run`, and `force`). `.ripseek/hooks.json` is configured on disk; `setup`, `err`, `test`, `lang`, and `update` are CLI-only.
+`edit` and `undo` are exposed over MCP as the `edit` and `undo` tools (`edit` accepts `operations`, `no_hooks`, `rollback_on_hook_fail`, `dry_run`, and `plan`; each operation accepts `expected_hash`, `expected_span`, and `expected_symbol`; use `operations: []` for a standalone `plan` commit. `undo` accepts `list`, `id`, `dry_run`, and `force`). `.ripseek/hooks.json` is configured on disk; `setup`, `err`, `test`, `lang`, and `update` are CLI-only.
 
 ## Related pages
 

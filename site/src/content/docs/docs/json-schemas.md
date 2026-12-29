@@ -264,7 +264,7 @@ Counters reflect work actually performed. Early exits (`-l`, `--files-without-ma
 
 ## Edit input and output (`ripseek edit`)
 
-`edit` accepts JSON input from exactly one of `--stdin` or `--patch-file <PATH>`; it has no `--json` output flag.
+`edit` accepts JSON input from `--stdin` or `--patch-file <PATH>`, or a reusable plan token from `--plan <TOKEN>` (optionally together with the payload); it has no `--json` output flag. `--dry-run` validates, prints the diff, and emits a plan token on stderr without writing files, running hooks, or creating checkpoints.
 
 ### Input schema
 
@@ -275,18 +275,58 @@ The payload must be a JSON **array** of objects:
 | `file` | string | Required. Path to a readable UTF-8 text file (or symlink target). Missing/unreadable files abort the whole batch. |
 | `search` | string | Required and non-empty. Treated as a literal, not a regex. Must match **exactly once** per file after earlier edits in the batch are applied. |
 | `replace` | string | Required; may be empty to delete text. |
+| `expected_hash` | string (optional) | Expected full-file revision: SHA-256 with 64 hex characters or a unique 12-64 hex prefix, optionally prefixed with `@` or `sha256:`. Mismatch is a `revision_mismatch` conflict. |
+| `expected_span` | object/array (optional) | Expected 0-based half-open byte span of the resolved match in the original file: `{"start":N,"end":N}`, `{"start_byte":N,"end_byte":N}`, or `[N,N]`. Mismatch is a `span_mismatch` conflict. |
+| `expected_symbol` | string (optional) | Expected exact enclosing non-import declaration name for the resolved match (non-empty). Mismatch is a `symbol_mismatch` conflict. |
 
 ```json
 [
   { "file": "src/main.rs", "search": "old_call()", "replace": "new_call()" },
-  { "file": "src/lib.rs", "search": "Session::new()", "replace": "Session::with_config(cfg)" }
+  {
+    "file": "src/lib.rs",
+    "search": "let value = 1;",
+    "replace": "let value = 2;",
+    "expected_hash": "@<12-or-more-hex-prefix>",
+    "expected_span": { "start": 24, "end": 37 },
+    "expected_symbol": "demo"
+  }
 ]
 ```
 
-- Unknown extra fields are ignored. An empty array is a successful no-op (exit `0`, no output, no file access).
-- Malformed JSON, a non-array root, non-object items, missing fields, non-string fields, and empty `search` fail with exit `2` before any write.
+- Unknown extra fields are ignored and null guard fields are treated as omitted. An empty array is a successful no-op (exit `0`, no output, no file access).
+- Malformed JSON, a non-array root, non-object items, missing fields, non-string fields, invalid guard values, and empty `search` fail with exit `2` before any write.
 - If no exact match exists, a whitespace-normalized fallback (literal chunks with whitespace runs replaced by `\s+`) is attempted once. It must also match exactly once.
+- Guards are checked against the original file before the replacement is applied: `expected_hash` → resolved match/span → `expected_span` → `expected_symbol`.
 - All validation errors and conflicts across the batch are collected; on failure, stdout is empty, stderr prints `edit aborted (N problem(s)); no files were modified:` plus each problem, and exit code is `2`.
+
+### Conflicts and plan tokens
+
+Precondition, plan, match, and lookup conflicts are typed records. Over MCP they are attached as `structuredContent`:
+
+```json
+{
+  "type": "edit_conflict",
+  "conflicts": [
+    {
+      "type": "edit_conflict",
+      "kind": "stale_plan",
+      "cause": "revision",
+      "edit": 1,
+      "file": "src/lib.rs",
+      "message": "conflict: ...",
+      "expected_revision": "<planned full sha256>",
+      "latest_revision": "<current full sha256>",
+      "expected_range": { "start_byte": 0, "end_byte": 3, "start_line": 1, "end_line": 1 },
+      "affected_range": { "start_byte": 24, "end_byte": 37, "start_line": 2, "end_line": 2 },
+      "plan": true
+    }
+  ]
+}
+```
+
+Each conflict record has `type: "edit_conflict"`, `kind` (`revision_mismatch`, `span_mismatch`, `symbol_mismatch`, `stale_plan`, `plan_mismatch`, `ambiguous_match`, or `not_found`), `edit` (1-based), `file`, and `message`, plus optional `cause`, `expected_revision`, `latest_revision` (full current SHA-256), `expected_range`, `affected_range`, `expected_symbol`, `actual_symbol`, and `plan` (`true` for plan failures). Ranges use `start_byte`/`end_byte` (0-based byte offsets) and `start_line`/`end_line` (1-based inclusive).
+
+A dry-run plan token has the form `rsp1.<hex-encoded JSON plan>.<sha256-checksum>`. The plan stores the ordered operations (`file`, canonical `path_key`, `search`, `replace`, full original `expected_hash`, and resolved original-byte `span`). Committing with `--plan <TOKEN>` revalidates payload match (when payload is also supplied), original revision hashes, and resolved spans before hooks, checkpoints, or writes; stale plans fail before any write. Over MCP, standalone plan commits pass `operations: []` with `plan`, and plan operations are confined to the workspace root.
 
 ### Output
 
@@ -304,7 +344,8 @@ On success, changed files print a compact unified diff to stdout; unchanged file
 - `---`/`+++` use the file path spelling from the first edit for each canonical file.
 - One hunk covers the changed middle between the common line prefix and suffix. The header uses `@@ -oldStart,oldLen +newStart,newLen @@` (1-based when that side is non-empty).
 - Lines start with ` ` (context), `-` (removed), or `+` (added). Very large changed middles (more than 250,000 LCS cells) switch to a linear all-removals-then-all-additions rendering.
-- Newly introduced tree-sitter syntax errors for supported files print `warning: <file>: edit introduced syntax error(s) at line(s) ...` to stderr; they do not block the write. Warnings are advisory — run your compiler and tests.
+- Changed files are reparsed with tree-sitter and original `ERROR` byte/line spans are mapped forward through the sequential edits; diagnostics touched by an edited span are dropped, moved pre-existing errors are ignored, and only newly introduced `ERROR` spans print `warning: <file>: edit introduced syntax error(s) at line(s) ...` to stderr. They do not block the write. Warnings are advisory — run your compiler and tests.
+- On `--dry-run`, successful validation prints the same diff to stdout and `plan: rsp1.<payload>.<checksum>` to stderr (over MCP, appended to the tool text), with no hooks, checkpoint, or file writes.
 - Matched scoped facts from `.ripseek/facts.json` print to stderr as `fact [<glob>] <fact>`. Hook status and compressed hook output print to stderr as `hook[phase:name] PASS|FAIL (exit=n, strict=bool)`.
 
 ## Workspace state & config files (`.ripseek/`)
@@ -342,8 +383,8 @@ Recoverable MCP tool failures return a normal tool result with `isError: true`. 
 
 | Code | Meaning |
 | --- | --- |
-| `0` | Command succeeded (`search` including zero matches and `--explain-no-match` zero-result records; `map` including a non-empty directory root at `--max-lines 0`; `read` with optional warnings; empty/no-op or applied `edit`; `sym` including zero matches and fresh-index miss suggestions; `diff`/`blame`; `index` build/stats/`--check` fresh/`--loc`/LOC snapshot fallback; `impact` including `--changed`; `pack` including zero-index fallback and too-small budget; `test --dry-run` or no linked targets; `lang`; `update` including `--check`; `undo`; `memory`; `report`; `setup`; `err` wrapping `0`). |
-| `2` | CLI parsing/validation error, invalid regex/glob/type/size/threads, `--explain-no-match` without `--json`/`--agent` or combined with `--loc`, invalid `--loc-cached`/`--loc-refresh` combinations, missing/corrupt index where required (`index --stats`/`--check`, `impact`, `test`; `pack` falls back to disk), missing root, unknown/ambiguous symbol, empty/invalid query or token budget, `read` target or malformed session error, `edit` conflict or strict hook failure, `diff`/`blame` missing `git`/non-repo, `undo`/`memory` tamper or schema error, `lang`/`update` verification or network failure, `test` selection or spawn failure, `serve` startup failure, or `err` spawn failure. |
+| `0` | Command succeeded (`search` including zero matches and `--explain-no-match` zero-result records; `map` including a non-empty directory root at `--max-lines 0`; `read` with optional warnings; empty/no-op, successful dry-run, or applied `edit`; `sym` including zero matches and fresh-index miss suggestions; `diff`/`blame`; `index` build/stats/`--check` fresh/`--loc`/LOC snapshot fallback; `impact` including `--changed`; `pack` including zero-index fallback and too-small budget; `test --dry-run` or no linked targets; `lang`; `update` including `--check`; `undo`; `memory`; `report`; `setup`; `err` wrapping `0`). |
+| `2` | CLI parsing/validation error, invalid regex/glob/type/size/threads, `--explain-no-match` without `--json`/`--agent` or combined with `--loc`, invalid `--loc-cached`/`--loc-refresh` combinations, missing/corrupt index where required (`index --stats`/`--check`, `impact`, `test`; `pack` falls back to disk), missing root, unknown/ambiguous symbol, empty/invalid query or token budget, `read` target or malformed session error, `edit` precondition/plan conflict, invalid plan token, search conflict, or strict hook failure, `diff`/`blame` missing `git`/non-repo, `undo`/`memory` tamper or schema error, `lang`/`update` verification or network failure, `test` selection or spawn failure, `serve` startup failure, or `err` spawn failure. |
 | Child code | `err` returns the wrapped command's exit code as reported by the OS (Windows: full process exit code; Unix: signal termination maps to `128 + signal`); `test` without `--dry-run` returns the first failing selected test command's exit code. |
 
 Unlike `grep`, zero matches does **not** exit `1`. Scripts and agents should parse stdout (or JSONL) and reserve exit `2` for “the command could not complete as requested.”
@@ -410,4 +451,4 @@ for line in result.stdout.splitlines():
         print(f"{record['path']}:{record['line']}: {record['text']}")
 ```
 
-For pipe edits, serialize a list of dictionaries with keys `file`, `search`, and `replace` to `subprocess.run(["ripseek", "edit", "--stdin"], input=json.dumps(edits), text=True)` and inspect the returned exit code and diff. For agents that call `ripseek` as a tool, the same schemas are documented in [AI Agent Integration](/docs/ai-agents/); see [CLI Reference](/docs/cli-reference/) for the full flag tables.
+For pipe edits, serialize a list of dictionaries with keys `file`, `search`, and `replace` (plus optional `expected_hash`, `expected_span`, and `expected_symbol` guards) to `subprocess.run(["ripseek", "edit", "--stdin"], input=json.dumps(edits), text=True)` and inspect the returned exit code and diff. For agents that call `ripseek` as a tool, the same schemas are documented in [AI Agent Integration](/docs/ai-agents/); see [CLI Reference](/docs/cli-reference/) for the full flag tables.

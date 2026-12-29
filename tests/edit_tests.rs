@@ -321,3 +321,218 @@ fn edit_rejects_malformed_schema_and_non_utf8_files_without_partial_writes() {
         b"valid text\n\xFF\xFE\n"
     );
 }
+
+fn plan_token(stderr_text: &str) -> String {
+    stderr_text
+        .lines()
+        .find_map(|line| line.strip_prefix("plan: "))
+        .map(|line| line.trim().to_string())
+        .filter(|line| line.starts_with("rsp1."))
+        .unwrap_or_else(|| panic!("missing plan token in stderr: {stderr_text}"))
+}
+
+#[test]
+fn edit_revision_span_and_symbol_preconditions_guard_matches() {
+    let dir = TestDir::new();
+    let original =
+        "pub fn alpha() {\n    let value = 1;\n}\n\npub fn beta() {\n    let value = 2;\n}\n";
+    dir.write("src/lib.rs", original);
+    let hash = ripseek::hash::hash_bytes(original.as_bytes());
+
+    let stale = serde_json::json!([
+        {
+            "file": "src/lib.rs",
+            "search": "let value = 1;",
+            "replace": "let value = 10;",
+            "expected_hash": "0".repeat(64),
+        }
+    ]);
+    dir.write("stale.json", serde_json::to_string(&stale).unwrap());
+    let failed = ripseek(dir.path(), &["edit", "--patch-file", "stale.json"]);
+    assert_eq!(failed.status.code(), Some(2));
+    assert!(stdout(&failed).is_empty(), "{}", stdout(&failed));
+    let err = stderr(&failed);
+    assert!(err.contains("expected revision"), "{err}");
+    assert!(err.contains(&hash), "{err}");
+    assert_eq!(
+        fs::read_to_string(dir.path().join("src/lib.rs")).unwrap(),
+        original
+    );
+
+    let start = original.find("let value = 2;").unwrap();
+    let end = start + "let value = 2;".len();
+    let valid = serde_json::json!([
+        {
+            "file": "src/lib.rs",
+            "search": "let value = 2;",
+            "replace": "let value = 3;",
+            "expected_hash": format!("@{}", &hash[..12]),
+            "expected_span": {"start": start, "end": end},
+            "expected_symbol": "beta",
+        }
+    ]);
+    dir.write("valid.json", serde_json::to_string(&valid).unwrap());
+    let applied = ripseek(dir.path(), &["edit", "--patch-file", "valid.json"]);
+    assert!(applied.status.success(), "{}", stderr(&applied));
+    assert!(stdout(&applied).contains("+    let value = 3;"));
+    assert_eq!(
+        fs::read_to_string(dir.path().join("src/lib.rs")).unwrap(),
+        original.replace("let value = 2;", "let value = 3;")
+    );
+
+    let symbol_start = original.find("let value = 1;").unwrap();
+    let symbol_end = symbol_start + "let value = 1;".len();
+    let wrong_symbol = serde_json::json!([
+        {
+            "file": "src/lib.rs",
+            "search": "let value = 1;",
+            "replace": "let value = 4;",
+            "expected_span": [symbol_start, symbol_end],
+            "expected_symbol": "beta",
+        }
+    ]);
+    dir.write("symbol.json", serde_json::to_string(&wrong_symbol).unwrap());
+    let before = fs::read_to_string(dir.path().join("src/lib.rs")).unwrap();
+    let rejected = ripseek(dir.path(), &["edit", "--patch-file", "symbol.json"]);
+    assert_eq!(rejected.status.code(), Some(2));
+    let err = stderr(&rejected);
+    assert!(err.contains("expected enclosing symbol 'beta'"), "{err}");
+    assert!(err.contains("'alpha'"), "{err}");
+    assert_eq!(
+        fs::read_to_string(dir.path().join("src/lib.rs")).unwrap(),
+        before
+    );
+
+    let wrong_span = serde_json::json!([
+        {
+            "file": "src/lib.rs",
+            "search": "let value = 1;",
+            "replace": "let value = 5;",
+            "expected_span": {"start_byte": 0, "end_byte": 3},
+        }
+    ]);
+    dir.write("span.json", serde_json::to_string(&wrong_span).unwrap());
+    let rejected = ripseek(dir.path(), &["edit", "--patch-file", "span.json"]);
+    assert_eq!(rejected.status.code(), Some(2));
+    let err = stderr(&rejected);
+    assert!(err.contains("expected span 0..3"), "{err}");
+    assert!(
+        err.contains(&format!("{symbol_start}..{symbol_end}")),
+        "{err}"
+    );
+    assert_eq!(
+        fs::read_to_string(dir.path().join("src/lib.rs")).unwrap(),
+        before
+    );
+}
+
+#[test]
+fn edit_dry_run_plan_commit_agrees_and_stale_plan_fails_before_writes() {
+    let dir = TestDir::new();
+    let original = "fn demo() {\n    let value = 1;\n}\n";
+    dir.write("src/demo.rs", original);
+    let patch = serde_json::to_string(&serde_json::json!([
+        {"file": "src/demo.rs", "search": "let value = 1;", "replace": "let value = 2;"}
+    ]))
+    .unwrap();
+
+    let dry = ripseek_with_stdin(dir.path(), &["edit", "--stdin", "--dry-run"], &patch);
+    assert!(dry.status.success(), "{}", stderr(&dry));
+    let dry_diff = stdout(&dry);
+    assert!(dry_diff.contains("-    let value = 1;"), "{dry_diff}");
+    assert!(dry_diff.contains("+    let value = 2;"), "{dry_diff}");
+    let token = plan_token(&stderr(&dry));
+    assert_eq!(
+        fs::read_to_string(dir.path().join("src/demo.rs")).unwrap(),
+        original
+    );
+    assert!(!dir.path().join(".ripseek/undo").exists());
+
+    let commit = ripseek(dir.path(), &["edit", "--plan", &token]);
+    assert!(commit.status.success(), "{}", stderr(&commit));
+    assert_eq!(stdout(&commit), dry_diff);
+    assert!(dir.path().join(".ripseek/undo").exists());
+    assert_eq!(
+        fs::read_to_string(dir.path().join("src/demo.rs")).unwrap(),
+        "fn demo() {\n    let value = 2;\n}\n"
+    );
+
+    let next_patch = serde_json::to_string(&serde_json::json!([
+        {"file": "src/demo.rs", "search": "let value = 2;", "replace": "let value = 3;"}
+    ]))
+    .unwrap();
+    let next_dry = ripseek_with_stdin(dir.path(), &["edit", "--stdin", "--dry-run"], &next_patch);
+    assert!(next_dry.status.success(), "{}", stderr(&next_dry));
+    let stale_token = plan_token(&stderr(&next_dry));
+    let external = "fn demo() {\n    let value = 20;\n}\n";
+    dir.write("src/demo.rs", external);
+
+    let stale = ripseek(dir.path(), &["edit", "--plan", &stale_token]);
+    assert_eq!(stale.status.code(), Some(2));
+    assert!(stdout(&stale).is_empty(), "{}", stdout(&stale));
+    let err = stderr(&stale);
+    assert!(err.contains("stale"), "{err}");
+    assert!(err.contains("no files were modified"), "{err}");
+    assert_eq!(
+        fs::read_to_string(dir.path().join("src/demo.rs")).unwrap(),
+        external
+    );
+
+    let wrong_payload = serde_json::to_string(&serde_json::json!([
+        {"file": "src/demo.rs", "search": "let value = 2;", "replace": "let value = 9;"}
+    ]))
+    .unwrap();
+    let mismatch = ripseek_with_stdin(
+        dir.path(),
+        &["edit", "--stdin", "--plan", &stale_token],
+        &wrong_payload,
+    );
+    assert_eq!(mismatch.status.code(), Some(2));
+    assert!(stdout(&mismatch).is_empty(), "{}", stdout(&mismatch));
+    assert!(
+        stderr(&mismatch).contains("payload does not match the edit plan"),
+        "{}",
+        stderr(&mismatch)
+    );
+    assert_eq!(
+        fs::read_to_string(dir.path().join("src/demo.rs")).unwrap(),
+        external
+    );
+}
+
+#[test]
+fn edit_tracks_moved_preexisting_syntax_errors_and_new_ones() {
+    let dir = TestDir::new();
+    let original = "fn bad() {\n    let broken = ;\n}\n\nfn good() {\n    let keep = 1;\n}\n";
+    dir.write("source.rs", original);
+    let patch = serde_json::to_string(&serde_json::json!([
+        {"file": "source.rs", "search": "fn bad() {\n", "replace": "fn bad() {\n    let added = 1;\n"},
+        {"file": "source.rs", "search": "let keep = 1;", "replace": "let keep = ;"}
+    ]))
+    .unwrap();
+    let output = ripseek_with_stdin(dir.path(), &["edit", "--stdin"], &patch);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let err = stderr(&output);
+    assert!(err.contains("warning"), "{err}");
+    assert!(err.contains("introduced syntax error"), "{err}");
+    assert!(err.contains("line(s) 7"), "{err}");
+    assert!(!err.contains("line(s) 3"), "{err}");
+    assert_eq!(
+        fs::read_to_string(dir.path().join("source.rs")).unwrap(),
+        "fn bad() {\n    let added = 1;\n    let broken = ;\n}\n\nfn good() {\n    let keep = ;\n}\n"
+    );
+
+    let moved_only = "fn bad() {\n    let broken = ;\n}\n";
+    dir.write("moved.rs", moved_only);
+    let move_patch = serde_json::to_string(&serde_json::json!([
+        {"file": "moved.rs", "search": "fn bad() {\n", "replace": "fn bad() {\n    let added = 1;\n"}
+    ]))
+    .unwrap();
+    let moved = ripseek_with_stdin(dir.path(), &["edit", "--stdin"], &move_patch);
+    assert!(moved.status.success(), "{}", stderr(&moved));
+    assert!(
+        !stderr(&moved).contains("warning"),
+        "moved pre-existing error should not warn: {}",
+        stderr(&moved)
+    );
+}
