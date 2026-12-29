@@ -315,7 +315,7 @@ On success, changed files print a compact unified diff to stdout; unchanged file
 - **`.ripseek/hooks.json`:** `{ "rollback_on_fail": false, "max_output_chars": 2000, "pre": [...], "post": [...] }` where each hook object is `{ "name"?: string, "command": string | string[], "strict"?: true }`. `max_output_chars` allows `1..=1,000,000`.
 - **`.ripseek/facts.json`:** `{ "version": 1, "facts": [{ "glob": string, "fact": string }] }`.
 - **`.ripseek/sessions/<ID>.json`:** Pretty JSON `{ "version": 1, "session": "<ID>", "files": { "<key>": { "hash": "<sha256>", "full": bool, "ranges": [[start, end]] } } }`. Explicit sessions are updated under a per-session lock; unchanged saves are skipped and malformed files exit `2`. Implicit MCP `delta: true` reads keep this state in memory per connection instead.
-- **`.ripseek/undo/<batch-id>/`:** Stores `manifest.json` (version `1`, batch timestamp, file records with original relative paths, permissions, sizes, and SHA-256 digests) alongside `files/NNNN.snapshot`.
+- **`.ripseek/undo/<batch-id>/`:** Stores `manifest.json` (version `2`, batch timestamp, status, and file records with relative paths, permissions, sizes, before/`after_hash` SHA-256 digests, snapshot paths, and per-file outcomes; legacy version `1` remains readable), append-only `journal.ndjson` events (`status` plus `outcomes`), and `files/NNNN.snapshot` / `files/NNNN.after` byte copies. Commit failures record per-file outcomes and roll back replaced files; restore only rewrites files matching the expected after-edit revision and keeps conflicting checkpoints unless `--force` is used.
 
 ## MCP recovery metadata
 

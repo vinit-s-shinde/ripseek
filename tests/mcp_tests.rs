@@ -391,8 +391,18 @@ fn tool_calls_return_output_and_tool_level_errors() {
         edited_contents
     );
 
-    let restored = client.call_tool("undo", json!({}));
-    let text = assert_tool_ok(&restored, "undo restore");
+    fs::write(dir.path().join("src/lib.rs"), "intervening edit\n").unwrap();
+    let conflicted = client.call_tool("undo", json!({}));
+    let text = assert_tool_error(&conflicted, "undo conflict");
+    assert!(text.contains("conflict"), "{text}");
+    assert!(text.contains("checkpoint kept"), "{text}");
+    assert_eq!(
+        fs::read_to_string(dir.path().join("src/lib.rs")).unwrap(),
+        "intervening edit\n"
+    );
+
+    let restored = client.call_tool("undo", json!({"force": true}));
+    let text = assert_tool_ok(&restored, "undo force restore");
     assert!(text.contains("restored checkpoint"), "{text}");
     assert_eq!(
         fs::read_to_string(dir.path().join("src/lib.rs")).unwrap(),

@@ -719,7 +719,7 @@ pub struct BlameArgs {
     pub json: bool,
 }
 
-/// Arguments for `ripseek undo [--list] [--id <BATCH_ID>] [--dry-run]`.
+/// Arguments for `ripseek undo [--list] [--id <BATCH_ID>] [--dry-run] [--force]`.
 #[derive(Args, Debug, Clone)]
 pub struct UndoArgs {
     /// List saved edit checkpoints instead of restoring one
@@ -733,6 +733,10 @@ pub struct UndoArgs {
     /// Preview what would be restored without modifying files
     #[arg(long = "dry-run")]
     pub dry_run: bool,
+
+    /// Overwrite files whose live content differs from the expected checkpoint revision
+    #[arg(long, conflicts_with = "list")]
+    pub force: bool,
 }
 
 /// Arguments for `ripseek memory [add|list|check]`.

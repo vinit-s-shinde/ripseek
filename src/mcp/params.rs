@@ -559,6 +559,9 @@ pub struct UndoParams {
     /// Preview what would be restored without modifying files.
     #[serde(default)]
     pub dry_run: bool,
+    /// Overwrite files whose live content differs from the expected checkpoint revision.
+    #[serde(default)]
+    pub force: bool,
 }
 
 impl UndoParams {
@@ -566,6 +569,9 @@ impl UndoParams {
     pub fn validate(&self) -> Result<(), String> {
         if self.list && self.id.is_some() {
             return Err("list cannot be combined with id".to_string());
+        }
+        if self.list && self.force {
+            return Err("list cannot be combined with force".to_string());
         }
         Ok(())
     }

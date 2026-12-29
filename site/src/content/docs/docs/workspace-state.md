@@ -116,14 +116,18 @@ Created by `edit` before writing any changed workspace file:
 
 ```
 .ripseek/undo/<batch-id>/
-  manifest.json        # version 1, batch timestamp, file records (original relative paths, permissions, sizes, SHA-256 digests)
+  manifest.json        # version 2: batch timestamp, status, file records (relative paths, permissions, sizes, before/after SHA-256 digests, snapshot paths, outcomes)
+  journal.ndjson       # append-only batch state and per-file outcome events (prepared, partial, committed, rolled_back)
   files/
     0000.snapshot      # original bytes of the first changed file
+    0000.after         # expected post-edit bytes of the first changed file
     0001.snapshot      # ...
+    0001.after         # ...
 ```
 
-- `undo` lists, previews (`--dry-run`), or restores (`--id <BATCH_ID>`) checkpoints, defaulting to the newest.
-- Validates manifest version `1`, batch IDs, relative paths, SHA-256 hashes, snapshot sizes, and workspace containment before restoring original bytes and permissions, then removes the restored checkpoint.
+- `undo` lists, previews (`--dry-run`), or restores (`--id <BATCH_ID>`) checkpoints, defaulting to the newest; `--force` explicitly overwrites intervening changes.
+- Validates manifest version `2` (legacy version `1` manifests remain readable), journal events, batch IDs, relative paths, SHA-256 hashes, snapshot sizes, and workspace containment before restoring original bytes and permissions.
+- Restore applies only to files whose live content still matches the expected after-edit revision (files already at the pre-edit revision are reported unchanged). Intervening edits are preserved and the checkpoint is kept with per-file outcomes; `--force` overrides conflicts. The checkpoint is removed only after a successful restore.
 
 ## Recommended `.gitignore` split
 

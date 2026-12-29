@@ -1084,6 +1084,7 @@ fn undo_impl(workspace: &Workspace, params: UndoParams) -> Result<String, String
         list: params.list,
         id: params.id,
         dry_run: params.dry_run,
+        force: params.force,
     };
     let mut warnings = Vec::new();
     match undo::run_text_collecting(workspace.root(), args, &mut warnings) {

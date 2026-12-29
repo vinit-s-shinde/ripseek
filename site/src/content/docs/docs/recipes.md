@@ -175,7 +175,7 @@ Pipe a payload through stdin when a tool generates it:
 printf '%s' '[{"file":"src/main.rs","search":"old()","replace":"new()"}]' | ripseek edit --stdin
 ```
 
-Every edit is checked before any file is written. `search` must match exactly once per file (falling back once to whitespace-normalized matching). Pre hooks in `.ripseek/hooks.json` run before checkpointing and writes; any changed file inside the workspace is snapshotted under `.ripseek/undo/<batch-id>/` before atomic rename, and post hooks receive `RIPSEEK_BATCH_ID`.
+Every edit is checked before any file is written. `search` must match exactly once per file (falling back once to whitespace-normalized matching). Pre hooks in `.ripseek/hooks.json` run before checkpointing and writes; any changed file inside the workspace is snapshotted under `.ripseek/undo/<batch-id>/` (before/after bytes, hashes, and durable journal) before atomic rename, and post hooks receive `RIPSEEK_BATCH_ID`. Commit failures report the checkpoint ID and per-file outcomes and roll back replaced files; `undo` restores only files still at the expected revision and preserves intervening edits unless `--force` is passed.
 
 Verify or roll back:
 
@@ -187,6 +187,7 @@ ripseek err -- cargo test --no-run
 ripseek undo --list
 ripseek undo --dry-run
 ripseek undo
+ripseek undo --id batch-2026... --force
 
 # Bypass hooks or auto-rollback if a strict post hook fails
 ripseek edit --patch-file edits.json --no-hooks

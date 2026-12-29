@@ -7,7 +7,7 @@ import { Tabs, TabItem } from '@astrojs/starlight/components';
 
 # `ripseek edit` & `ripseek undo`
 
-`ripseek edit (--stdin | --patch-file <PATH>) [--no-hooks] [--rollback-on-hook-fail] [--timings]` applies a JSON batch of literal search-and-replace edits atomically. `ripseek undo [--list] [--id <BATCH_ID>] [--dry-run]` lists, previews, or restores automatic pre-edit checkpoints.
+`ripseek edit (--stdin | --patch-file <PATH>) [--no-hooks] [--rollback-on-hook-fail] [--timings]` applies a JSON batch of literal search-and-replace edits atomically. `ripseek undo [--list] [--id <BATCH_ID>] [--dry-run] [--force]` lists, previews, or restores automatic pre-edit checkpoints.
 
 **`edit` purpose:** Make all-or-nothing, uniqueness-checked search/replace changes across multiple files with checkpoints, optional hooks, syntax warnings, advisory public-API caller warnings (when a fresh `.ripseek/index.bin` exists), and a compact unified diff.
 
@@ -138,14 +138,16 @@ pre-hook (.ripseek/hooks.json "pre" hooks)
   ▼
 undo checkpoint (.ripseek/undo/<batch-id>/)
   │
-  └─ snapshot original bytes + permissions for every changed workspace file
+  └─ snapshot original + expected-after bytes, permissions, hashes, and journal.ndjson
   │
   ▼
 atomic write
   │
+  ├─ preflight live content still matches the original revision
   ├─ stage to .name.ripseek-<pid>-<nonce>.tmp (same directory)
   ├─ write + flush + sync_all, apply original permissions
-  └─ atomic rename into place
+  ├─ failure → roll back replaced files, report checkpoint ID + per-file outcomes
+  └─ atomic rename into place; record per-file outcome and committed batch state
   │
   ▼
 post-hook (.ripseek/hooks.json "post" hooks)
@@ -189,22 +191,23 @@ Schema:
 
 ## Undo checkpoints
 
-Before writing any changed file inside the workspace, `edit` snapshots the original file content and permissions under `.ripseek/undo/<batch-id>/` (`manifest.json` + `files/NNNN.snapshot`). Files outside the workspace root cannot be checkpointed and fail safely.
+Before writing any changed file inside the workspace, `edit` snapshots the original and expected-after content, permissions, and hashes under `.ripseek/undo/<batch-id>/` (`manifest.json` + append-only `journal.ndjson` + `files/NNNN.snapshot` / `files/NNNN.after`). Live content is preflighted before replacement; commit failures report the checkpoint ID and per-file outcomes, roll back replaced files when possible, and leave the checkpoint for recovery if rollback conflicts. Files outside the workspace root cannot be checkpointed and fail safely.
 
-### `ripseek undo [--list] [--id <BATCH_ID>] [--dry-run]`
+### `ripseek undo [--list] [--id <BATCH_ID>] [--dry-run] [--force]`
 
 | Flag | Description |
 | --- | --- |
-| `--list` | List available edit checkpoints with timestamps, file counts, and `@<short_hash>` summaries. Conflicts with `--id`. |
+| `--list` | List available edit checkpoints with timestamps, file counts, and `@<short_hash>` summaries. Conflicts with `--id` and `--force`. |
 | `--id <BATCH_ID>` | Target a specific batch ID to preview or restore. Defaults to the newest checkpoint. |
 | `--dry-run` | Verify hashes and paths and print what would be restored without modifying files or deleting the checkpoint. |
+| `--force` | Explicitly overwrite files whose live content differs from the checkpoint's expected after-edit revision. |
 
-Validates manifest version `1`, batch IDs, relative paths, SHA-256 hashes, snapshot sizes, and workspace containment before restoring original bytes and permissions, then removes the restored checkpoint.
+Validates manifest version `2` (legacy version `1` manifests remain readable), journal events, batch IDs, relative paths, SHA-256 hashes, snapshot sizes, and workspace containment before restoring original bytes and permissions. Restore applies only to files whose live content is still at the expected after-edit revision (files already at the pre-edit revision are reported unchanged); intervening edits are preserved and the checkpoint is kept with per-file outcomes, and `--force` (MCP `force`) overrides conflicts. The checkpoint is removed only after a successful restore.
 
 ## Warnings, error cases & exit codes
 
 - Exit `0`: empty/no-op batch or applied edits.
-- Exit `2`: CLI parse/validation error, malformed JSON or schema error, missing/unreadable file, `search` conflict or `0`/multiple matches, strict hook failure, undo tamper or schema error. Failed `edit` batches leave all target files untouched (or rolled back if `--rollback-on-hook-fail` restored a strict post-hook failure).
+- Exit `2`: CLI parse/validation error, malformed JSON or schema error, missing/unreadable file, `search` conflict or `0`/multiple matches, strict hook failure, undo tamper/schema error, or undo live-content conflict. Failed `edit` batches leave all target files untouched (or rolled back if `--rollback-on-hook-fail` restored a strict post-hook failure); undo conflicts preserve intervening edits and keep the checkpoint unless `--force` is used.
 - Newly introduced tree-sitter syntax errors print as non-blocking stderr warnings; they do not block the write — run your compiler and tests.
 - Matched scoped facts from `.ripseek/facts.json` print to stderr as `fact [<glob>] <fact>`.
 
@@ -218,7 +221,7 @@ Validates manifest version `1`, batch IDs, relative paths, SHA-256 hashes, snaps
 | Find text to change first | `search` / `sym` | Locate exact text; see <a href="/docs/commands/search/">search</a> and <a href="/docs/commands/map/">map & sym</a>. |
 
 
-`edit` and `undo` are exposed over MCP as the `edit` and `undo` tools. `.ripseek/hooks.json` is configured on disk; `setup`, `err`, `test`, `lang`, and `update` are CLI-only.
+`edit` and `undo` are exposed over MCP as the `edit` and `undo` tools (`undo` accepts `list`, `id`, `dry_run`, and `force`). `.ripseek/hooks.json` is configured on disk; `setup`, `err`, `test`, `lang`, and `update` are CLI-only.
 
 ## Related pages
 
