@@ -1,9 +1,11 @@
 //! `ripseek undo`: lightweight pre-edit snapshots and safe atomic restore.
 //!
-//! Before `edit` replaces files it writes the original bytes, permissions, and
-//! hashes under `.ripseek/undo/<batch-id>/` with a small JSON manifest. This
-//! module lists those checkpoints, previews a restore, or atomically restores
-//! the latest/specified batch after validating paths and snapshot hashes.
+//! Before `edit` replaces files it writes the original and expected updated
+//! bytes, permissions, hashes, and a durable journal under
+//! `.ripseek/undo/<batch-id>/` with a small JSON manifest. This module lists
+//! those checkpoints, previews a restore, or atomically restores the
+//! latest/specified batch after validating paths, snapshot hashes, and live
+//! content so intervening edits are preserved unless explicitly forced.
 
 use crate::cli::UndoArgs;
 use crate::tools::hash;
@@ -17,7 +19,22 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 const STATE_DIR: &str = ".ripseek";
 const UNDO_DIR: &str = "undo";
-const MANIFEST_VERSION: u32 = 1;
+const MANIFEST_VERSION: u32 = 2;
+const LEGACY_MANIFEST_VERSION: u32 = 1;
+const JOURNAL_FILE: &str = "journal.ndjson";
+
+pub(crate) const STATUS_PREPARED: &str = "prepared";
+pub(crate) const STATUS_COMMITTED: &str = "committed";
+pub(crate) const STATUS_PARTIAL: &str = "partial";
+pub(crate) const STATUS_ROLLED_BACK: &str = "rolled_back";
+
+pub(crate) const OUTCOME_PENDING: &str = "pending";
+pub(crate) const OUTCOME_REPLACED: &str = "replaced";
+pub(crate) const OUTCOME_RESTORED: &str = "restored";
+pub(crate) const OUTCOME_UNCHANGED: &str = "unchanged";
+pub(crate) const OUTCOME_CONFLICT: &str = "conflict";
+pub(crate) const OUTCOME_FAILED: &str = "failed";
+const OUTCOME_LEGACY: &str = "legacy";
 
 static BATCH_COUNTER: AtomicU64 = AtomicU64::new(0);
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -26,6 +43,7 @@ static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 pub struct SnapshotEntry<'a> {
     pub path: &'a Path,
     pub contents: &'a [u8],
+    pub updated: &'a [u8],
     pub permissions: &'a fs::Permissions,
 }
 
@@ -34,10 +52,13 @@ pub struct SnapshotEntry<'a> {
 pub struct ManifestFile {
     pub path: String,
     pub hash: String,
+    pub after_hash: Option<String>,
     pub snapshot: String,
+    pub after_snapshot: Option<String>,
     pub size: u64,
     pub readonly: bool,
     pub mode: Option<u32>,
+    pub outcome: String,
 }
 
 /// Checkpoint manifest stored as `.ripseek/undo/<id>/manifest.json`.
@@ -47,6 +68,7 @@ pub struct Manifest {
     pub id: String,
     pub created_at: String,
     pub created_at_unix_ms: u64,
+    pub status: String,
     pub files: Vec<ManifestFile>,
 }
 
@@ -115,7 +137,8 @@ pub(crate) fn run_text_collecting(
                 None => return Err("no edit checkpoints available to undo".to_string()),
             },
         };
-        let manifest = restore_checkpoint_collecting(root, &id, args.dry_run, warnings)?;
+        let manifest =
+            restore_checkpoint_collecting(root, &id, args.dry_run, args.force, warnings)?;
         let prefix = if args.dry_run {
             "dry-run: would restore"
         } else {
@@ -198,35 +221,20 @@ fn write_checkpoint(
             ));
         }
         let snapshot = format!("files/{index:04}.snapshot");
-        let snapshot_path = temp_dir.join(&snapshot);
-        let mut snapshot_file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&snapshot_path)
-            .map_err(|err| {
-                format!(
-                    "failed to create snapshot {}: {err}",
-                    snapshot_path.display()
-                )
-            })?;
-        snapshot_file
-            .write_all(entry.contents)
-            .and_then(|_| snapshot_file.flush())
-            .and_then(|_| snapshot_file.sync_all())
-            .map_err(|err| {
-                format!(
-                    "failed to write snapshot {}: {err}",
-                    snapshot_path.display()
-                )
-            })?;
+        let after_snapshot = format!("files/{index:04}.after");
+        write_snapshot_file(temp_dir, &snapshot, entry.contents)?;
+        write_snapshot_file(temp_dir, &after_snapshot, entry.updated)?;
 
         manifest_files.push(ManifestFile {
             path: relative,
             hash: hash::hash_bytes(entry.contents),
+            after_hash: Some(hash::hash_bytes(entry.updated)),
             snapshot,
+            after_snapshot: Some(after_snapshot),
             size: entry.contents.len() as u64,
             readonly: entry.permissions.readonly(),
             mode: permission_mode(entry.permissions),
+            outcome: OUTCOME_PENDING.to_string(),
         });
     }
 
@@ -236,22 +244,54 @@ fn write_checkpoint(
         id: id.to_string(),
         created_at: format_utc(unix_ms),
         created_at_unix_ms: unix_ms,
+        status: STATUS_PREPARED.to_string(),
         files: manifest_files,
     };
-    let manifest_path = temp_dir.join("manifest.json");
-    let mut manifest_file = OpenOptions::new()
+    write_manifest_file(temp_dir, &manifest)?;
+    append_journal(temp_dir, &manifest)?;
+    Ok(())
+}
+
+fn write_snapshot_file(temp_dir: &Path, relative: &str, contents: &[u8]) -> Result<(), String> {
+    let snapshot_path = temp_dir.join(relative);
+    let mut snapshot_file = OpenOptions::new()
         .write(true)
         .create_new(true)
+        .open(&snapshot_path)
+        .map_err(|err| {
+            format!(
+                "failed to create snapshot {}: {err}",
+                snapshot_path.display()
+            )
+        })?;
+    snapshot_file
+        .write_all(contents)
+        .and_then(|_| snapshot_file.flush())
+        .and_then(|_| snapshot_file.sync_all())
+        .map_err(|err| {
+            format!(
+                "failed to write snapshot {}: {err}",
+                snapshot_path.display()
+            )
+        })
+}
+
+fn write_manifest_file(batch_dir: &Path, manifest: &Manifest) -> Result<(), String> {
+    let manifest_path = batch_dir.join("manifest.json");
+    let mut manifest_file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
         .open(&manifest_path)
         .map_err(|err| {
             format!(
-                "failed to create checkpoint manifest {}: {err}",
+                "failed to write checkpoint manifest {}: {err}",
                 manifest_path.display()
             )
         })?;
     let rendered = format!(
         "{}\n",
-        serde_json::to_string_pretty(&manifest_to_json(&manifest))
+        serde_json::to_string_pretty(&manifest_to_json(manifest))
             .map_err(|err| format!("failed to serialize checkpoint manifest: {err}"))?
     );
     manifest_file
@@ -263,8 +303,121 @@ fn write_checkpoint(
                 "failed to write checkpoint manifest {}: {err}",
                 manifest_path.display()
             )
+        })
+}
+
+fn append_journal(batch_dir: &Path, manifest: &Manifest) -> Result<(), String> {
+    validate_checkpoint_status(&manifest.status)?;
+    let outcomes: Vec<&str> = manifest
+        .files
+        .iter()
+        .map(|file| file.outcome.as_str())
+        .collect();
+    for outcome in &outcomes {
+        validate_checkpoint_outcome(outcome)?;
+    }
+    let journal_path = batch_dir.join(JOURNAL_FILE);
+    let mut journal_file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&journal_path)
+        .map_err(|err| {
+            format!(
+                "failed to open checkpoint journal {}: {err}",
+                journal_path.display()
+            )
         })?;
+    let line = serde_json::to_string(&json!({
+        "status": manifest.status,
+        "outcomes": outcomes,
+    }))
+    .map_err(|err| format!("failed to serialize checkpoint journal event: {err}"))?;
+    journal_file
+        .write_all(line.as_bytes())
+        .and_then(|_| journal_file.write_all(b"\n"))
+        .and_then(|_| journal_file.flush())
+        .and_then(|_| journal_file.sync_all())
+        .map_err(|err| {
+            format!(
+                "failed to append checkpoint journal {}: {err}",
+                journal_path.display()
+            )
+        })
+}
+
+/// Persist the current batch state and per-file outcomes to the durable journal.
+pub(crate) fn record_checkpoint_state(
+    root: &Path,
+    id: &str,
+    status: &str,
+    outcomes: &[String],
+) -> Result<(), String> {
+    validate_checkpoint_status(status)?;
+    let mut manifest = load_manifest(root, id)?;
+    apply_checkpoint_state(&mut manifest, status, outcomes)?;
+    let batch_dir = checkpoint_dir(root, id)?;
+    append_journal(&batch_dir, &manifest)
+}
+
+fn apply_checkpoint_state(
+    manifest: &mut Manifest,
+    status: &str,
+    outcomes: &[String],
+) -> Result<(), String> {
+    if outcomes.len() != manifest.files.len() {
+        return Err(format!(
+            "checkpoint '{}': expected {} file outcome(s), found {}",
+            manifest.id,
+            manifest.files.len(),
+            outcomes.len()
+        ));
+    }
+    for outcome in outcomes {
+        validate_checkpoint_outcome(outcome)?;
+    }
+    manifest.status = status.to_string();
+    for (file, outcome) in manifest.files.iter_mut().zip(outcomes.iter()) {
+        file.outcome = outcome.clone();
+    }
     Ok(())
+}
+
+/// Remove a checkpoint directory after a completed rollback.
+pub(crate) fn remove_checkpoint(root: &Path, id: &str) -> Result<(), String> {
+    let batch_dir = checkpoint_dir(root, id)?;
+    if batch_dir.exists() {
+        fs::remove_dir_all(&batch_dir)
+            .map_err(|err| format!("failed to remove checkpoint {}: {err}", batch_dir.display()))?;
+    }
+    Ok(())
+}
+
+fn validate_checkpoint_status(status: &str) -> Result<(), String> {
+    if matches!(
+        status,
+        STATUS_PREPARED | STATUS_COMMITTED | STATUS_PARTIAL | STATUS_ROLLED_BACK
+    ) {
+        Ok(())
+    } else {
+        Err(format!("invalid checkpoint status '{status}'"))
+    }
+}
+
+fn validate_checkpoint_outcome(outcome: &str) -> Result<(), String> {
+    if matches!(
+        outcome,
+        OUTCOME_PENDING
+            | OUTCOME_REPLACED
+            | OUTCOME_RESTORED
+            | OUTCOME_UNCHANGED
+            | OUTCOME_CONFLICT
+            | OUTCOME_FAILED
+            | OUTCOME_LEGACY
+    ) {
+        Ok(())
+    } else {
+        Err(format!("invalid checkpoint file outcome '{outcome}'"))
+    }
 }
 
 /// List valid checkpoints, newest first.
@@ -314,7 +467,22 @@ fn list_checkpoints_collecting(
 #[cfg(test)]
 pub(crate) fn restore_checkpoint(root: &Path, id: &str, dry_run: bool) -> Result<Manifest, String> {
     let mut warnings = Vec::new();
-    let manifest = restore_checkpoint_collecting(root, id, dry_run, &mut warnings)?;
+    let manifest = restore_checkpoint_collecting(root, id, dry_run, false, &mut warnings)?;
+    for warning in warnings {
+        eprintln!("{warning}");
+    }
+    Ok(manifest)
+}
+
+#[cfg(test)]
+pub(crate) fn restore_checkpoint_with_options(
+    root: &Path,
+    id: &str,
+    dry_run: bool,
+    force: bool,
+) -> Result<Manifest, String> {
+    let mut warnings = Vec::new();
+    let manifest = restore_checkpoint_collecting(root, id, dry_run, force, &mut warnings)?;
     for warning in warnings {
         eprintln!("{warning}");
     }
@@ -326,38 +494,124 @@ pub(crate) fn restore_checkpoint_collecting(
     root: &Path,
     id: &str,
     dry_run: bool,
+    force: bool,
     warnings: &mut Vec<String>,
 ) -> Result<Manifest, String> {
-    let manifest = load_manifest(root, id)?;
-    let files = prepare_restore(root, &manifest)?;
+    let mut manifest = load_manifest(root, id)?;
+    let batch_id = manifest.id.clone();
+    let mut plan = prepare_restore(root, &manifest, force)?;
     if dry_run {
+        if plan.conflicts > 0 && !force {
+            return Err(format_restore_error(
+                "undo conflict in",
+                &batch_id,
+                &manifest.files,
+                &plan.outcomes,
+                &plan.details,
+                Some("no files were modified; re-run with --force to preview forced replacement"),
+            ));
+        }
         return Ok(manifest);
     }
 
-    let mut staged = Vec::with_capacity(files.len());
-    for file in &files {
+    let mut staged = Vec::with_capacity(plan.files.len());
+    for file in &plan.files {
         match stage_restore(file) {
             Ok(write) => staged.push(write),
             Err(err) => {
                 for pending in &staged {
                     let _ = fs::remove_file(&pending.temp);
                 }
-                return Err(err);
+                plan.outcomes[file.index] = OUTCOME_FAILED.to_string();
+                plan.details[file.index] = Some(err);
+                return Err(format_restore_error(
+                    "undo failed for",
+                    &batch_id,
+                    &manifest.files,
+                    &plan.outcomes,
+                    &plan.details,
+                    Some("checkpoint kept; no files were modified"),
+                ));
             }
         }
     }
-    for (index, write) in staged.iter().enumerate() {
+
+    for (position, file) in plan.files.iter().enumerate() {
+        let write = &staged[position];
+        if !force && file.after_hash.is_some() {
+            let live_hash = live_file_hash(&file.target).map_err(|err| {
+                format!(
+                    "cannot restore {}: failed to read live content: {err}",
+                    file.path
+                )
+            })?;
+            if live_hash.as_deref() == Some(file.before_hash.as_str()) {
+                let _ = fs::remove_file(&write.temp);
+                plan.outcomes[file.index] = OUTCOME_UNCHANGED.to_string();
+                plan.details[file.index] = Some("already at pre-edit content".to_string());
+                continue;
+            }
+            let expected_after = file.after_hash.as_deref().unwrap_or_default();
+            if live_hash.as_deref() != Some(expected_after) {
+                for remaining in &staged[position..] {
+                    let _ = fs::remove_file(&remaining.temp);
+                }
+                let found = match live_hash.as_deref() {
+                    Some(hash) => format!("@{}", hash::short_hash(hash)),
+                    None => "missing".to_string(),
+                };
+                plan.outcomes[file.index] = OUTCOME_CONFLICT.to_string();
+                plan.details[file.index] = Some(format!(
+                    "expected after @{} but found {found}",
+                    hash::short_hash(expected_after)
+                ));
+                plan.conflicts += 1;
+                record_undo_progress(root, &batch_id, &mut manifest, &plan.outcomes, warnings);
+                return Err(format_restore_error(
+                    "undo conflict in",
+                    &batch_id,
+                    &manifest.files,
+                    &plan.outcomes,
+                    &plan.details,
+                    Some("checkpoint kept; re-run with --force to overwrite intervening changes"),
+                ));
+            }
+        }
         #[cfg(windows)]
         clear_readonly_for_replace(&write.target);
         if let Err(err) = fs::rename(&write.temp, &write.target) {
-            for remaining in &staged[index..] {
+            for remaining in &staged[position..] {
                 let _ = fs::remove_file(&remaining.temp);
             }
-            return Err(format!(
-                "failed to restore {}: {err}",
-                write.target.display()
+            plan.outcomes[file.index] = OUTCOME_FAILED.to_string();
+            plan.details[file.index] = Some(format!("failed to restore {}: {err}", file.path));
+            record_undo_progress(root, &batch_id, &mut manifest, &plan.outcomes, warnings);
+            return Err(format_restore_error(
+                "undo failed for",
+                &batch_id,
+                &manifest.files,
+                &plan.outcomes,
+                &plan.details,
+                Some("checkpoint kept; re-run undo to finish restoring remaining files"),
             ));
         }
+        plan.outcomes[file.index] = OUTCOME_RESTORED.to_string();
+        plan.details[file.index] = None;
+        record_undo_progress(root, &batch_id, &mut manifest, &plan.outcomes, warnings);
+    }
+
+    if plan.conflicts > 0 && !force {
+        record_undo_progress(root, &batch_id, &mut manifest, &plan.outcomes, warnings);
+        return Err(format_restore_error(
+            "undo conflict in",
+            &batch_id,
+            &manifest.files,
+            &plan.outcomes,
+            &plan.details,
+            Some(
+                "checkpoint kept; restored only files still at the expected revision; re-run with --force to overwrite remaining conflicts",
+            ),
+        ));
     }
 
     let batch_dir = checkpoint_dir(root, id)?;
@@ -367,7 +621,60 @@ pub(crate) fn restore_checkpoint_collecting(
             batch_dir.display()
         ));
     }
+    for (index, outcome) in plan.outcomes.iter().enumerate() {
+        manifest.files[index].outcome = outcome.clone();
+    }
+    manifest.status = STATUS_ROLLED_BACK.to_string();
     Ok(manifest)
+}
+
+fn record_undo_progress(
+    root: &Path,
+    id: &str,
+    manifest: &mut Manifest,
+    outcomes: &[String],
+    warnings: &mut Vec<String>,
+) {
+    if let Err(err) = record_checkpoint_state(root, id, STATUS_PARTIAL, outcomes) {
+        warnings.push(format!(
+            "warning: failed to update checkpoint journal {id}: {err}"
+        ));
+        return;
+    }
+    manifest.status = STATUS_PARTIAL.to_string();
+    for (file, outcome) in manifest.files.iter_mut().zip(outcomes.iter()) {
+        file.outcome = outcome.clone();
+    }
+}
+
+fn live_file_hash(path: &Path) -> Result<Option<String>, io::Error> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(Some(hash::hash_bytes(&bytes))),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+fn format_restore_error(
+    heading: &str,
+    id: &str,
+    files: &[ManifestFile],
+    outcomes: &[String],
+    details: &[Option<String>],
+    hint: Option<&str>,
+) -> String {
+    let mut message = format!("{heading} checkpoint {id}:");
+    for (index, file) in files.iter().enumerate() {
+        let outcome = outcomes.get(index).map(String::as_str).unwrap_or("unknown");
+        match details.get(index).and_then(|detail| detail.as_deref()) {
+            Some(detail) => message.push_str(&format!("\n  {}: {outcome} ({detail})", file.path)),
+            None => message.push_str(&format!("\n  {}: {outcome}", file.path)),
+        }
+    }
+    if let Some(hint) = hint {
+        message.push_str(&format!("\n{hint}"));
+    }
+    message
 }
 
 fn load_manifest(root: &Path, id: &str) -> Result<Manifest, String> {
@@ -391,7 +698,101 @@ fn load_manifest_at(dir: &Path, id: &str) -> Result<Manifest, String> {
             manifest_path.display()
         )
     })?;
-    parse_manifest(id, &text)
+    let mut manifest = parse_manifest(id, &text)?;
+    if manifest.version >= MANIFEST_VERSION {
+        apply_journal_at(dir, &mut manifest)?;
+    }
+    Ok(manifest)
+}
+
+fn apply_journal_at(dir: &Path, manifest: &mut Manifest) -> Result<(), String> {
+    let journal_path = dir.join(JOURNAL_FILE);
+    if !journal_path.exists() {
+        return Ok(());
+    }
+    let text = fs::read_to_string(&journal_path).map_err(|err| {
+        format!(
+            "failed to read checkpoint journal {}: {err}",
+            journal_path.display()
+        )
+    })?;
+    let lines: Vec<&str> = text
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .collect();
+    for (index, line) in lines.iter().enumerate() {
+        let value: Value = match serde_json::from_str(line) {
+            Ok(value) => value,
+            Err(err) => {
+                if index + 1 == lines.len() {
+                    // A crash during append can leave a partial final record;
+                    // the previous durable state remains valid.
+                    break;
+                }
+                return Err(format!(
+                    "checkpoint '{}': invalid journal event {}: {err}",
+                    manifest.id,
+                    index + 1
+                ));
+            }
+        };
+        let object = value.as_object().ok_or_else(|| {
+            format!(
+                "checkpoint '{}': journal event {} must be an object",
+                manifest.id,
+                index + 1
+            )
+        })?;
+        let status = object
+            .get("status")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                format!(
+                    "checkpoint '{}': journal event {} missing string 'status'",
+                    manifest.id,
+                    index + 1
+                )
+            })?;
+        validate_checkpoint_status(status)
+            .map_err(|err| format!("checkpoint '{}': {err}", manifest.id))?;
+        let outcomes = object
+            .get("outcomes")
+            .and_then(Value::as_array)
+            .ok_or_else(|| {
+                format!(
+                    "checkpoint '{}': journal event {} missing 'outcomes' array",
+                    manifest.id,
+                    index + 1
+                )
+            })?;
+        if outcomes.len() != manifest.files.len() {
+            return Err(format!(
+                "checkpoint '{}': journal event {} has {} outcome(s), expected {}",
+                manifest.id,
+                index + 1,
+                outcomes.len(),
+                manifest.files.len()
+            ));
+        }
+        let mut parsed_outcomes = Vec::with_capacity(outcomes.len());
+        for outcome in outcomes {
+            let outcome = outcome.as_str().ok_or_else(|| {
+                format!(
+                    "checkpoint '{}': journal event {} contains a non-string outcome",
+                    manifest.id,
+                    index + 1
+                )
+            })?;
+            validate_checkpoint_outcome(outcome)
+                .map_err(|err| format!("checkpoint '{}': {err}", manifest.id))?;
+            parsed_outcomes.push(outcome.to_string());
+        }
+        manifest.status = status.to_string();
+        for (file, outcome) in manifest.files.iter_mut().zip(parsed_outcomes) {
+            file.outcome = outcome;
+        }
+    }
+    Ok(())
 }
 
 fn parse_manifest(id: &str, text: &str) -> Result<Manifest, String> {
@@ -404,11 +805,12 @@ fn parse_manifest(id: &str, text: &str) -> Result<Manifest, String> {
         .get("version")
         .and_then(Value::as_u64)
         .ok_or_else(|| format!("checkpoint '{id}': missing numeric 'version'"))?;
-    if version != u64::from(MANIFEST_VERSION) {
+    if version != u64::from(MANIFEST_VERSION) && version != u64::from(LEGACY_MANIFEST_VERSION) {
         return Err(format!(
             "checkpoint '{id}': unsupported manifest version {version}"
         ));
     }
+    let legacy = version == u64::from(LEGACY_MANIFEST_VERSION);
     let manifest_id = required_string(object, "id", id)?;
     if manifest_id != id {
         return Err(format!(
@@ -420,6 +822,13 @@ fn parse_manifest(id: &str, text: &str) -> Result<Manifest, String> {
         .get("created_at_unix_ms")
         .and_then(Value::as_u64)
         .ok_or_else(|| format!("checkpoint '{id}': missing numeric 'created_at_unix_ms'"))?;
+    let status = if legacy {
+        STATUS_COMMITTED.to_string()
+    } else {
+        let status = required_string(object, "status", id)?;
+        validate_checkpoint_status(&status).map_err(|err| format!("checkpoint '{id}': {err}"))?;
+        status
+    };
     let files_value = object
         .get("files")
         .and_then(Value::as_array)
@@ -445,6 +854,25 @@ fn parse_manifest(id: &str, text: &str) -> Result<Manifest, String> {
         let snapshot = required_string(file, "snapshot", id)?;
         validate_snapshot_rel(&snapshot)
             .map_err(|err| format!("checkpoint '{id}': files[{index}]: {err}"))?;
+        let (after_hash, after_snapshot, outcome) = if legacy {
+            (None, None, OUTCOME_LEGACY.to_string())
+        } else {
+            let after_hash = required_string(file, "after_hash", id)?;
+            validate_hash(&after_hash)
+                .map_err(|err| format!("checkpoint '{id}': files[{index}]: {err}"))?;
+            let after_snapshot = required_string(file, "after_snapshot", id)?;
+            validate_snapshot_rel(&after_snapshot)
+                .map_err(|err| format!("checkpoint '{id}': files[{index}]: {err}"))?;
+            if after_snapshot == snapshot {
+                return Err(format!(
+                    "checkpoint '{id}': files[{index}] after_snapshot must differ from snapshot"
+                ));
+            }
+            let outcome = required_string(file, "outcome", id)?;
+            validate_checkpoint_outcome(&outcome)
+                .map_err(|err| format!("checkpoint '{id}': files[{index}]: {err}"))?;
+            (Some(after_hash), Some(after_snapshot), outcome)
+        };
         let size = file
             .get("size")
             .and_then(Value::as_u64)
@@ -472,18 +900,22 @@ fn parse_manifest(id: &str, text: &str) -> Result<Manifest, String> {
         files.push(ManifestFile {
             path,
             hash: digest,
+            after_hash,
             snapshot,
+            after_snapshot,
             size,
             readonly,
             mode,
+            outcome,
         });
     }
 
     Ok(Manifest {
-        version: MANIFEST_VERSION,
+        version: version as u32,
         id: manifest_id,
         created_at,
         created_at_unix_ms,
+        status,
         files,
     })
 }
@@ -508,9 +940,16 @@ fn manifest_to_json(manifest: &Manifest) -> Value {
             let mut object = serde_json::Map::new();
             object.insert("path".to_string(), json!(file.path));
             object.insert("hash".to_string(), json!(file.hash));
+            if let Some(after_hash) = &file.after_hash {
+                object.insert("after_hash".to_string(), json!(after_hash));
+            }
             object.insert("snapshot".to_string(), json!(file.snapshot));
+            if let Some(after_snapshot) = &file.after_snapshot {
+                object.insert("after_snapshot".to_string(), json!(after_snapshot));
+            }
             object.insert("size".to_string(), json!(file.size));
             object.insert("readonly".to_string(), json!(file.readonly));
+            object.insert("outcome".to_string(), json!(file.outcome));
             if let Some(mode) = file.mode {
                 object.insert("mode".to_string(), json!(mode));
             }
@@ -522,19 +961,30 @@ fn manifest_to_json(manifest: &Manifest) -> Value {
         "id": manifest.id,
         "created_at": manifest.created_at,
         "created_at_unix_ms": manifest.created_at_unix_ms,
+        "status": manifest.status,
         "files": files,
     })
 }
 
 struct RestoreFile {
+    index: usize,
     path: String,
     target: PathBuf,
     bytes: Vec<u8>,
     readonly: bool,
     mode: Option<u32>,
+    before_hash: String,
+    after_hash: Option<String>,
 }
 
-fn prepare_restore(root: &Path, manifest: &Manifest) -> Result<Vec<RestoreFile>, String> {
+struct RestorePlan {
+    files: Vec<RestoreFile>,
+    outcomes: Vec<String>,
+    details: Vec<Option<String>>,
+    conflicts: usize,
+}
+
+fn prepare_restore(root: &Path, manifest: &Manifest, force: bool) -> Result<RestorePlan, String> {
     let root_canon = canonical_root(root);
     let undo_root = root_canon.join(STATE_DIR).join(UNDO_DIR);
     let batch_dir = undo_root.join(&manifest.id);
@@ -547,8 +997,13 @@ fn prepare_restore(root: &Path, manifest: &Manifest) -> Result<Vec<RestoreFile>,
         ));
     }
 
-    let mut files = Vec::with_capacity(manifest.files.len());
-    for file in &manifest.files {
+    let mut plan = RestorePlan {
+        files: Vec::with_capacity(manifest.files.len()),
+        outcomes: Vec::with_capacity(manifest.files.len()),
+        details: Vec::with_capacity(manifest.files.len()),
+        conflicts: 0,
+    };
+    for (index, file) in manifest.files.iter().enumerate() {
         validate_relative_manifest_path(&file.path)?;
         validate_snapshot_rel(&file.snapshot)?;
         validate_hash(&file.hash)?;
@@ -589,6 +1044,48 @@ fn prepare_restore(root: &Path, manifest: &Manifest) -> Result<Vec<RestoreFile>,
             ));
         }
 
+        if let Some(after_hash) = &file.after_hash {
+            validate_hash(after_hash)?;
+            let after_snapshot = file.after_snapshot.as_ref().ok_or_else(|| {
+                format!(
+                    "checkpoint '{}': missing after snapshot for {}",
+                    manifest.id, file.path
+                )
+            })?;
+            validate_snapshot_rel(after_snapshot)?;
+            let after_path = batch_dir.join(after_snapshot);
+            let after_canon = fs::canonicalize(&after_path).map_err(|err| {
+                format!(
+                    "checkpoint '{}': after snapshot for {} is unavailable: {err}",
+                    manifest.id, file.path
+                )
+            })?;
+            if !after_canon.starts_with(&batch_canon) || !after_canon.is_file() {
+                return Err(format!(
+                    "checkpoint '{}': after snapshot for {} escapes the checkpoint directory",
+                    manifest.id, file.path
+                ));
+            }
+            let after_bytes = fs::read(&after_canon).map_err(|err| {
+                format!(
+                    "checkpoint '{}': failed to read after snapshot for {}: {err}",
+                    manifest.id, file.path
+                )
+            })?;
+            let actual_after = hash::hash_bytes(&after_bytes);
+            if &actual_after != after_hash {
+                return Err(format!(
+                    "checkpoint '{}': after snapshot hash mismatch for {} (expected {}, found {})",
+                    manifest.id, file.path, after_hash, actual_after
+                ));
+            }
+        } else if file.after_snapshot.is_some() {
+            return Err(format!(
+                "checkpoint '{}': incomplete after snapshot metadata for {}",
+                manifest.id, file.path
+            ));
+        }
+
         let target_raw = root_canon.join(&file.path);
         let parent = target_raw
             .parent()
@@ -623,15 +1120,61 @@ fn prepare_restore(root: &Path, manifest: &Manifest) -> Result<Vec<RestoreFile>,
                 ));
             }
         }
-        files.push(RestoreFile {
-            path: file.path.clone(),
-            target,
-            bytes,
-            readonly: file.readonly,
-            mode: file.mode,
-        });
+
+        let live_hash = live_file_hash(&target).map_err(|err| {
+            format!(
+                "cannot restore {}: failed to read live content: {err}",
+                file.path
+            )
+        })?;
+        let mut detail = None;
+        let mut restore = false;
+        match &file.after_hash {
+            Some(after_hash) if !force => {
+                if live_hash.as_deref() == Some(file.hash.as_str()) {
+                    plan.outcomes.push(OUTCOME_UNCHANGED.to_string());
+                    detail = Some("already at pre-edit content".to_string());
+                } else if live_hash.as_deref() == Some(after_hash.as_str()) {
+                    plan.outcomes.push(OUTCOME_PENDING.to_string());
+                    restore = true;
+                } else {
+                    let found = match live_hash.as_deref() {
+                        Some(hash) => format!("@{}", hash::short_hash(hash)),
+                        None => "missing".to_string(),
+                    };
+                    plan.outcomes.push(OUTCOME_CONFLICT.to_string());
+                    detail = Some(format!(
+                        "expected after @{} but found {found}",
+                        hash::short_hash(after_hash)
+                    ));
+                    plan.conflicts += 1;
+                }
+            }
+            Some(_) => {
+                plan.outcomes.push(OUTCOME_PENDING.to_string());
+                restore = true;
+            }
+            None => {
+                // Legacy v1 checkpoints had no expected-after revision.
+                plan.outcomes.push(OUTCOME_PENDING.to_string());
+                restore = true;
+            }
+        }
+        plan.details.push(detail);
+        if restore {
+            plan.files.push(RestoreFile {
+                index,
+                path: file.path.clone(),
+                target,
+                bytes,
+                readonly: file.readonly,
+                mode: file.mode,
+                before_hash: file.hash.clone(),
+                after_hash: file.after_hash.clone(),
+            });
+        }
     }
-    Ok(files)
+    Ok(plan)
 }
 
 struct StagedRestore {
@@ -929,9 +1472,11 @@ mod tests {
         fs::write(&file, "fn main() {}\n").unwrap();
         let permissions = fs::metadata(&file).unwrap().permissions();
         let original = fs::read(&file).unwrap();
+        let updated = b"fn main() { changed(); }\n";
         let entry = SnapshotEntry {
             path: &file,
             contents: &original,
+            updated,
             permissions: &permissions,
         };
         let id = create_checkpoint(&root, &[entry]).unwrap();
@@ -939,11 +1484,18 @@ mod tests {
 
         let manifests = list_checkpoints(&root).unwrap();
         assert_eq!(manifests.len(), 1);
+        assert_eq!(manifests[0].version, MANIFEST_VERSION);
+        assert_eq!(manifests[0].status, STATUS_PREPARED);
         assert_eq!(manifests[0].id, id);
         assert_eq!(manifests[0].files[0].path, "src/main.rs");
         assert_eq!(
             manifests[0].files[0].hash,
             hash::hash_bytes("fn main() {}\n".as_bytes())
+        );
+        let updated_hash = hash::hash_bytes(updated);
+        assert_eq!(
+            manifests[0].files[0].after_hash.as_deref(),
+            Some(updated_hash.as_str())
         );
 
         fs::write(&file, "fn main() { changed(); }\n").unwrap();
@@ -972,6 +1524,7 @@ mod tests {
         let entry = SnapshotEntry {
             path: &file,
             contents: &original,
+            updated: b"updated\n",
             permissions: &permissions,
         };
         let id = create_checkpoint(&root, &[entry]).unwrap();
@@ -1032,6 +1585,7 @@ mod tests {
         let entry = SnapshotEntry {
             path: &file,
             contents: &original,
+            updated: b"#!/bin/sh\necho new\n",
             permissions: &permissions,
         };
         let id = create_checkpoint(&root, &[entry]).unwrap();

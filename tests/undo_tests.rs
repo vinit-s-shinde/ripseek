@@ -66,12 +66,16 @@ fn edit_writes_manifest_and_undo_restores_files() {
 
     let id = only_checkpoint(&dir);
     let manifest = manifest(&dir, &id);
-    assert_eq!(manifest["version"], 1);
+    assert_eq!(manifest["version"], 2);
+    assert_eq!(manifest["status"], "prepared");
     assert_eq!(manifest["id"].as_str(), Some(id.as_str()));
     let created_at = manifest["created_at"].as_str().unwrap();
     assert!(created_at.starts_with("20"), "{created_at}");
     assert!(created_at.ends_with('Z'), "{created_at}");
     assert!(manifest["created_at_unix_ms"].as_u64().unwrap() > 0);
+    let journal = fs::read_to_string(checkpoint_dir(&dir, &id).join("journal.ndjson")).unwrap();
+    assert!(journal.contains("\"status\":\"committed\""), "{journal}");
+    assert!(journal.contains("\"replaced\""), "{journal}");
 
     let files = manifest["files"].as_array().unwrap();
     assert_eq!(files.len(), 2);
@@ -85,6 +89,14 @@ fn edit_writes_manifest_and_undo_restores_files() {
         let hash = file["hash"].as_str().unwrap();
         assert_eq!(hash.len(), 64, "{hash}");
         assert!(hash.chars().all(|ch| ch.is_ascii_hexdigit()), "{hash}");
+        let after_hash = file["after_hash"].as_str().unwrap();
+        assert_eq!(after_hash.len(), 64, "{after_hash}");
+        assert!(
+            after_hash.chars().all(|ch| ch.is_ascii_hexdigit()),
+            "{after_hash}"
+        );
+        assert_ne!(after_hash, hash);
+        assert_eq!(file["outcome"], "pending");
         assert!(file["size"].as_u64().unwrap() > 0);
         assert_eq!(file["readonly"].as_bool(), Some(false));
         let snapshot = file["snapshot"].as_str().unwrap();
@@ -92,6 +104,12 @@ fn edit_writes_manifest_and_undo_restores_files() {
         assert!(
             checkpoint_dir(&dir, &id).join(snapshot).is_file(),
             "missing snapshot {snapshot}"
+        );
+        let after_snapshot = file["after_snapshot"].as_str().unwrap();
+        assert!(after_snapshot.starts_with("files/"), "{after_snapshot}");
+        assert!(
+            checkpoint_dir(&dir, &id).join(after_snapshot).is_file(),
+            "missing after snapshot {after_snapshot}"
         );
     }
     let notes = files
@@ -232,7 +250,19 @@ fn undo_id_restores_a_specific_checkpoint() {
         .expect("second checkpoint id")
         .clone();
 
-    let restored = ripseek(dir.path(), &["undo", "--id", &first]);
+    let blocked = ripseek(dir.path(), &["undo", "--id", &first]);
+    assert_eq!(blocked.status.code(), Some(2));
+    let err = stderr(&blocked);
+    assert!(err.contains(&first), "{err}");
+    assert!(err.contains("conflict"), "{err}");
+    assert!(err.contains("expected after"), "{err}");
+    assert_eq!(
+        fs::read_to_string(dir.path().join("a.txt")).unwrap(),
+        "v3\n"
+    );
+    assert!(checkpoint_dir(&dir, &first).exists());
+
+    let restored = ripseek(dir.path(), &["undo", "--id", &first, "--force"]);
     assert!(restored.status.success(), "{}", stderr(&restored));
     assert!(stdout(&restored).contains(&format!("restored checkpoint {first}")));
     assert_eq!(
@@ -248,7 +278,7 @@ fn undo_id_restores_a_specific_checkpoint() {
     assert!(listed.contains(&second), "{listed}");
     assert!(!listed.contains(&first), "{listed}");
 
-    let restore_remaining = ripseek(dir.path(), &["undo"]);
+    let restore_remaining = ripseek(dir.path(), &["undo", "--force"]);
     assert!(
         restore_remaining.status.success(),
         "{}",
@@ -403,4 +433,51 @@ fn undo_restores_unix_permissions() {
     let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode, 0o640);
     assert!(!checkpoint_dir(&dir, &id).exists());
+}
+
+#[test]
+fn undo_preserves_intervening_edits_and_restores_only_expected_files() {
+    let dir = TestDir::new();
+    dir.write("a.txt", "original-a\n");
+    dir.write("b.txt", "original-b\n");
+    let output = edit_patch(
+        &dir,
+        json!([
+            {"file": "a.txt", "search": "original-a", "replace": "edited-a"},
+            {"file": "b.txt", "search": "original-b", "replace": "edited-b"}
+        ]),
+    );
+    assert!(output.status.success(), "{}", stderr(&output));
+    let id = only_checkpoint(&dir);
+
+    fs::write(dir.path().join("a.txt"), "intervening-a\n").unwrap();
+    let blocked = ripseek(dir.path(), &["undo"]);
+    assert_eq!(blocked.status.code(), Some(2));
+    let err = stderr(&blocked);
+    assert!(err.contains(&id), "{err}");
+    assert!(err.contains("a.txt: conflict"), "{err}");
+    assert!(err.contains("b.txt: restored"), "{err}");
+    assert!(err.contains("checkpoint kept"), "{err}");
+    assert_eq!(
+        fs::read_to_string(dir.path().join("a.txt")).unwrap(),
+        "intervening-a\n"
+    );
+    assert_eq!(
+        fs::read_to_string(dir.path().join("b.txt")).unwrap(),
+        "original-b\n"
+    );
+    assert!(checkpoint_dir(&dir, &id).exists());
+
+    let forced = ripseek(dir.path(), &["undo", "--force"]);
+    assert!(forced.status.success(), "{}", stderr(&forced));
+    assert!(stdout(&forced).contains(&format!("restored checkpoint {id}")));
+    assert_eq!(
+        fs::read_to_string(dir.path().join("a.txt")).unwrap(),
+        "original-a\n"
+    );
+    assert_eq!(
+        fs::read_to_string(dir.path().join("b.txt")).unwrap(),
+        "original-b\n"
+    );
+    assert!(checkpoint_ids(&dir).is_empty());
 }

@@ -20,7 +20,7 @@ ripseek pack --query <TEXT> [PATH] [--max-tokens N] [--json]
 ripseek map [PATH] [--max-lines N] [--max-filesize SIZE] [--max-per-file N] [--json] [--timings]
 ripseek read <TARGETS>... [--skip N] [--limit N] [--lines START-END] [--json] [--session <ID>] [--delta]
 ripseek edit (--stdin | --patch-file <PATH>) [--no-hooks] [--rollback-on-hook-fail] [--timings]
-ripseek undo [--list] [--id <BATCH_ID>] [--dry-run]
+ripseek undo [--list] [--id <BATCH_ID>] [--dry-run] [--force]
 ripseek memory [add <GLOB> <FACT> | list [--json] | check [PATHS]... [--json]]
 ripseek err [--warnings] -- <COMMAND>...
 ripseek setup [--global | --project] [--mcp] [--dry-run] [--yes]

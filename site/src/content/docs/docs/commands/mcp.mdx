@@ -54,7 +54,7 @@ The server advertises 13 typed tools. `err`, `setup`, `test`, `lang`, and `updat
 | `blame` | `target` (optional `:START-END`), `json` | read-only |
 | `memory` | `action` (`add`/`list`/`check`), `glob`, `fact`, `paths`, `json` | non-destructive mutator (`add` writes facts) |
 | `report` | `command`, `error`, `notes`, `timings`, `json` | read-only |
-| `undo` | `list`, `id`, `dry_run` | destructive |
+| `undo` | `list`, `id`, `dry_run`, `force` | destructive |
 
 `read_only_hint`, `destructive_hint`, `idempotent_hint`, and `open_world_hint = false` are set per tool as shown above.
 

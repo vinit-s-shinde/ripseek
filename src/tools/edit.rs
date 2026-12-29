@@ -410,31 +410,235 @@ fn stage_write(
     ))
 }
 
-fn commit_writes(files: &[&AppliedFile]) -> Result<(), String> {
+fn commit_writes(root: &Path, files: &[&AppliedFile], batch_id: &str) -> Result<(), String> {
+    commit_writes_with(root, files, batch_id, |_, _| Ok(()))
+}
+
+fn commit_writes_with<F>(
+    root: &Path,
+    files: &[&AppliedFile],
+    batch_id: &str,
+    mut before_rename: F,
+) -> Result<(), String>
+where
+    F: FnMut(usize, &Path) -> Result<(), String>,
+{
+    let before_hashes: Vec<String> = files
+        .iter()
+        .map(|file| hash::hash_bytes(file.original.as_bytes()))
+        .collect();
+    let mut outcomes = vec![undo::OUTCOME_PENDING.to_string(); files.len()];
+    let mut details: Vec<Option<String>> = vec![None; files.len()];
+
+    let mut preflight_conflict = false;
+    for (index, file) in files.iter().enumerate() {
+        let live = live_file_hash(&file.path);
+        if live.as_deref() != Some(before_hashes[index].as_str()) {
+            outcomes[index] = undo::OUTCOME_CONFLICT.to_string();
+            let found = match live.as_deref() {
+                Some(hash) => format!("@{}", hash::short_hash(hash)),
+                None => "missing".to_string(),
+            };
+            details[index] = Some(format!(
+                "expected @{} but found {found}",
+                hash::short_hash(&before_hashes[index])
+            ));
+            preflight_conflict = true;
+        }
+    }
+    if preflight_conflict {
+        let _ = undo::record_checkpoint_state(root, batch_id, undo::STATUS_PARTIAL, &outcomes);
+        let cleanup = undo::remove_checkpoint(root, batch_id)
+            .err()
+            .map(|err| format!("\nwarning: {err}"))
+            .unwrap_or_default();
+        return Err(format!(
+            "edit aborted before replacement at checkpoint {batch_id}: live content changed\n{}\nno files were modified{cleanup}",
+            format_commit_outcomes(files, &outcomes, &details)
+        ));
+    }
+
     let mut staged = Vec::with_capacity(files.len());
-    for file in files {
+    for (index, file) in files.iter().enumerate() {
         match stage_write(&file.path, &file.updated, &file.permissions) {
             Ok(write) => staged.push(write),
             Err(err) => {
                 for pending in &staged {
                     let _ = fs::remove_file(&pending.temp);
                 }
-                return Err(err);
+                outcomes[index] = undo::OUTCOME_FAILED.to_string();
+                details[index] = Some(err.clone());
+                let _ =
+                    undo::record_checkpoint_state(root, batch_id, undo::STATUS_PARTIAL, &outcomes);
+                let cleanup = undo::remove_checkpoint(root, batch_id)
+                    .err()
+                    .map(|err| format!("\nwarning: {err}"))
+                    .unwrap_or_default();
+                return Err(format!(
+                    "edit failed before replacement at checkpoint {batch_id}: {err}\n{}\nno files were modified{cleanup}",
+                    format_commit_outcomes(files, &outcomes, &details)
+                ));
             }
         }
     }
+
     for (index, write) in staged.iter().enumerate() {
+        let live = live_file_hash(&write.target);
+        if live.as_deref() != Some(before_hashes[index].as_str()) {
+            for remaining in &staged[index..] {
+                let _ = fs::remove_file(&remaining.temp);
+            }
+            let found = match live.as_deref() {
+                Some(hash) => format!("@{}", hash::short_hash(hash)),
+                None => "missing".to_string(),
+            };
+            outcomes[index] = undo::OUTCOME_CONFLICT.to_string();
+            details[index] = Some(format!(
+                "expected @{} but found {found}",
+                hash::short_hash(&before_hashes[index])
+            ));
+            return Err(fail_commit(
+                root,
+                batch_id,
+                files,
+                outcomes,
+                details,
+                format!(
+                    "live content changed before replacing {}",
+                    write.target.display()
+                ),
+            ));
+        }
+        if let Err(reason) = before_rename(index, &write.target) {
+            for remaining in &staged[index..] {
+                let _ = fs::remove_file(&remaining.temp);
+            }
+            outcomes[index] = undo::OUTCOME_FAILED.to_string();
+            details[index] = Some(reason.clone());
+            return Err(fail_commit(
+                root,
+                batch_id,
+                files,
+                outcomes,
+                details,
+                format!("failed to replace {}: {reason}", write.target.display()),
+            ));
+        }
         if let Err(err) = fs::rename(&write.temp, &write.target) {
             for remaining in &staged[index..] {
                 let _ = fs::remove_file(&remaining.temp);
             }
-            return Err(format!(
-                "failed to replace {}: {err}",
-                write.target.display()
+            outcomes[index] = undo::OUTCOME_FAILED.to_string();
+            details[index] = Some(err.to_string());
+            return Err(fail_commit(
+                root,
+                batch_id,
+                files,
+                outcomes,
+                details,
+                format!("failed to replace {}: {err}", write.target.display()),
+            ));
+        }
+        outcomes[index] = undo::OUTCOME_REPLACED.to_string();
+        if let Err(err) =
+            undo::record_checkpoint_state(root, batch_id, undo::STATUS_PARTIAL, &outcomes)
+        {
+            for remaining in &staged[index + 1..] {
+                let _ = fs::remove_file(&remaining.temp);
+            }
+            details[index] = Some(format!("checkpoint journal update failed: {err}"));
+            return Err(fail_commit(
+                root,
+                batch_id,
+                files,
+                outcomes,
+                details,
+                format!("checkpoint journal update failed: {err}"),
             ));
         }
     }
+
+    if let Err(err) =
+        undo::record_checkpoint_state(root, batch_id, undo::STATUS_COMMITTED, &outcomes)
+    {
+        return Err(fail_commit(
+            root,
+            batch_id,
+            files,
+            outcomes,
+            details,
+            format!("failed to commit checkpoint journal: {err}"),
+        ));
+    }
     Ok(())
+}
+
+fn live_file_hash(path: &Path) -> Option<String> {
+    fs::read(path).ok().map(|bytes| hash::hash_bytes(&bytes))
+}
+
+fn format_commit_outcomes(
+    files: &[&AppliedFile],
+    outcomes: &[String],
+    details: &[Option<String>],
+) -> String {
+    let mut output = String::from("file outcomes:");
+    for (index, file) in files.iter().enumerate() {
+        let outcome = outcomes.get(index).map(String::as_str).unwrap_or("unknown");
+        match details.get(index).and_then(|detail| detail.as_deref()) {
+            Some(detail) => output.push_str(&format!("\n  {}: {outcome} ({detail})", file.display)),
+            None => output.push_str(&format!("\n  {}: {outcome}", file.display)),
+        }
+    }
+    output
+}
+
+fn fail_commit(
+    root: &Path,
+    batch_id: &str,
+    files: &[&AppliedFile],
+    outcomes: Vec<String>,
+    details: Vec<Option<String>>,
+    reason: String,
+) -> String {
+    let _ = undo::record_checkpoint_state(root, batch_id, undo::STATUS_PARTIAL, &outcomes);
+    let mut warnings = Vec::new();
+    match undo::restore_checkpoint_collecting(root, batch_id, false, false, &mut warnings) {
+        Ok(_) => {
+            let mut final_outcomes = vec![undo::OUTCOME_UNCHANGED.to_string(); files.len()];
+            let mut final_details: Vec<Option<String>> = vec![None; files.len()];
+            for index in 0..outcomes.len() {
+                if outcomes[index] == undo::OUTCOME_REPLACED {
+                    final_outcomes[index] = undo::OUTCOME_RESTORED.to_string();
+                } else if outcomes[index] == undo::OUTCOME_FAILED {
+                    final_outcomes[index] = undo::OUTCOME_FAILED.to_string();
+                    final_details[index] = details[index]
+                        .clone()
+                        .or_else(|| Some("original kept".to_string()));
+                } else if outcomes[index] == undo::OUTCOME_CONFLICT {
+                    final_outcomes[index] = undo::OUTCOME_CONFLICT.to_string();
+                    final_details[index] = details[index].clone();
+                }
+            }
+            let mut message = format!(
+                "edit commit failed at checkpoint {batch_id}: {reason}\n{}\nrollback complete; no changes kept; checkpoint removed",
+                format_commit_outcomes(files, &final_outcomes, &final_details)
+            );
+            for warning in warnings {
+                message.push_str(&format!("\n{warning}"));
+            }
+            message
+        }
+        Err(err) => {
+            let mut message = format!(
+                "edit commit failed at checkpoint {batch_id}: {reason}\nrollback incomplete; checkpoint {batch_id} kept for recovery:\n{err}"
+            );
+            for warning in warnings {
+                message.push_str(&format!("\n{warning}"));
+            }
+            message
+        }
+    }
 }
 
 fn render_diff<W: Write>(
@@ -760,12 +964,13 @@ fn apply_edits_with_diagnostics(
         .map(|file| undo::SnapshotEntry {
             path: &file.path,
             contents: file.original.as_bytes(),
+            updated: file.updated.as_bytes(),
             permissions: &file.permissions,
         })
         .collect();
     let batch_id = undo::create_checkpoint(root, &snapshot_entries)?;
 
-    commit_writes(&changed)?;
+    commit_writes(root, &changed, &batch_id)?;
 
     let mut strict_post_failure = false;
     let mut rolled_back = false;
@@ -782,7 +987,13 @@ fn apply_edits_with_diagnostics(
             push_hook_diagnostics(&mut warnings, &results);
             strict_post_failure = hooks::has_strict_failure(&results);
             if strict_post_failure && (rollback_on_hook_fail || config.rollback_on_fail) {
-                match undo::restore_checkpoint_collecting(root, &batch_id, false, &mut warnings) {
+                match undo::restore_checkpoint_collecting(
+                    root,
+                    &batch_id,
+                    false,
+                    false,
+                    &mut warnings,
+                ) {
                     Ok(manifest) => {
                         rolled_back = true;
                         warnings.push(format!(
@@ -1072,5 +1283,136 @@ mod tests {
         let lines = introduced_syntax_errors(&file);
         assert!(!lines.is_empty());
         assert!(lines.contains(&2), "{lines:?}");
+    }
+
+    fn commit_temp_root() -> PathBuf {
+        use std::sync::atomic::AtomicUsize as TestCounter;
+        static COUNTER: TestCounter = TestCounter::new(0);
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "ripseek-edit-commit-unit-{}-{id}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    fn applied_file(path: &Path, display: &str, original: &str, updated: &str) -> AppliedFile {
+        AppliedFile {
+            path: path.to_path_buf(),
+            display: display.to_string(),
+            original: original.to_string(),
+            updated: updated.to_string(),
+            permissions: fs::metadata(path).unwrap().permissions(),
+            changed: true,
+        }
+    }
+
+    fn checkpoint_for(root: &Path, files: &[&AppliedFile]) -> String {
+        let entries: Vec<undo::SnapshotEntry<'_>> = files
+            .iter()
+            .map(|file| undo::SnapshotEntry {
+                path: &file.path,
+                contents: file.original.as_bytes(),
+                updated: file.updated.as_bytes(),
+                permissions: &file.permissions,
+            })
+            .collect();
+        undo::create_checkpoint(root, &entries).unwrap()
+    }
+
+    #[test]
+    fn commit_failure_on_second_rename_rolls_back_first_and_reports_outcomes() {
+        let root = commit_temp_root();
+        let first_path = root.join("a.txt");
+        let second_path = root.join("b.txt");
+        fs::write(&first_path, "a-old\n").unwrap();
+        fs::write(&second_path, "b-old\n").unwrap();
+        let first = applied_file(&first_path, "a.txt", "a-old\n", "a-new\n");
+        let second = applied_file(&second_path, "b.txt", "b-old\n", "b-new\n");
+        let files: Vec<&AppliedFile> = vec![&first, &second];
+        let batch_id = checkpoint_for(&root, &files);
+
+        let err = commit_writes_with(&root, &files, &batch_id, |index, _| {
+            if index == 1 {
+                Err("injected failure on second rename".to_string())
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap_err();
+
+        assert!(err.contains(&batch_id), "{err}");
+        assert!(err.contains("injected failure on second rename"), "{err}");
+        assert!(err.contains("file outcomes:"), "{err}");
+        assert!(err.contains("a.txt: restored"), "{err}");
+        assert!(err.contains("b.txt: failed"), "{err}");
+        assert!(err.contains("rollback complete"), "{err}");
+        assert_eq!(fs::read_to_string(&first_path).unwrap(), "a-old\n");
+        assert_eq!(fs::read_to_string(&second_path).unwrap(), "b-old\n");
+        assert!(!root.join(".ripseek").join("undo").join(&batch_id).exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn commit_detects_live_conflict_before_replacement() {
+        let root = commit_temp_root();
+        let path = root.join("a.txt");
+        fs::write(&path, "a-old\n").unwrap();
+        let file = applied_file(&path, "a.txt", "a-old\n", "a-new\n");
+        let files = vec![&file];
+        let batch_id = checkpoint_for(&root, &files);
+        fs::write(&path, "external\n").unwrap();
+
+        let err = commit_writes(&root, &files, &batch_id).unwrap_err();
+        assert!(err.contains(&batch_id), "{err}");
+        assert!(err.contains("aborted before replacement"), "{err}");
+        assert!(err.contains("a.txt: conflict"), "{err}");
+        assert!(err.contains("no files were modified"), "{err}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "external\n");
+        assert!(!root.join(".ripseek").join("undo").join(&batch_id).exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn partial_commit_rollback_preserves_unexpected_live_content_and_can_be_forced() {
+        let root = commit_temp_root();
+        let first_path = root.join("a.txt");
+        let second_path = root.join("b.txt");
+        fs::write(&first_path, "a-old\n").unwrap();
+        fs::write(&second_path, "b-old\n").unwrap();
+        let first = applied_file(&first_path, "a.txt", "a-old\n", "a-new\n");
+        let second = applied_file(&second_path, "b.txt", "b-old\n", "b-new\n");
+        let files: Vec<&AppliedFile> = vec![&first, &second];
+        let batch_id = checkpoint_for(&root, &files);
+        let first_for_hook = first_path.clone();
+
+        let err = commit_writes_with(&root, &files, &batch_id, |index, _| {
+            if index == 1 {
+                fs::write(&first_for_hook, "external\n").unwrap();
+                Err("injected failure on second rename".to_string())
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap_err();
+
+        assert!(err.contains(&batch_id), "{err}");
+        assert!(err.contains("rollback incomplete"), "{err}");
+        assert!(err.contains("a.txt: conflict"), "{err}");
+        assert!(err.contains("b.txt: unchanged"), "{err}");
+        assert_eq!(fs::read_to_string(&first_path).unwrap(), "external\n");
+        assert_eq!(fs::read_to_string(&second_path).unwrap(), "b-old\n");
+        let checkpoint = root.join(".ripseek").join("undo").join(&batch_id);
+        assert!(checkpoint.exists());
+        let journal = fs::read_to_string(checkpoint.join("journal.ndjson")).unwrap();
+        assert!(journal.contains("\"conflict\""), "{journal}");
+
+        undo::restore_checkpoint_with_options(&root, &batch_id, false, true).unwrap();
+        assert_eq!(fs::read_to_string(&first_path).unwrap(), "a-old\n");
+        assert_eq!(fs::read_to_string(&second_path).unwrap(), "b-old\n");
+        assert!(!checkpoint.exists());
+        let _ = fs::remove_dir_all(&root);
     }
 }
