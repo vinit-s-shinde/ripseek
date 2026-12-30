@@ -136,6 +136,23 @@ impl std::fmt::Display for Evidence {
 }
 
 impl super::schema::ArchivedIndex {
+    /// Return whether the edge from `source` to `target` was resolved by a
+    /// heuristic fallback instead of an explicit path/import.
+    pub fn edge_is_heuristic(&self, source: u32, target: u32) -> Option<bool> {
+        let id = source as usize;
+        let start = self.callee_offsets.get(id)?.to_native() as usize;
+        let end = self.callee_offsets.get(id + 1)?.to_native() as usize;
+        let slot = self
+            .callee_targets
+            .get(start..end)?
+            .binary_search_by_key(&target, |v| v.to_native())
+            .ok()?;
+        let edge = &self.evidence[start + slot];
+        let resolution: Resolution =
+            rkyv::deserialize::<_, rkyv::rancor::Error>(&edge.resolution).ok()?;
+        Some(resolution.heuristic())
+    }
+
     pub fn edge_evidence(&self, source: u32, target: u32) -> Option<Evidence> {
         let id = source as usize;
         let start = self.callee_offsets.get(id)?.to_native() as usize;
@@ -186,10 +203,7 @@ fn text<'a>(node: Node<'_>, src: &'a str) -> &'a str {
 }
 
 fn module_file(path: &str) -> String {
-    let relative = path
-        .rsplit_once("/src/")
-        .map(|(_, tail)| tail)
-        .unwrap_or_else(|| path.strip_prefix("src/").unwrap_or(path));
+    let relative = super::schema::rust_module_path(path);
     let mut parts: Vec<_> = relative.trim_end_matches(".rs").split('/').collect();
     if parts.last() == Some(&"mod") || (parts.len() == 1 && matches!(parts[0], "lib" | "main" | ""))
     {

@@ -14,6 +14,48 @@ use std::collections::HashMap;
 /// Current on-disk schema version (stored in the binary header).
 pub const SCHEMA_VERSION: u32 = 4;
 
+/// Return the relative package root for a normalized Rust source path.
+///
+/// Cargo crate targets live below `src/`, `tests/`, `benches/`, or `examples/`.
+/// Files in nested workspace packages must share the package root of their
+/// package instead of treating `tests/...` as its own top-level package.
+pub(crate) fn rust_package(path: &str) -> &str {
+    let Some((offset, _)) = rust_target_root(path) else {
+        return "";
+    };
+    if offset == 0 {
+        ""
+    } else {
+        &path[..offset - 1]
+    }
+}
+
+/// Return the module path used for lexical Rust resolution, relative to the
+/// package root. `src/` is stripped, while `tests/`, `benches/`, and
+/// `examples/` remain part of the module path.
+pub(crate) fn rust_module_path(path: &str) -> &str {
+    match rust_target_root(path) {
+        Some((offset, "src")) => &path[offset + "src/".len()..],
+        Some((offset, _)) => &path[offset..],
+        None => path,
+    }
+}
+
+fn rust_target_root(path: &str) -> Option<(usize, &str)> {
+    let mut offset = 0usize;
+    let mut fallback = None;
+    for segment in path.split('/') {
+        if segment == "src" {
+            return Some((offset, segment));
+        }
+        if fallback.is_none() && matches!(segment, "tests" | "benches" | "examples") {
+            fallback = Some((offset, segment));
+        }
+        offset += segment.len() + 1;
+    }
+    fallback
+}
+
 /// Cross-file names defined more often than this are treated as ambiguous
 /// generic names (`get`, `new`, `run`, ...) and only linked to files that the
 /// source file imports instead of every namespace in the repository.
@@ -225,7 +267,7 @@ impl Index {
         let packages: Vec<_> = self
             .files
             .iter()
-            .map(|file| file.path.rsplit_once("/src/").map_or("", |(pkg, _)| pkg))
+            .map(|file| rust_package(file.path.as_str()))
             .collect();
         for (id, context) in self.contexts.iter().enumerate() {
             let symbol = &self.symbols[id];
