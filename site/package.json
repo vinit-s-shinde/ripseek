@@ -20,7 +20,7 @@
 		"@preact/signals-core": "^1.14.5",
 		"@tailwindcss/container-queries": "^0.1.1",
 		"@types/node": "^26.6.6",
-		"astro": "^7.4.13",
+		"astro": "^7.5.3",
 		"astro-expressive-code": "^0.44.4",
 		"astro-icon": "^1.2.0",
 		"prettier": "^3.10.1",
