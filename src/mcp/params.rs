@@ -288,6 +288,15 @@ pub struct EditOperation {
     pub search: String,
     /// Replacement text.
     pub replace: String,
+    /// Optional expected full file revision (SHA-256 hex, 12-64 prefix, optional `@`/`sha256:`).
+    #[serde(default)]
+    pub expected_hash: Option<String>,
+    /// Optional expected 0-based half-open byte span for the match (`{start,end}` or `[start,end]`).
+    #[serde(default)]
+    pub expected_span: Option<serde_json::Value>,
+    /// Optional exact enclosing declaration name guarding the match.
+    #[serde(default)]
+    pub expected_symbol: Option<String>,
 }
 
 /// Parameters for the `edit` tool.
@@ -301,6 +310,12 @@ pub struct EditParams {
     /// Restore the pre-edit checkpoint if a strict post-edit hook fails.
     #[serde(default)]
     pub rollback_on_hook_fail: bool,
+    /// Validate and return a reusable plan token plus diff without writing files.
+    #[serde(default)]
+    pub dry_run: bool,
+    /// Revalidate and commit a token previously returned by `dry_run`.
+    #[serde(default)]
+    pub plan: Option<String>,
 }
 
 /// Parameters for the `impact` tool.

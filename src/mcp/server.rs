@@ -106,9 +106,16 @@ fn set_recovery(result: &mut CallToolResult, recovery: &Recovery) {
 }
 
 fn tool_error(error: Failure) -> CallToolResult {
-    let mut result =
-        CallToolResult::error(vec![ContentBlock::text(with_report_hint(error.message))]);
-    if let Some(recovery) = error.recovery {
+    let Failure {
+        message,
+        recovery,
+        structured,
+    } = error;
+    let mut result = CallToolResult::error(vec![ContentBlock::text(with_report_hint(message))]);
+    if let Some(structured) = structured {
+        result.structured_content = Some(structured);
+    }
+    if let Some(recovery) = recovery {
         if let Some(hint) = recovery.suggestions.first() {
             result
                 .content
@@ -230,7 +237,7 @@ impl RipseekServer {
     /// Apply validated atomic search/replace edits.
     #[tool(
         name = "edit",
-        description = "Apply a validated, atomic batch of search/replace edits. Refuses overlapping or ambiguous matches, saves an undo checkpoint, and returns the unified diff, warnings, and matching facts.",
+        description = "Apply a validated, atomic batch of search/replace edits with optional revision/span/symbol preconditions, typed conflicts, and reusable dry-run plan tokens. Refuses overlapping or ambiguous matches, saves an undo checkpoint, and returns the unified diff, warnings, and matching facts.",
         annotations(
             title = "Edit files",
             read_only_hint = false,
@@ -798,25 +805,60 @@ fn edit_impl(
     workspace: &Workspace,
     cache: &IndexCache,
     params: EditParams,
-) -> Result<String, String> {
+) -> Result<String, Failure> {
     let mut sanitized = Vec::with_capacity(params.operations.len());
     for operation in &params.operations {
         let file = workspace.resolve(&operation.file)?;
-        sanitized.push(serde_json::json!({
-            "file": file,
-            "search": operation.search,
-            "replace": operation.replace,
-        }));
+        let mut entry = serde_json::Map::new();
+        entry.insert("file".to_string(), serde_json::json!(file));
+        entry.insert("search".to_string(), serde_json::json!(operation.search));
+        entry.insert("replace".to_string(), serde_json::json!(operation.replace));
+        if let Some(expected_hash) = &operation.expected_hash {
+            entry.insert(
+                "expected_hash".to_string(),
+                serde_json::json!(expected_hash),
+            );
+        }
+        if let Some(expected_span) = &operation.expected_span {
+            entry.insert(
+                "expected_span".to_string(),
+                serde_json::json!(expected_span),
+            );
+        }
+        if let Some(expected_symbol) = &operation.expected_symbol {
+            entry.insert(
+                "expected_symbol".to_string(),
+                serde_json::json!(expected_symbol),
+            );
+        }
+        sanitized.push(serde_json::Value::Object(entry));
     }
-    let payload = serde_json::to_string(&sanitized)
-        .map_err(|err| format!("failed to encode edit payload: {err}"))?;
-    let outcome = edit::apply_edits_with_provider(
+    let payload = if params.plan.is_some() && params.operations.is_empty() {
+        None
+    } else {
+        Some(
+            serde_json::to_string(&sanitized)
+                .map_err(|err| Failure::from(format!("failed to encode edit payload: {err}")))?,
+        )
+    };
+    let options = edit::EditOptions {
+        dry_run: params.dry_run,
+        plan: params.plan.clone(),
+        confine_to_root: true,
+    };
+    let outcome = edit::apply_edits_with_options(
         workspace.root(),
-        &payload,
+        payload.as_deref(),
         params.no_hooks,
         params.rollback_on_hook_fail,
         Some(cache),
-    )?;
+        &options,
+    )
+    .map_err(|failure| Failure {
+        message: failure.message,
+        recovery: None,
+        structured: failure.structured,
+    })?;
 
     let mut text = outcome.diff.clone();
     for warning in &outcome.warnings {
@@ -825,13 +867,16 @@ fn edit_impl(
     for fact in &outcome.facts {
         push_line(&mut text, &format!("fact [{}] {}", fact.glob, fact.fact));
     }
+    if let Some(plan) = &outcome.plan {
+        push_line(&mut text, &format!("plan: {plan}"));
+    }
 
     if let Some(error) = outcome.error {
         return if text.trim().is_empty() {
-            Err(error)
+            Err(error.into())
         } else {
             push_line(&mut text, &error);
-            Err(text.trim_end().to_string())
+            Err(text.trim_end().to_string().into())
         };
     }
 
@@ -1169,6 +1214,8 @@ mod tests {
             operations: vec![],
             no_hooks: true,
             rollback_on_hook_fail: false,
+            dry_run: false,
+            plan: None,
         };
         let out = edit_impl(&workspace, &cache, params).unwrap();
         assert_eq!(out, "no files changed");
@@ -1184,9 +1231,14 @@ mod tests {
                 file: "./src/lib.rs".to_string(),
                 search: "let x = 1;".to_string(),
                 replace: "let x = 2;".to_string(),
+                expected_hash: None,
+                expected_span: None,
+                expected_symbol: None,
             }],
             no_hooks: true,
             rollback_on_hook_fail: false,
+            dry_run: false,
+            plan: None,
         };
         let out = edit_impl(&workspace, &cache, params).unwrap();
         assert!(out.contains("--- src/lib.rs"), "{out}");

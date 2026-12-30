@@ -97,25 +97,64 @@ impl LanguageId {
 
     /// Line numbers (1-based) containing `ERROR` nodes in the parsed source.
     pub fn error_lines(self, source: &str) -> Vec<usize> {
-        let Some(tree) = self.parse(source) else {
-            return Vec::new();
-        };
-        let mut lines = Vec::new();
-        collect_error_lines(tree.root_node(), &mut lines);
+        let mut lines: Vec<usize> = self
+            .error_diagnostics(source)
+            .into_iter()
+            .map(|diagnostic| diagnostic.start_line)
+            .collect();
         lines.sort_unstable();
         lines.dedup();
         lines
     }
+
+    /// Source spans (0-based half-open bytes plus 1-based inclusive lines)
+    /// covered by tree-sitter `ERROR` nodes.
+    pub fn error_diagnostics(self, source: &str) -> Vec<SyntaxDiagnostic> {
+        let Some(tree) = self.parse(source) else {
+            return Vec::new();
+        };
+        let mut diagnostics = Vec::new();
+        collect_error_diagnostics(tree.root_node(), &mut diagnostics);
+        diagnostics.sort_by_key(|diagnostic| {
+            (
+                diagnostic.start_byte,
+                diagnostic.end_byte,
+                diagnostic.start_line,
+            )
+        });
+        diagnostics.dedup();
+        diagnostics
+    }
 }
 
-fn collect_error_lines(node: Node<'_>, lines: &mut Vec<usize>) {
+/// One tree-sitter syntax error with byte and line ranges.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SyntaxDiagnostic {
+    pub start_byte: usize,
+    pub end_byte: usize,
+    pub start_line: usize,
+    pub end_line: usize,
+}
+
+fn collect_error_diagnostics(node: Node<'_>, diagnostics: &mut Vec<SyntaxDiagnostic>) {
     if node.is_error() {
-        lines.push(node.start_position().row + 1);
+        let start = node.start_position();
+        let end = node.end_position();
+        let mut end_line = end.row + 1;
+        if end.column == 0 && end.row > start.row {
+            end_line = end.row;
+        }
+        diagnostics.push(SyntaxDiagnostic {
+            start_byte: node.start_byte(),
+            end_byte: node.end_byte(),
+            start_line: start.row + 1,
+            end_line,
+        });
         return;
     }
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
-        collect_error_lines(child, lines);
+        collect_error_diagnostics(child, diagnostics);
     }
 }
 

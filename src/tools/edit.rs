@@ -1,6 +1,6 @@
 //! `ripseek edit`: validated, atomic batch search/replace edits.
 
-use crate::ast::syntax::LanguageId;
+use crate::ast::syntax::{extract_symbols, LanguageId, Symbol, SyntaxDiagnostic};
 use crate::cli::EditArgs;
 use crate::index::graph;
 use crate::index::reuse::{
@@ -8,7 +8,8 @@ use crate::index::reuse::{
 };
 use crate::tools::{hash, hooks, memory, undo};
 use regex::Regex;
-use std::collections::{HashMap, HashSet};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::{self, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
@@ -19,45 +20,164 @@ static TEMP_COUNTER: AtomicUsize = AtomicUsize::new(0);
 /// Maximum LCS matrix cells before falling back to a linear-space `-/+` diff.
 const MAX_LCS_CELLS: usize = 250_000;
 
+const PLAN_PREFIX: &str = "rsp1";
+const PLAN_VERSION: u32 = 1;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct RawEdit {
     file: String,
     search: String,
     replace: String,
+    guards: EditGuards,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct EditGuards {
+    expected_hash: Option<String>,
+    expected_span: Option<ByteRange>,
+    expected_symbol: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+struct ByteRange {
+    start: usize,
+    end: usize,
+}
+
+struct PlanGuard {
+    expected_hash: String,
+    expected_span: ByteRange,
 }
 
 struct EditOp {
     number: usize,
     search: String,
     replace: String,
+    guards: EditGuards,
+    plan: Option<PlanGuard>,
 }
 
 struct FileEdits {
     path: PathBuf,
+    path_key: String,
     display: String,
     ops: Vec<EditOp>,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct TextMutation {
+    start: usize,
+    end: usize,
+    replacement_len: usize,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ResolvedOperation {
+    number: usize,
+    span: ByteRange,
+}
+
 struct AppliedFile {
     path: PathBuf,
+    path_key: String,
     display: String,
     original: String,
     updated: String,
+    original_hash: String,
     permissions: fs::Permissions,
     changed: bool,
+    mutations: Vec<TextMutation>,
+    resolutions: Vec<ResolvedOperation>,
 }
 
-/// Read and parse the JSON edit array from `--stdin` or `--patch-file`.
-fn read_payload(args: &EditArgs) -> Result<String, String> {
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct EditPlan {
+    version: u32,
+    operations: Vec<PlanOperation>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PlanOperation {
+    number: usize,
+    file: String,
+    path_key: String,
+    search: String,
+    replace: String,
+    expected_hash: String,
+    span: ByteRange,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct RangeReport {
+    start_byte: usize,
+    end_byte: usize,
+    start_line: usize,
+    end_line: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct EditConflict {
+    #[serde(rename = "type")]
+    record_type: &'static str,
+    kind: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cause: Option<&'static str>,
+    edit: usize,
+    file: String,
+    message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    expected_revision: Option<String>,
+    latest_revision: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    expected_range: Option<RangeReport>,
+    affected_range: Option<RangeReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    expected_symbol: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    actual_symbol: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    plan: Option<bool>,
+}
+
+/// Detailed edit failure used by MCP to expose structured conflict records.
+#[derive(Debug)]
+pub(crate) struct EditFailure {
+    pub message: String,
+    pub structured: Option<serde_json::Value>,
+}
+
+impl From<String> for EditFailure {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            structured: None,
+        }
+    }
+}
+
+/// Options shared by CLI and MCP edit entry points.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct EditOptions {
+    pub dry_run: bool,
+    pub plan: Option<String>,
+    /// Reject plan operations that resolve outside the supplied root.
+    pub confine_to_root: bool,
+}
+
+/// Read the optional JSON edit payload from `--stdin` or `--patch-file`.
+fn read_payload(args: &EditArgs) -> Result<Option<String>, String> {
     if args.stdin {
         let mut buffer = String::new();
         io::stdin()
             .read_to_string(&mut buffer)
             .map_err(|err| format!("failed to read edit JSON from stdin: {err}"))?;
-        Ok(buffer)
+        Ok(Some(buffer))
     } else if let Some(path) = &args.patch_file {
         fs::read_to_string(path)
+            .map(Some)
             .map_err(|err| format!("failed to read edit patch file {}: {err}", path.display()))
+    } else if args.plan.is_some() {
+        Ok(None)
     } else {
         Err("provide --stdin or --patch-file <PATH>".to_string())
     }
@@ -80,13 +200,214 @@ fn parse_edits(json: &str) -> Result<Vec<RawEdit>, String> {
             return Err(format!("edit #{}: 'search' must not be empty", index + 1));
         }
         let replace = required_string(object, "replace", index)?;
+        let guards = parse_guards(object, index)?;
         edits.push(RawEdit {
             file,
             search,
             replace,
+            guards,
         });
     }
     Ok(edits)
+}
+
+fn parse_guards(
+    object: &serde_json::Map<String, serde_json::Value>,
+    index: usize,
+) -> Result<EditGuards, String> {
+    let expected_hash = match object.get("expected_hash") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(raw)) => Some(normalize_expected_hash(raw, index)?),
+        Some(_) => {
+            return Err(format!(
+                "edit #{}: 'expected_hash' must be a string",
+                index + 1
+            ))
+        }
+    };
+    let expected_span = match object.get("expected_span") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(value) => Some(parse_expected_span(value, index)?),
+    };
+    let expected_symbol = match object.get("expected_symbol") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(value)) => {
+            if value.trim().is_empty() {
+                return Err(format!(
+                    "edit #{}: 'expected_symbol' must not be empty",
+                    index + 1
+                ));
+            }
+            Some(value.clone())
+        }
+        Some(_) => {
+            return Err(format!(
+                "edit #{}: 'expected_symbol' must be a string",
+                index + 1
+            ))
+        }
+    };
+    Ok(EditGuards {
+        expected_hash,
+        expected_span,
+        expected_symbol,
+    })
+}
+
+fn normalize_expected_hash(raw: &str, index: usize) -> Result<String, String> {
+    let mut value = raw.trim();
+    if let Some(rest) = value.strip_prefix('@') {
+        value = rest;
+    }
+    if let Some(rest) = value.strip_prefix("sha256:") {
+        value = rest;
+    }
+    let value = value.to_ascii_lowercase();
+    if !(12..=64).contains(&value.len()) || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(format!(
+            "edit #{}: 'expected_hash' must be 12-64 hex characters (optional @ or sha256: prefix)",
+            index + 1
+        ));
+    }
+    Ok(value)
+}
+
+fn parse_expected_span(value: &serde_json::Value, index: usize) -> Result<ByteRange, String> {
+    let invalid = || {
+        format!(
+            "edit #{}: 'expected_span' must be {{start, end}} byte offsets or [start, end]",
+            index + 1
+        )
+    };
+    match value {
+        serde_json::Value::Object(object) => {
+            let start = span_endpoint(object, "start", "start_byte").ok_or_else(invalid)?;
+            let end = span_endpoint(object, "end", "end_byte").ok_or_else(invalid)?;
+            if start > end {
+                return Err(format!(
+                    "edit #{}: 'expected_span' start must be <= end",
+                    index + 1
+                ));
+            }
+            Ok(ByteRange { start, end })
+        }
+        serde_json::Value::Array(array) if array.len() == 2 => {
+            let start = json_offset(&array[0]).ok_or_else(invalid)?;
+            let end = json_offset(&array[1]).ok_or_else(invalid)?;
+            if start > end {
+                return Err(format!(
+                    "edit #{}: 'expected_span' start must be <= end",
+                    index + 1
+                ));
+            }
+            Ok(ByteRange { start, end })
+        }
+        _ => Err(invalid()),
+    }
+}
+
+fn span_endpoint(
+    object: &serde_json::Map<String, serde_json::Value>,
+    primary: &str,
+    alias: &str,
+) -> Option<usize> {
+    object
+        .get(primary)
+        .or_else(|| object.get(alias))
+        .and_then(json_offset)
+}
+
+fn json_offset(value: &serde_json::Value) -> Option<usize> {
+    let number = value.as_u64()?;
+    usize::try_from(number).ok()
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &byte in bytes {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn hex_decode(text: &str) -> Result<Vec<u8>, String> {
+    if text.len() % 2 != 0 {
+        return Err("plan payload has an odd hex length".to_string());
+    }
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    let digit = |byte: u8| -> Option<u8> {
+        match byte {
+            b'0'..=b'9' => Some(byte - b'0'),
+            b'a'..=b'f' => Some(byte - b'a' + 10),
+            b'A'..=b'F' => Some(byte - b'A' + 10),
+            _ => None,
+        }
+    };
+    let (pairs, _) = bytes.as_chunks::<2>();
+    for pair in pairs {
+        let high = digit(pair[0]).ok_or_else(|| "plan payload is not valid hex".to_string())?;
+        let low = digit(pair[1]).ok_or_else(|| "plan payload is not valid hex".to_string())?;
+        out.push((high << 4) | low);
+    }
+    Ok(out)
+}
+
+fn encode_plan(plan: &EditPlan) -> Result<String, String> {
+    let payload =
+        serde_json::to_vec(plan).map_err(|err| format!("failed to encode edit plan: {err}"))?;
+    let checksum = hash::hash_bytes(&payload);
+    Ok(format!("{PLAN_PREFIX}.{}.{checksum}", hex_encode(&payload)))
+}
+
+fn decode_plan(token: &str) -> Result<EditPlan, String> {
+    let token = token.trim();
+    let mut parts = token.split('.');
+    let prefix = parts.next();
+    let payload_hex = parts.next();
+    let checksum = parts.next();
+    if prefix != Some(PLAN_PREFIX)
+        || payload_hex.is_none()
+        || checksum.is_none()
+        || parts.next().is_some()
+    {
+        return Err("invalid edit plan token (expected rsp1.<payload>.<checksum>)".to_string());
+    }
+    let payload = hex_decode(payload_hex.unwrap_or_default())
+        .map_err(|err| format!("invalid edit plan token: {err}"))?;
+    let actual_checksum = hash::hash_bytes(&payload);
+    if checksum != Some(actual_checksum.as_str()) {
+        return Err("invalid edit plan token: checksum mismatch".to_string());
+    }
+    let plan: EditPlan = serde_json::from_slice(&payload)
+        .map_err(|err| format!("invalid edit plan token: {err}"))?;
+    if plan.version != PLAN_VERSION {
+        return Err(format!(
+            "unsupported edit plan version {} (expected {PLAN_VERSION})",
+            plan.version
+        ));
+    }
+    for (index, operation) in plan.operations.iter().enumerate() {
+        if operation.number != index + 1 {
+            return Err(
+                "invalid edit plan token: operation numbers are not contiguous".to_string(),
+            );
+        }
+        if operation.span.start > operation.span.end {
+            return Err("invalid edit plan token: span start exceeds end".to_string());
+        }
+        if !(12..=64).contains(&operation.expected_hash.len())
+            || !operation
+                .expected_hash
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit())
+        {
+            return Err("invalid edit plan token: malformed expected hash".to_string());
+        }
+    }
+    Ok(plan)
 }
 
 fn required_string(
@@ -102,6 +423,20 @@ fn required_string(
             index + 1
         )),
     }
+}
+
+/// Canonical cross-platform identity stored in edit plans.
+fn canonical_path_key(path: &Path) -> String {
+    path.to_string_lossy().replace('\\', "/")
+}
+
+fn hash_matches(actual_full: &str, expected: &str) -> bool {
+    let actual = actual_full.to_ascii_lowercase();
+    let expected = expected.to_ascii_lowercase();
+    if actual == expected {
+        return true;
+    }
+    expected.len() < actual.len() && actual.starts_with(&expected)
 }
 
 /// Group edits by canonical file path while preserving first-seen order and
@@ -130,7 +465,8 @@ fn group_edits(edits: Vec<RawEdit>, root: &Path) -> Result<Vec<FileEdits>, Strin
                 let created = files.len();
                 index.insert(canonical.clone(), created);
                 files.push(FileEdits {
-                    path: canonical,
+                    path: canonical.clone(),
+                    path_key: canonical_path_key(&canonical),
                     display: edit.file.clone(),
                     ops: Vec::new(),
                 });
@@ -141,6 +477,8 @@ fn group_edits(edits: Vec<RawEdit>, root: &Path) -> Result<Vec<FileEdits>, Strin
             number,
             search: edit.search,
             replace: edit.replace,
+            guards: edit.guards,
+            plan: None,
         });
     }
 
@@ -148,6 +486,303 @@ fn group_edits(edits: Vec<RawEdit>, root: &Path) -> Result<Vec<FileEdits>, Strin
         Ok(files)
     } else {
         Err(errors.join("\n"))
+    }
+}
+
+fn plan_to_raw_edits(plan: &EditPlan) -> Vec<RawEdit> {
+    plan.operations
+        .iter()
+        .map(|operation| RawEdit {
+            file: operation.file.clone(),
+            search: operation.search.clone(),
+            replace: operation.replace.clone(),
+            guards: EditGuards::default(),
+        })
+        .collect()
+}
+
+fn edit_conflict(
+    number: usize,
+    file: &str,
+    kind: &'static str,
+    message: String,
+    latest_revision: &str,
+) -> EditConflict {
+    EditConflict {
+        record_type: "edit_conflict",
+        kind,
+        cause: None,
+        edit: number,
+        file: file.to_string(),
+        message,
+        expected_revision: None,
+        latest_revision: latest_revision.to_string(),
+        expected_range: None,
+        affected_range: None,
+        expected_symbol: None,
+        actual_symbol: None,
+        plan: None,
+    }
+}
+
+#[derive(Default)]
+struct ConflictLog {
+    lines: Vec<String>,
+    records: Vec<EditConflict>,
+}
+
+impl ConflictLog {
+    fn push(&mut self, record: EditConflict) {
+        self.lines.push(record.message.clone());
+        self.records.push(record);
+    }
+
+    fn is_empty(&self) -> bool {
+        self.lines.is_empty()
+    }
+}
+
+fn structured_conflict_value(records: &[EditConflict]) -> Option<serde_json::Value> {
+    if records.is_empty() {
+        return None;
+    }
+    Some(serde_json::json!({
+        "type": "edit_conflict",
+        "conflicts": records,
+    }))
+}
+
+fn conflict_failure(errors: Vec<String>, records: Vec<EditConflict>) -> EditFailure {
+    let mut problems = errors;
+    if !records.is_empty() {
+        for record in &records {
+            problems.push(record.message.clone());
+        }
+    }
+    let message = format!(
+        "edit aborted ({} problem(s)); no files were modified:\n{}",
+        problems.len(),
+        problems.join("\n")
+    );
+    EditFailure {
+        message,
+        structured: structured_conflict_value(&records),
+    }
+}
+
+fn current_match_span(content: &str, search: &str, fallback: ByteRange) -> ByteRange {
+    let positions = occurrence_positions(content, search);
+    if positions.len() == 1 {
+        let start = positions[0];
+        ByteRange {
+            start,
+            end: start + search.len(),
+        }
+    } else {
+        fallback
+    }
+}
+
+fn live_file_details(
+    path: &Path,
+    planned_span: Option<ByteRange>,
+    search: Option<&str>,
+) -> (
+    String,
+    Option<String>,
+    Option<RangeReport>,
+    Option<RangeReport>,
+) {
+    let content = fs::read_to_string(path).ok();
+    let latest = content
+        .as_deref()
+        .map(|text| hash::hash_bytes(text.as_bytes()))
+        .or_else(|| live_file_hash(path))
+        .unwrap_or_default();
+    let full = content.as_deref().map(|text| {
+        range_report(
+            text,
+            ByteRange {
+                start: 0,
+                end: text.len(),
+            },
+        )
+    });
+    let expected = match (content.as_deref(), planned_span) {
+        (Some(text), Some(span)) => Some(range_report(text, span)),
+        _ => None,
+    };
+    let affected = match (content.as_deref(), planned_span) {
+        (Some(text), Some(fallback)) => Some(range_report(
+            text,
+            current_match_span(text, search.unwrap_or(""), fallback),
+        )),
+        _ => full,
+    };
+    (latest, content, expected, affected)
+}
+
+fn validate_payload_against_plan(
+    raw_edits: &[RawEdit],
+    plan: &EditPlan,
+    root: &Path,
+) -> Result<(), EditFailure> {
+    let mut conflicts = Vec::new();
+    if raw_edits.len() != plan.operations.len() {
+        let number = raw_edits.len().min(plan.operations.len()) + 1;
+        let planned = plan.operations.get(number - 1);
+        let payload_edit = raw_edits.get(number - 1);
+        let file = planned
+            .map(|operation| operation.file.clone())
+            .or_else(|| payload_edit.map(|edit| edit.file.clone()))
+            .unwrap_or_default();
+        let target = planned
+            .map(|operation| PathBuf::from(&operation.path_key))
+            .or_else(|| {
+                payload_edit.map(|edit| {
+                    let path = PathBuf::from(&edit.file);
+                    if path.is_relative() {
+                        root.join(path)
+                    } else {
+                        path
+                    }
+                })
+            })
+            .and_then(|path| fs::canonicalize(&path).ok());
+        let (latest, _content, expected, affected) = match target.as_deref() {
+            Some(path) => live_file_details(
+                path,
+                planned.map(|operation| operation.span),
+                planned.map(|operation| operation.search.as_str()),
+            ),
+            None => (String::new(), None, None, None),
+        };
+        let mut record = edit_conflict(
+            number,
+            &file,
+            "plan_mismatch",
+            format!(
+                "conflict: edit plan mismatch: payload has {} operation(s) but plan has {}; no files were modified",
+                raw_edits.len(),
+                plan.operations.len()
+            ),
+            &latest,
+        );
+        record.cause = Some("payload");
+        record.plan = Some(true);
+        if let Some(planned) = planned {
+            record.expected_revision = Some(planned.expected_hash.clone());
+        }
+        record.expected_range = expected;
+        record.affected_range = affected;
+        conflicts.push(record);
+    } else {
+        for (index, (edit, planned)) in raw_edits.iter().zip(&plan.operations).enumerate() {
+            let number = index + 1;
+            let mut input_path = PathBuf::from(&edit.file);
+            if input_path.is_relative() {
+                input_path = root.join(&input_path);
+            }
+            let canonical = fs::canonicalize(&input_path)
+                .map_err(|err| format!("error: edit #{number}: {}: {err}", edit.file))?;
+            let path_key = canonical_path_key(&canonical);
+            if path_key != planned.path_key
+                || edit.search != planned.search
+                || edit.replace != planned.replace
+            {
+                let (latest, _content, expected, affected) =
+                    live_file_details(&canonical, Some(planned.span), Some(&planned.search));
+                let mut record = edit_conflict(
+                    number,
+                    &planned.file,
+                    "plan_mismatch",
+                    format!(
+                        "conflict: edit #{number} in {}: payload does not match the edit plan; no files were modified",
+                        planned.file
+                    ),
+                    &latest,
+                );
+                record.cause = Some("payload");
+                record.expected_revision = Some(planned.expected_hash.clone());
+                record.expected_range = if path_key == planned.path_key {
+                    expected
+                } else {
+                    None
+                };
+                record.affected_range = affected;
+                record.plan = Some(true);
+                conflicts.push(record);
+            }
+        }
+    }
+    if conflicts.is_empty() {
+        Ok(())
+    } else {
+        Err(conflict_failure(Vec::new(), conflicts))
+    }
+}
+
+fn attach_plan_guards(file_groups: &mut [FileEdits], plan: &EditPlan) -> Result<(), EditFailure> {
+    let by_number: HashMap<usize, &PlanOperation> = plan
+        .operations
+        .iter()
+        .map(|operation| (operation.number, operation))
+        .collect();
+    let mut conflicts = Vec::new();
+    for file in file_groups.iter_mut() {
+        for op in file.ops.iter_mut() {
+            let Some(planned) = by_number.get(&op.number).copied() else {
+                let (latest, _content, _expected, affected) =
+                    live_file_details(&file.path, None, None);
+                let mut record = edit_conflict(
+                    op.number,
+                    &file.display,
+                    "plan_mismatch",
+                    format!(
+                        "conflict: edit #{} in {}: plan has no matching operation; no files were modified",
+                        op.number, file.display
+                    ),
+                    &latest,
+                );
+                record.cause = Some("operations");
+                record.affected_range = affected;
+                record.plan = Some(true);
+                conflicts.push(record);
+                continue;
+            };
+            if planned.path_key != file.path_key {
+                let (latest, _content, _expected, affected) =
+                    live_file_details(&file.path, None, None);
+                let mut record = edit_conflict(
+                    op.number,
+                    &file.display,
+                    "plan_mismatch",
+                    format!(
+                        "conflict: edit #{} in {}: plan path does not match target; no files were modified",
+                        op.number, file.display
+                    ),
+                    &latest,
+                );
+                record.cause = Some("path");
+                record.expected_revision = Some(planned.expected_hash.clone());
+                record.expected_range = fs::read_to_string(&planned.path_key)
+                    .ok()
+                    .map(|text| range_report(&text, planned.span));
+                record.affected_range = affected;
+                record.plan = Some(true);
+                conflicts.push(record);
+                continue;
+            }
+            op.plan = Some(PlanGuard {
+                expected_hash: planned.expected_hash.clone(),
+                expected_span: planned.span,
+            });
+        }
+    }
+    if conflicts.is_empty() {
+        Ok(())
+    } else {
+        Err(conflict_failure(Vec::new(), conflicts))
     }
 }
 
@@ -217,6 +852,31 @@ fn line_numbers(text: &str, positions: &[usize]) -> Vec<usize> {
     lines
 }
 
+fn line_number_at(text: &str, offset: usize) -> usize {
+    let clamped = offset.min(text.len());
+    1 + text.as_bytes()[..clamped]
+        .iter()
+        .filter(|&&byte| byte == b'\n')
+        .count()
+}
+
+fn range_report(text: &str, span: ByteRange) -> RangeReport {
+    let start = span.start.min(text.len());
+    let end = span.end.min(text.len()).max(start);
+    let start_line = line_number_at(text, start);
+    let end_line = if end > start {
+        line_number_at(text, end.saturating_sub(1))
+    } else {
+        start_line
+    };
+    RangeReport {
+        start_byte: span.start,
+        end_byte: span.end,
+        start_line,
+        end_line,
+    }
+}
+
 fn preview(search: &str) -> String {
     let single_line = search.split_whitespace().collect::<Vec<_>>().join(" ");
     let mut chars = single_line.chars();
@@ -228,13 +888,21 @@ fn preview(search: &str) -> String {
     }
 }
 
-fn apply_single(text: &mut String, op: &EditOp, display: &str, conflicts: &mut Vec<String>) {
+struct MatchFailure {
+    kind: &'static str,
+    message: String,
+    current_span: Option<ByteRange>,
+}
+
+fn resolve_match(text: &str, op: &EditOp, display: &str) -> Result<ByteRange, MatchFailure> {
     let exact = occurrence_positions(text, &op.search);
     match exact.len() {
         1 => {
             let position = exact[0];
-            text.replace_range(position..position + op.search.len(), &op.replace);
-            return;
+            return Ok(ByteRange {
+                start: position,
+                end: position + op.search.len(),
+            });
         }
         count if count > 1 => {
             let lines = line_numbers(text, &exact)
@@ -242,24 +910,33 @@ fn apply_single(text: &mut String, op: &EditOp, display: &str, conflicts: &mut V
                 .map(usize::to_string)
                 .collect::<Vec<_>>()
                 .join(", ");
-            conflicts.push(format!(
-                "conflict: edit #{} in {display}: search matched {count} times at line(s) {lines}: {}",
-                op.number,
-                preview(&op.search)
-            ));
-            return;
+            let end = exact
+                .last()
+                .copied()
+                .unwrap_or_default()
+                .saturating_add(op.search.len());
+            return Err(MatchFailure {
+                kind: "ambiguous_match",
+                message: format!(
+                    "conflict: edit #{} in {display}: search matched {count} times at line(s) {lines}: {}",
+                    op.number,
+                    preview(&op.search)
+                ),
+                current_span: Some(ByteRange {
+                    start: exact[0],
+                    end,
+                }),
+            });
         }
         _ => {}
     }
 
     // Whitespace-normalized fallback, attempted only after an exact miss.
-    let pattern = match build_whitespace_pattern(&op.search) {
-        Ok(pattern) => pattern,
-        Err(err) => {
-            conflicts.push(format!("conflict: edit #{} in {display}: {err}", op.number));
-            return;
-        }
-    };
+    let pattern = build_whitespace_pattern(&op.search).map_err(|err| MatchFailure {
+        kind: "not_found",
+        message: format!("conflict: edit #{} in {display}: {err}", op.number),
+        current_span: None,
+    })?;
     let matches: Vec<(usize, usize)> = pattern
         .find_iter(text)
         .map(|found| (found.start(), found.end()))
@@ -267,15 +944,17 @@ fn apply_single(text: &mut String, op: &EditOp, display: &str, conflicts: &mut V
     match matches.len() {
         1 => {
             let (start, end) = matches[0];
-            text.replace_range(start..end, &op.replace);
+            Ok(ByteRange { start, end })
         }
-        0 => {
-            conflicts.push(format!(
+        0 => Err(MatchFailure {
+            kind: "not_found",
+            message: format!(
                 "conflict: edit #{} in {display}: search not found (0 matches): {}",
                 op.number,
                 preview(&op.search)
-            ));
-        }
+            ),
+            current_span: None,
+        }),
         count => {
             let positions: Vec<usize> = matches.iter().map(|(start, _)| *start).collect();
             let lines = line_numbers(text, &positions)
@@ -283,18 +962,332 @@ fn apply_single(text: &mut String, op: &EditOp, display: &str, conflicts: &mut V
                 .map(usize::to_string)
                 .collect::<Vec<_>>()
                 .join(", ");
-            conflicts.push(format!(
-                "conflict: edit #{} in {display}: whitespace-normalized search matched {count} times at line(s) {lines}: {}",
-                op.number,
-                preview(&op.search)
-            ));
+            let start = matches[0].0;
+            let end = matches.last().map(|(_, end)| *end).unwrap_or(start);
+            Err(MatchFailure {
+                kind: "ambiguous_match",
+                message: format!(
+                    "conflict: edit #{} in {display}: whitespace-normalized search matched {count} times at line(s) {lines}: {}",
+                    op.number,
+                    preview(&op.search)
+                ),
+                current_span: Some(ByteRange { start, end }),
+            })
         }
     }
 }
 
+fn map_pos_to_original(position: usize, mutations: &[TextMutation]) -> usize {
+    let mut pos = position;
+    for mutation in mutations.iter().rev() {
+        let replaced_end = mutation.start + mutation.replacement_len;
+        if pos <= mutation.start {
+            continue;
+        }
+        if pos >= replaced_end {
+            let original_len = mutation.end.saturating_sub(mutation.start);
+            pos = pos - mutation.replacement_len + original_len;
+        } else {
+            pos = mutation.start;
+        }
+    }
+    pos
+}
+
+fn map_span_to_original(span: ByteRange, mutations: &[TextMutation]) -> ByteRange {
+    let start = map_pos_to_original(span.start, mutations);
+    let end = map_pos_to_original(span.end, mutations).max(start);
+    ByteRange { start, end }
+}
+
+fn map_pos_forward(position: usize, mutation: &TextMutation) -> usize {
+    if mutation.start == mutation.end {
+        return if position < mutation.start {
+            position
+        } else {
+            position + mutation.replacement_len
+        };
+    }
+    if position <= mutation.start {
+        position
+    } else if position >= mutation.end {
+        position - (mutation.end - mutation.start) + mutation.replacement_len
+    } else {
+        mutation.start + (position - mutation.start).min(mutation.replacement_len)
+    }
+}
+
+fn map_span_forward(span: ByteRange, mutations: &[TextMutation]) -> Option<ByteRange> {
+    let mut span = span;
+    for mutation in mutations {
+        let overlaps = if mutation.start == mutation.end {
+            span.start < mutation.start && mutation.start < span.end
+        } else {
+            mutation.start < span.end && span.start < mutation.end
+        };
+        if overlaps {
+            return None;
+        }
+        if mutation.start == mutation.end {
+            let length = mutation.replacement_len;
+            if mutation.start <= span.start {
+                span.start += length;
+            }
+            if mutation.start < span.end {
+                span.end += length;
+            }
+            if span.end < span.start {
+                span.end = span.start;
+            }
+        } else {
+            span.start = map_pos_forward(span.start, mutation);
+            span.end = map_pos_forward(span.end, mutation);
+            if span.end < span.start {
+                span.end = span.start;
+            }
+        }
+    }
+    Some(span)
+}
+
+fn map_preexisting_diagnostics(
+    diagnostics: Vec<SyntaxDiagnostic>,
+    mutations: &[TextMutation],
+) -> Vec<ByteRange> {
+    diagnostics
+        .into_iter()
+        .filter_map(|diagnostic| {
+            map_span_forward(
+                ByteRange {
+                    start: diagnostic.start_byte,
+                    end: diagnostic.end_byte,
+                },
+                mutations,
+            )
+        })
+        .collect()
+}
+
+fn enclosing_symbol_name(symbols: &[Symbol], span: ByteRange) -> Option<String> {
+    symbols
+        .iter()
+        .filter(|symbol| !symbol.is_import())
+        .filter(|symbol| symbol.start_byte <= span.start && span.end <= symbol.end_byte)
+        .min_by_key(|symbol| symbol.end_byte.saturating_sub(symbol.start_byte))
+        .and_then(|symbol| symbol.name.clone())
+}
+
+struct FileContext<'a> {
+    original: &'a str,
+    original_hash: &'a str,
+    symbols: Option<&'a [Symbol]>,
+    display: &'a str,
+}
+
+fn apply_operation(
+    text: &mut String,
+    context: &FileContext<'_>,
+    op: &EditOp,
+    mutations: &mut Vec<TextMutation>,
+    conflicts: &mut ConflictLog,
+) -> Option<ByteRange> {
+    let FileContext {
+        original,
+        original_hash,
+        symbols,
+        display,
+    } = *context;
+    let match_result = resolve_match(text, op, display);
+    let current_span = match &match_result {
+        Ok(span) => Some(*span),
+        Err(failure) => failure.current_span,
+    };
+    let mapped_span = current_span.map(|span| map_span_to_original(span, mutations.as_slice()));
+    let affected = Some(
+        mapped_span
+            .map(|span| range_report(original, span))
+            .unwrap_or_else(|| {
+                range_report(
+                    original,
+                    ByteRange {
+                        start: 0,
+                        end: original.len(),
+                    },
+                )
+            }),
+    );
+
+    if let Some(plan) = &op.plan {
+        if !hash_matches(original_hash, &plan.expected_hash) {
+            let mut record = edit_conflict(
+                op.number,
+                display,
+                "stale_plan",
+                format!(
+                    "conflict: edit #{} in {display}: edit plan is stale (expected revision @{} but latest is @{}); no files were modified",
+                    op.number,
+                    hash::short_hash(&plan.expected_hash),
+                    hash::short_hash(original_hash)
+                ),
+                original_hash,
+            );
+            record.cause = Some("revision");
+            record.expected_revision = Some(plan.expected_hash.clone());
+            record.affected_range = affected;
+            record.plan = Some(true);
+            conflicts.push(record);
+            return None;
+        }
+    }
+
+    if let Some(expected_hash) = &op.guards.expected_hash {
+        if !hash_matches(original_hash, expected_hash) {
+            let mut record = edit_conflict(
+                op.number,
+                display,
+                "revision_mismatch",
+                format!(
+                    "conflict: edit #{} in {display}: expected revision {} but latest is {}; no files were modified",
+                    op.number,
+                    expected_hash,
+                    original_hash
+                ),
+                original_hash,
+            );
+            record.expected_revision = Some(expected_hash.clone());
+            record.affected_range = affected;
+            conflicts.push(record);
+            return None;
+        }
+    }
+
+    let span = match match_result {
+        Ok(span) => span,
+        Err(failure) => {
+            let mut record = edit_conflict(
+                op.number,
+                display,
+                failure.kind,
+                failure.message,
+                original_hash,
+            );
+            record.affected_range = affected;
+            if let Some(plan) = &op.plan {
+                record.expected_revision = Some(plan.expected_hash.clone());
+            }
+            conflicts.push(record);
+            return None;
+        }
+    };
+    let original_span = map_span_to_original(span, mutations.as_slice());
+    let expected_range = Some(range_report(original, original_span));
+    let affected = Some(range_report(original, original_span));
+
+    if let Some(plan) = &op.plan {
+        if plan.expected_span != original_span {
+            let mut record = edit_conflict(
+                op.number,
+                display,
+                "stale_plan",
+                format!(
+                    "conflict: edit #{} in {display}: edit plan span is stale (expected byte {}..{} but latest match is {}..{}); no files were modified",
+                    op.number,
+                    plan.expected_span.start,
+                    plan.expected_span.end,
+                    original_span.start,
+                    original_span.end
+                ),
+                original_hash,
+            );
+            record.cause = Some("span");
+            record.expected_revision = Some(plan.expected_hash.clone());
+            record.expected_range = Some(range_report(original, plan.expected_span));
+            record.affected_range = affected;
+            record.plan = Some(true);
+            conflicts.push(record);
+            return None;
+        }
+    }
+
+    if let Some(expected_span) = op.guards.expected_span {
+        if expected_span != original_span {
+            let mut record = edit_conflict(
+                op.number,
+                display,
+                "span_mismatch",
+                format!(
+                    "conflict: edit #{} in {display}: expected span {}..{} but resolved match is {}..{}; no files were modified",
+                    op.number,
+                    expected_span.start,
+                    expected_span.end,
+                    original_span.start,
+                    original_span.end
+                ),
+                original_hash,
+            );
+            record.expected_revision = op.guards.expected_hash.clone();
+            record.expected_range = Some(range_report(original, expected_span));
+            record.affected_range = affected;
+            conflicts.push(record);
+            return None;
+        }
+    }
+
+    if let Some(expected_symbol) = &op.guards.expected_symbol {
+        let actual_symbol =
+            symbols.and_then(|symbols| enclosing_symbol_name(symbols, original_span));
+        if actual_symbol.as_deref() != Some(expected_symbol.as_str()) {
+            let mut record = edit_conflict(
+                op.number,
+                display,
+                "symbol_mismatch",
+                format!(
+                    "conflict: edit #{} in {display}: expected enclosing symbol '{}' but found {}; no files were modified",
+                    op.number,
+                    expected_symbol,
+                    actual_symbol
+                        .as_deref()
+                        .map(|name| format!("'{name}'"))
+                        .unwrap_or_else(|| "none".to_string())
+                ),
+                original_hash,
+            );
+            record.expected_revision = op.guards.expected_hash.clone();
+            record.expected_range = expected_range;
+            record.affected_range = affected;
+            record.expected_symbol = Some(expected_symbol.clone());
+            record.actual_symbol = actual_symbol;
+            conflicts.push(record);
+            return None;
+        }
+    }
+
+    text.replace_range(span.start..span.end, &op.replace);
+    mutations.push(TextMutation {
+        start: span.start,
+        end: span.end,
+        replacement_len: op.replace.len(),
+    });
+    Some(original_span)
+}
+
+#[cfg(test)]
+fn apply_single(text: &mut String, op: &EditOp, display: &str, conflicts: &mut ConflictLog) {
+    let original = text.clone();
+    let original_hash = hash::hash_bytes(original.as_bytes());
+    let mut mutations = Vec::new();
+    let context = FileContext {
+        original: &original,
+        original_hash: &original_hash,
+        symbols: None,
+        display,
+    };
+    let _ = apply_operation(text, &context, op, &mut mutations, conflicts);
+}
+
 fn apply_file(
     file: &FileEdits,
-    conflicts: &mut Vec<String>,
+    conflicts: &mut ConflictLog,
     errors: &mut Vec<String>,
 ) -> Option<AppliedFile> {
     let original = match fs::read_to_string(&file.path) {
@@ -311,30 +1304,103 @@ fn apply_file(
             return None;
         }
     };
+    let original_hash = hash::hash_bytes(original.as_bytes());
+    let language = LanguageId::from_path(&file.path);
+    let symbols = language.map(|language| extract_symbols(&original, language));
     let mut updated = original.clone();
+    let mut mutations = Vec::new();
+    let mut resolutions = Vec::new();
+    let context = FileContext {
+        original: &original,
+        original_hash: &original_hash,
+        symbols: symbols.as_deref(),
+        display: &file.display,
+    };
     for op in &file.ops {
-        apply_single(&mut updated, op, &file.display, conflicts);
+        if let Some(span) = apply_operation(&mut updated, &context, op, &mut mutations, conflicts) {
+            resolutions.push(ResolvedOperation {
+                number: op.number,
+                span,
+            });
+        }
     }
     let changed = updated != original;
     Some(AppliedFile {
         path: file.path.clone(),
+        path_key: file.path_key.clone(),
         display: file.display.clone(),
         original,
         updated,
+        original_hash,
         permissions,
         changed,
+        mutations,
+        resolutions,
     })
+}
+
+fn plan_from_applied(file_groups: &[FileEdits], applied_files: &[AppliedFile]) -> EditPlan {
+    let mut operations = Vec::new();
+    for group in file_groups {
+        let Some(applied) = applied_files
+            .iter()
+            .find(|file| file.path_key == group.path_key)
+        else {
+            continue;
+        };
+        for op in &group.ops {
+            let Some(resolved) = applied
+                .resolutions
+                .iter()
+                .find(|resolved| resolved.number == op.number)
+            else {
+                continue;
+            };
+            operations.push(PlanOperation {
+                number: op.number,
+                file: group.display.clone(),
+                path_key: group.path_key.clone(),
+                search: op.search.clone(),
+                replace: op.replace.clone(),
+                expected_hash: applied.original_hash.clone(),
+                span: resolved.span,
+            });
+        }
+    }
+    operations.sort_by_key(|operation| operation.number);
+    EditPlan {
+        version: PLAN_VERSION,
+        operations,
+    }
+}
+
+fn diagnostics_overlap(left: &ByteRange, right: &ByteRange) -> bool {
+    if left.start == left.end || right.start == right.end {
+        left.start <= right.end && right.start <= left.end
+    } else {
+        left.start < right.end && right.start < left.end
+    }
 }
 
 fn introduced_syntax_errors(file: &AppliedFile) -> Vec<usize> {
     let Some(language) = LanguageId::from_path(&file.path) else {
         return Vec::new();
     };
-    let before: HashSet<usize> = language.error_lines(&file.original).into_iter().collect();
+    let before =
+        map_preexisting_diagnostics(language.error_diagnostics(&file.original), &file.mutations);
     let mut introduced: Vec<usize> = language
-        .error_lines(&file.updated)
+        .error_diagnostics(&file.updated)
         .into_iter()
-        .filter(|line| !before.contains(line))
+        .filter(|diagnostic| {
+            let current = ByteRange {
+                start: diagnostic.start_byte,
+                end: diagnostic.end_byte,
+            };
+            !before
+                .iter()
+                .any(|moved| diagnostics_overlap(moved, &current))
+        })
+        .map(|diagnostic| diagnostic.start_line)
         .collect();
     introduced.sort_unstable();
     introduced.dedup();
@@ -752,6 +1818,8 @@ pub struct EditOutcome {
     pub facts: Vec<memory::Fact>,
     pub batch_id: Option<String>,
     pub error: Option<String>,
+    /// Reusable dry-run plan token (`rsp1.<payload>.<checksum>`).
+    pub plan: Option<String>,
 }
 
 /// Entry point for `ripseek edit`.
@@ -760,14 +1828,21 @@ pub fn run(args: EditArgs) -> Result<(), String> {
     let root = std::env::current_dir()
         .map_err(|err| format!("failed to determine current directory: {err}"))?;
     let mut diagnostics = args.timings.then(|| ReuseDiagnostics::new("edit"));
-    let outcome = apply_edits_with_diagnostics(
+    let options = EditOptions {
+        dry_run: args.dry_run,
+        plan: args.plan.clone(),
+        confine_to_root: false,
+    };
+    let outcome = apply_edits_detailed(
         &root,
-        &payload,
+        payload.as_deref(),
         args.no_hooks,
         args.rollback_on_hook_fail,
         None,
         diagnostics.as_mut(),
-    )?;
+        &options,
+    )
+    .map_err(|failure| failure.message)?;
 
     let stdout = io::stdout();
     let mut out = BufWriter::new(stdout.lock());
@@ -782,6 +1857,9 @@ pub fn run(args: EditArgs) -> Result<(), String> {
     }
     for fact in &outcome.facts {
         eprintln!("fact [{}] {}", fact.glob, fact.fact);
+    }
+    if let Some(plan) = &outcome.plan {
+        eprintln!("plan: {plan}");
     }
     if let Some(diagnostics) = diagnostics.as_mut() {
         diagnostics.finish();
@@ -812,35 +1890,105 @@ pub(crate) fn apply_edits_with_provider(
     rollback_on_hook_fail: bool,
     provider: Option<&dyn WarmIndexProvider>,
 ) -> Result<EditOutcome, String> {
-    apply_edits_with_diagnostics(
+    apply_edits_detailed(
+        root,
+        Some(payload),
+        no_hooks,
+        rollback_on_hook_fail,
+        provider,
+        None,
+        &EditOptions::default(),
+    )
+    .map_err(|failure| failure.message)
+}
+
+/// Apply edits or a reusable plan, returning typed conflict metadata for MCP.
+pub(crate) fn apply_edits_with_options(
+    root: &Path,
+    payload: Option<&str>,
+    no_hooks: bool,
+    rollback_on_hook_fail: bool,
+    provider: Option<&dyn WarmIndexProvider>,
+    options: &EditOptions,
+) -> Result<EditOutcome, EditFailure> {
+    apply_edits_detailed(
         root,
         payload,
         no_hooks,
         rollback_on_hook_fail,
         provider,
         None,
+        options,
     )
 }
 
-fn apply_edits_with_diagnostics(
+fn apply_edits_detailed(
     root: &Path,
-    payload: &str,
+    payload: Option<&str>,
     no_hooks: bool,
     rollback_on_hook_fail: bool,
     provider: Option<&dyn WarmIndexProvider>,
     diagnostics: Option<&mut ReuseDiagnostics>,
-) -> Result<EditOutcome, String> {
-    let raw_edits = parse_edits(payload)?;
+    options: &EditOptions,
+) -> Result<EditOutcome, EditFailure> {
+    let plan = match options.plan.as_deref() {
+        Some(token) => Some(decode_plan(token)?),
+        None => None,
+    };
+    let raw_edits = match payload {
+        Some(payload) => {
+            let parsed = parse_edits(payload)?;
+            if let Some(plan) = &plan {
+                validate_payload_against_plan(&parsed, plan, root)?;
+            }
+            parsed
+        }
+        None => {
+            let Some(plan) = &plan else {
+                return Err(EditFailure::from(
+                    "provide edit JSON payload or --plan <TOKEN>".to_string(),
+                ));
+            };
+            plan_to_raw_edits(plan)
+        }
+    };
     if raw_edits.is_empty() {
+        let plan_token = if options.dry_run {
+            let empty = plan.clone().unwrap_or(EditPlan {
+                version: PLAN_VERSION,
+                operations: Vec::new(),
+            });
+            Some(encode_plan(&empty)?)
+        } else {
+            None
+        };
         return Ok(EditOutcome {
             diff: String::new(),
             warnings: Vec::new(),
             facts: Vec::new(),
             batch_id: None,
             error: None,
+            plan: plan_token,
         });
     }
-    let file_groups = group_edits(raw_edits, root)?;
+    let mut file_groups = group_edits(raw_edits, root)?;
+    if options.confine_to_root {
+        let canonical_root = fs::canonicalize(root)
+            .map_err(|err| EditFailure::from(format!("failed to resolve workspace root: {err}")))?;
+        if let Some(file) = file_groups
+            .iter()
+            .find(|file| !file.path.starts_with(&canonical_root))
+        {
+            let number = file.ops.first().map(|op| op.number).unwrap_or(1);
+            return Err(EditFailure::from(format!(
+                "error: edit #{number}: {}: path escapes the workspace root",
+                file.display
+            )));
+        }
+    }
+    if let Some(plan) = &plan {
+        attach_plan_guards(&mut file_groups, plan)?;
+    }
     let mut warnings = Vec::new();
     for file in &file_groups {
         if let Err(error) = crate::lang::require(&file.path) {
@@ -851,11 +1999,11 @@ fn apply_edits_with_diagnostics(
             ) {
                 warnings.push(format!("Syntax checks skipped: {error}"));
             } else {
-                return Err(error);
+                return Err(EditFailure::from(error));
             }
         }
     }
-    let mut conflicts = Vec::new();
+    let mut conflicts = ConflictLog::default();
     let mut errors = Vec::new();
     let mut applied_files = Vec::with_capacity(file_groups.len());
     for file in &file_groups {
@@ -866,12 +2014,16 @@ fn apply_edits_with_diagnostics(
 
     if !errors.is_empty() || !conflicts.is_empty() {
         let mut problems = errors;
-        problems.extend(conflicts);
-        return Err(format!(
+        problems.extend(conflicts.lines.iter().cloned());
+        let message = format!(
             "edit aborted ({} problem(s)); no files were modified:\n{}",
             problems.len(),
             problems.join("\n")
-        ));
+        );
+        return Err(EditFailure {
+            message,
+            structured: structured_conflict_value(&conflicts.records),
+        });
     }
 
     // Validate the index before any writes so its freshness checks still see
@@ -913,6 +2065,37 @@ fn apply_edits_with_diagnostics(
         append_public_api_warnings(index, &applied_files, &mut warnings);
     }
 
+    if options.dry_run {
+        let generated_plan = plan_from_applied(&file_groups, &applied_files);
+        let plan_token = encode_plan(&generated_plan)?;
+        let mut diff = Vec::new();
+        for file in applied_files.iter().filter(|file| file.changed) {
+            render_diff(&file.original, &file.updated, &file.display, &mut diff)?;
+        }
+        let diff = String::from_utf8(diff)
+            .map_err(|err| format!("edit produced invalid UTF-8 output: {err}"))?;
+        let changed: Vec<&AppliedFile> = applied_files.iter().filter(|file| file.changed).collect();
+        let file_keys: Vec<String> = changed
+            .iter()
+            .map(|file| memory::relative_key(root, &file.path))
+            .collect();
+        let facts = match memory::load_facts(root) {
+            Ok(facts) => memory::matching_facts(&facts, &file_keys),
+            Err(err) => {
+                warnings.push(format!("warning: {err}"));
+                Vec::new()
+            }
+        };
+        return Ok(EditOutcome {
+            diff,
+            warnings,
+            facts,
+            batch_id: None,
+            error: None,
+            plan: Some(plan_token),
+        });
+    }
+
     let changed: Vec<&AppliedFile> = applied_files.iter().filter(|file| file.changed).collect();
     if changed.is_empty() {
         return Ok(EditOutcome {
@@ -921,6 +2104,7 @@ fn apply_edits_with_diagnostics(
             facts: Vec::new(),
             batch_id: None,
             error: None,
+            plan: None,
         });
     }
     let file_keys: Vec<String> = changed
@@ -931,7 +2115,7 @@ fn apply_edits_with_diagnostics(
     let hook_config = if no_hooks {
         None
     } else {
-        hooks::load_config(root)?
+        hooks::load_config(root).map_err(EditFailure::from)?
     };
     if let Some(config) = &hook_config {
         if !config.pre.is_empty() {
@@ -954,6 +2138,7 @@ fn apply_edits_with_diagnostics(
                         "edit aborted: strict pre-edit hook failure(s); no files were modified"
                             .to_string(),
                     ),
+                    plan: None,
                 });
             }
         }
@@ -968,9 +2153,9 @@ fn apply_edits_with_diagnostics(
             permissions: &file.permissions,
         })
         .collect();
-    let batch_id = undo::create_checkpoint(root, &snapshot_entries)?;
+    let batch_id = undo::create_checkpoint(root, &snapshot_entries).map_err(EditFailure::from)?;
 
-    commit_writes(root, &changed, &batch_id)?;
+    commit_writes(root, &changed, &batch_id).map_err(EditFailure::from)?;
 
     let mut strict_post_failure = false;
     let mut rolled_back = false;
@@ -1003,9 +2188,9 @@ fn apply_edits_with_diagnostics(
                         ));
                     }
                     Err(err) => {
-                        return Err(format!(
+                        return Err(EditFailure::from(format!(
                             "strict hook failed and rollback of checkpoint {batch_id} failed: {err}"
-                        ));
+                        )));
                     }
                 }
             }
@@ -1019,6 +2204,7 @@ fn apply_edits_with_diagnostics(
             facts: Vec::new(),
             batch_id: None,
             error: Some("edit rolled back after strict hook failure".to_string()),
+            plan: None,
         });
     }
 
@@ -1048,6 +2234,7 @@ fn apply_edits_with_diagnostics(
         facts,
         batch_id: Some(batch_id),
         error,
+        plan: None,
     })
 }
 
@@ -1145,6 +2332,8 @@ mod tests {
             number,
             search: search.to_string(),
             replace: replace.to_string(),
+            guards: EditGuards::default(),
+            plan: None,
         }
     }
 
@@ -1173,7 +2362,7 @@ mod tests {
     #[test]
     fn applies_unique_exact_edit() {
         let mut text = "fn main() {\n    old();\n}\n".to_string();
-        let mut conflicts = Vec::new();
+        let mut conflicts = ConflictLog::default();
         apply_single(
             &mut text,
             &op(1, "old()", "new()"),
@@ -1187,36 +2376,44 @@ mod tests {
     #[test]
     fn reports_zero_and_multiple_match_conflicts_with_lines() {
         let mut text = "let a = 1;\nlet b = 1;\n".to_string();
-        let mut conflicts = Vec::new();
+        let mut conflicts = ConflictLog::default();
         apply_single(&mut text, &op(1, "1", "2"), "a.rs", &mut conflicts);
         assert_eq!(text, "let a = 1;\nlet b = 1;\n");
-        assert_eq!(conflicts.len(), 1);
-        assert!(conflicts[0].contains("2 times"), "{}", conflicts[0]);
-        assert!(conflicts[0].contains("line(s) 1, 2"), "{}", conflicts[0]);
+        assert_eq!(conflicts.lines.len(), 1);
+        assert!(
+            conflicts.lines[0].contains("2 times"),
+            "{}",
+            conflicts.lines[0]
+        );
+        assert!(
+            conflicts.lines[0].contains("line(s) 1, 2"),
+            "{}",
+            conflicts.lines[0]
+        );
 
         let mut missing = "nothing here\n".to_string();
-        let mut missing_conflicts = Vec::new();
+        let mut missing_conflicts = ConflictLog::default();
         apply_single(
             &mut missing,
             &op(2, "absent", "x"),
             "b.rs",
             &mut missing_conflicts,
         );
-        assert!(missing_conflicts[0].contains("0 matches"));
-        assert!(missing_conflicts[0].contains("not found"));
+        assert!(missing_conflicts.lines[0].contains("0 matches"));
+        assert!(missing_conflicts.lines[0].contains("not found"));
     }
 
     #[test]
     fn falls_back_to_whitespace_normalized_matching() {
         let mut text = "fn   main() {\n    run();\n}\n".to_string();
-        let mut conflicts = Vec::new();
+        let mut conflicts = ConflictLog::default();
         apply_single(
             &mut text,
             &op(1, "fn main() {\n  run();\n}", "fn main() { }"),
             "a.rs",
             &mut conflicts,
         );
-        assert!(conflicts.is_empty(), "{conflicts:?}");
+        assert!(conflicts.is_empty(), "{:?}", conflicts.lines);
         assert_eq!(text, "fn main() { }\n");
     }
 
@@ -1274,11 +2471,15 @@ mod tests {
     fn detects_introduced_syntax_errors_only() {
         let file = AppliedFile {
             path: PathBuf::from("a.rs"),
+            path_key: "a.rs".to_string(),
             display: "a.rs".to_string(),
             original: "fn main() {\n}\n".to_string(),
             updated: "fn main() {\n    let x = ;\n}\n".to_string(),
+            original_hash: hash::hash_bytes(b"fn main() {\n}\n"),
             permissions: fs::metadata("Cargo.toml").unwrap().permissions(),
             changed: true,
+            mutations: Vec::new(),
+            resolutions: Vec::new(),
         };
         let lines = introduced_syntax_errors(&file);
         assert!(!lines.is_empty());
@@ -1301,11 +2502,15 @@ mod tests {
     fn applied_file(path: &Path, display: &str, original: &str, updated: &str) -> AppliedFile {
         AppliedFile {
             path: path.to_path_buf(),
+            path_key: canonical_path_key(path),
             display: display.to_string(),
             original: original.to_string(),
             updated: updated.to_string(),
+            original_hash: hash::hash_bytes(original.as_bytes()),
             permissions: fs::metadata(path).unwrap().permissions(),
             changed: true,
+            mutations: Vec::new(),
+            resolutions: Vec::new(),
         }
     }
 

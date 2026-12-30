@@ -177,6 +177,31 @@ printf '%s' '[{"file":"src/main.rs","search":"old()","replace":"new()"}]' | rips
 
 Every edit is checked before any file is written. `search` must match exactly once per file (falling back once to whitespace-normalized matching). Pre hooks in `.ripseek/hooks.json` run before checkpointing and writes; any changed file inside the workspace is snapshotted under `.ripseek/undo/<batch-id>/` (before/after bytes, hashes, and durable journal) before atomic rename, and post hooks receive `RIPSEEK_BATCH_ID`. Commit failures report the checkpoint ID and per-file outcomes and roll back replaced files; `undo` restores only files still at the expected revision and preserves intervening edits unless `--force` is passed.
 
+Guard an operation with expected revision, span, or enclosing symbol, then preview and commit a reusable plan:
+
+```json
+[
+  {
+    "file": "src/main.rs",
+    "search": "old_call()",
+    "replace": "new_call()",
+    "expected_hash": "@<12-or-more-hex-prefix>",
+    "expected_span": { "start": 24, "end": 33 },
+    "expected_symbol": "main"
+  }
+]
+```
+
+```bash
+# Preview without hooks, checkpoints, or writes; stderr prints `plan: rsp1.<payload>.<checksum>`
+plan=$(ripseek edit --patch-file edits.json --dry-run 2>&1 >/dev/null | sed -n 's/^plan: //p')
+
+# Revalidate the revision/spans and commit; stale plans abort before any write
+ripseek edit --plan "$plan"
+```
+
+Conflict failures report typed records with the latest file revision and affected range so an agent can refresh the target and retry; moved pre-existing syntax errors are ignored while newly introduced ones warn on stderr.
+
 Verify or roll back:
 
 ```bash

@@ -40,6 +40,7 @@ impl Recovery {
 pub(crate) struct Failure {
     pub message: String,
     pub recovery: Option<Box<Recovery>>,
+    pub structured: Option<Value>,
 }
 
 impl Failure {
@@ -47,6 +48,7 @@ impl Failure {
         Self {
             message: message.into(),
             recovery: Some(Box::new(recovery)),
+            structured: None,
         }
     }
 
@@ -80,6 +82,7 @@ impl From<String> for Failure {
         Self {
             message,
             recovery: None,
+            structured: None,
         }
     }
 }
