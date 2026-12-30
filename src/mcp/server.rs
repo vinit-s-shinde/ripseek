@@ -941,6 +941,7 @@ fn render_impact(
     let target = index::graph::resolve_symbol_detailed(archived, symbol, options.file.as_deref())?;
     let mut report = impact::analyze_impact_id(archived, target, &options)?;
     report.graph = impact::graph_info(root, mapped);
+    impact::annotate_linked_tests(root, &mut report.linked_tests);
     Ok(impact::render_report(&report, json))
 }
 

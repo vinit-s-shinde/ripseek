@@ -7,9 +7,11 @@ use crate::index::build;
 use crate::index::extract;
 use crate::index::graph as index_graph;
 use crate::index::hk::{self, DiffusionConfig, DiffusionDirection};
+use crate::index::references::Evidence;
 use crate::index::reuse;
 use crate::index::schema::ArchivedIndex;
 use crate::index::store::{self, MappedIndex};
+use crate::index::test_meta;
 use crate::search::shape;
 use crate::tools::hash;
 use serde_json::{json, Map, Value};
@@ -66,12 +68,23 @@ pub struct LinkedTestSymbol {
     pub line: u32,
     pub distance: usize,
     pub direct: bool,
+    /// True when the shortest link path uses a heuristic graph hop.
+    pub heuristic: bool,
+    /// Representative graph evidence for the first hop from this test symbol
+    /// toward the changed target.
+    pub evidence: Option<Evidence>,
 }
 
 /// Linked test symbols grouped by test file.
 #[derive(Debug, Clone)]
 pub struct LinkedTest {
     pub path: String,
+    /// Workspace-relative package root (`.` for the workspace root).
+    pub package: String,
+    /// Package name declared by the nearest manifest, when available.
+    pub package_name: Option<String>,
+    /// Framework adapter identifier (`cargo`, `vitest`, `jest`, `pytest`, ...).
+    pub framework: String,
     pub symbols: Vec<LinkedTestSymbol>,
 }
 
@@ -223,6 +236,7 @@ pub fn run(args: ImpactArgs) -> Result<i32, String> {
             .ok_or_else(|| "impact requires a symbol name unless --changed is used".to_string())?;
         let mut report = analyze_impact_named(archived, symbol, &options)?;
         report.graph = graph;
+        annotate_linked_tests(&args.path, &mut report.linked_tests);
         if args.json {
             render_json(&report)
         } else {
@@ -371,8 +385,16 @@ fn analyze_changed_with_index(
                 symbols
                     .entry((symbol.line, symbol.name.clone(), symbol.kind.clone()))
                     .and_modify(|existing| {
-                        existing.distance = existing.distance.min(symbol.distance);
                         existing.direct |= symbol.direct;
+                        let candidate_preferred = symbol.distance < existing.distance
+                            || (symbol.distance == existing.distance
+                                && existing.heuristic
+                                && !symbol.heuristic);
+                        if candidate_preferred {
+                            existing.distance = symbol.distance;
+                            existing.heuristic = symbol.heuristic;
+                            existing.evidence = symbol.evidence.clone();
+                        }
                     })
                     .or_insert(symbol);
             }
@@ -383,10 +405,7 @@ fn analyze_changed_with_index(
     sort_nodes(&mut callers);
     let linked_tests = tests
         .into_iter()
-        .map(|(path, symbols)| LinkedTest {
-            path,
-            symbols: symbols.into_values().collect(),
-        })
+        .map(|(path, symbols)| linked_test(&path, symbols.into_values().collect(), Some(root)))
         .collect();
     Ok(ChangedImpactReport {
         files,
@@ -872,6 +891,7 @@ pub fn analyze_impact_id(
     let (callees, transitive_callees) =
         split_nodes(index, target_id, &callee_distances, &scores, false);
 
+    let clean_shortest = heuristic_free_shortest_paths(index, target_id, &caller_distances);
     let mut test_groups: BTreeMap<String, Vec<LinkedTestSymbol>> = BTreeMap::new();
     for node in direct_callers.iter().chain(transitive_callers.iter()) {
         if !shape::is_test_path(Path::new(&node.path)) {
@@ -886,6 +906,8 @@ pub fn analyze_impact_id(
                 line: node.line,
                 distance: node.distance,
                 direct: node.distance == 1,
+                heuristic: !clean_shortest.contains(&node.id),
+                evidence: node.evidence.clone(),
             });
     }
     let mut linked_tests: Vec<LinkedTest> = test_groups
@@ -905,7 +927,7 @@ pub fn analyze_impact_id(
                         right.kind.as_str(),
                     ))
             });
-            LinkedTest { path, symbols }
+            linked_test(&path, symbols, None)
         })
         .collect();
     linked_tests.sort_by(|left, right| left.path.cmp(&right.path));
@@ -945,6 +967,62 @@ pub fn analyze_impact_id(
         counts,
         graph: ImpactGraphInfo::default(),
     })
+}
+
+/// Refresh package/framework metadata from the workspace root.
+pub(crate) fn annotate_linked_tests(root: &Path, linked_tests: &mut [LinkedTest]) {
+    for test in linked_tests {
+        let metadata = test_meta::detect(Some(root), &test.path);
+        test.package = metadata.package;
+        test.package_name = metadata.package_name;
+        test.framework = metadata.framework;
+    }
+}
+
+fn linked_test(path: &str, symbols: Vec<LinkedTestSymbol>, root: Option<&Path>) -> LinkedTest {
+    let metadata = test_meta::detect(root, path);
+    LinkedTest {
+        path: path.to_string(),
+        package: metadata.package,
+        package_name: metadata.package_name,
+        framework: metadata.framework,
+        symbols,
+    }
+}
+
+/// Nodes reachable from the target at their shortest distance without using
+/// any heuristic edge, in the caller direction.
+fn heuristic_free_shortest_paths(
+    index: &ArchivedIndex,
+    target_id: u32,
+    caller_distances: &BTreeMap<u32, usize>,
+) -> BTreeSet<u32> {
+    let mut by_distance: BTreeMap<usize, Vec<u32>> = BTreeMap::new();
+    for (&id, &distance) in caller_distances {
+        by_distance.entry(distance).or_default().push(id);
+    }
+    let mut clean = BTreeSet::new();
+    for (distance, nodes) in by_distance {
+        for id in nodes {
+            let resolved = if distance == 1 {
+                index.edge_is_heuristic(id, target_id) == Some(false)
+            } else {
+                index
+                    .callees_iter(id as usize)
+                    .into_iter()
+                    .flatten()
+                    .any(|closer| {
+                        caller_distances.get(&closer).copied() == Some(distance - 1)
+                            && clean.contains(&closer)
+                            && index.edge_is_heuristic(id, closer) == Some(false)
+                    })
+            };
+            if resolved {
+                clean.insert(id);
+            }
+        }
+    }
+    clean
 }
 
 /// Resolve a symbol name and analyze it. Useful for library callers and tests.
@@ -1020,22 +1098,33 @@ fn split_nodes(
         };
         // For a transitive result, explain a real hop one level closer
         // to the target. Never imply a direct link across multiple hops.
-        let closer = |neighbor: &u32| distances.get(neighbor) == Some(&(distance - 1));
-        let previous = if distance == 1 {
-            Some(target_id)
+        // Prefer a resolved (non-heuristic) hop when both kinds connect closer.
+        let mut closer: Vec<u32> = if distance == 1 {
+            vec![target_id]
         } else if callers {
             index
                 .callees_iter(id as usize)
                 .into_iter()
                 .flatten()
-                .find(closer)
+                .filter(|neighbor| distances.get(neighbor) == Some(&(distance - 1)))
+                .collect()
         } else {
             index
                 .callers_iter(id as usize)
                 .into_iter()
                 .flatten()
-                .find(closer)
+                .filter(|neighbor| distances.get(neighbor) == Some(&(distance - 1)))
+                .collect()
         };
+        closer.sort_by_key(|neighbor| {
+            let heuristic = if callers {
+                index.edge_is_heuristic(id, *neighbor)
+            } else {
+                index.edge_is_heuristic(*neighbor, id)
+            };
+            (heuristic.unwrap_or(true), *neighbor)
+        });
+        let previous = closer.first().copied();
         let node = ImpactNode {
             id,
             qualified: meta.qualified.into(),
@@ -1188,18 +1277,7 @@ fn render_json(report: &ImpactReport) -> String {
         "transitive_callers": report.transitive_callers.iter().map(node_json).collect::<Vec<_>>(),
         "callees": report.callees.iter().map(node_json).collect::<Vec<_>>(),
         "transitive_callees": report.transitive_callees.iter().map(node_json).collect::<Vec<_>>(),
-        "linked_tests": report.linked_tests.iter().map(|test| {
-            json!({
-                "path": test.path,
-                "symbols": test.symbols.iter().map(|symbol| json!({
-                    "name": symbol.name,
-                    "kind": symbol.kind,
-                    "line": symbol.line,
-                    "distance": symbol.distance,
-                    "direct": symbol.direct,
-                })).collect::<Vec<_>>(),
-            })
-        }).collect::<Vec<_>>(),
+        "linked_tests": report.linked_tests.iter().map(linked_test_json).collect::<Vec<_>>(),
         "contracts": report.contracts.iter().map(|contract| json!({
             "kind": contract.kind,
             "name": contract.name,
@@ -1224,6 +1302,24 @@ fn render_json(report: &ImpactReport) -> String {
         },
     });
     format!("{record}\n")
+}
+
+fn linked_test_json(test: &LinkedTest) -> Value {
+    json!({
+        "path": test.path,
+        "package": test.package,
+        "package_name": test.package_name,
+        "framework": test.framework,
+        "symbols": test.symbols.iter().map(|symbol| json!({
+            "name": symbol.name,
+            "kind": symbol.kind,
+            "line": symbol.line,
+            "distance": symbol.distance,
+            "direct": symbol.direct,
+            "heuristic": symbol.heuristic,
+            "evidence": symbol.evidence,
+        })).collect::<Vec<_>>(),
+    })
 }
 
 fn node_json(node: &ImpactNode) -> Value {
@@ -1320,16 +1416,7 @@ pub fn render_changed_report(report: &ChangedImpactReport, json_output: bool) ->
                 "line": contract.line,
                 "signature": contract.signature,
             })).collect::<Vec<_>>(),
-            "linked_tests": report.linked_tests.iter().map(|test| json!({
-                "path": test.path,
-                "symbols": test.symbols.iter().map(|symbol| json!({
-                    "name": symbol.name,
-                    "kind": symbol.kind,
-                    "line": symbol.line,
-                    "distance": symbol.distance,
-                    "direct": symbol.direct,
-                })).collect::<Vec<_>>(),
-            })).collect::<Vec<_>>(),
+            "linked_tests": report.linked_tests.iter().map(linked_test_json).collect::<Vec<_>>(),
         });
         return format!("{record}\n");
     }
@@ -1393,16 +1480,7 @@ pub fn render_changed_report(report: &ChangedImpactReport, json_output: bool) ->
             contract.kind, contract.path, contract.line, contract.signature
         ));
     }
-    out.push_str(&format!(
-        "linked test files ({}):\n",
-        report.linked_tests.len()
-    ));
-    for test in &report.linked_tests {
-        out.push_str(&format!("  {}\n", test.path));
-        for symbol in &test.symbols {
-            out.push_str(&format!("    {} L{}\n", symbol.name, symbol.line));
-        }
-    }
+    push_linked_tests(&mut out, "linked test files", &report.linked_tests);
     out.push_str(&format!(
         "unresolved hunks ({}):\n",
         report.unresolved_hunks.len()
@@ -1444,17 +1522,7 @@ fn render_human(report: &ImpactReport) -> String {
     push_node_section(&mut out, "callees", &report.callees);
     push_node_section(&mut out, "transitive callees", &report.transitive_callees);
 
-    out.push_str(&format!("linked tests ({}):\n", report.linked_tests.len()));
-    for test in &report.linked_tests {
-        out.push_str(&format!("  {}\n", test.path));
-        for symbol in &test.symbols {
-            let direct = if symbol.direct { "direct" } else { "indirect" };
-            out.push_str(&format!(
-                "    {} ({}) L{} distance {} {}\n",
-                symbol.name, symbol.kind, symbol.line, symbol.distance, direct
-            ));
-        }
-    }
+    push_linked_tests(&mut out, "linked tests", &report.linked_tests);
 
     out.push_str(&format!("contracts ({}):\n", report.contracts.len()));
     for contract in &report.contracts {
@@ -1469,6 +1537,35 @@ fn render_human(report: &ImpactReport) -> String {
         ));
     }
     out
+}
+
+fn linked_test_label(test: &LinkedTest) -> String {
+    let package = match test.package_name.as_deref() {
+        Some(name) => format!("{} ({name})", test.package),
+        None => test.package.clone(),
+    };
+    format!(
+        "{} [package {package}, framework {}]",
+        test.path, test.framework
+    )
+}
+
+fn push_linked_tests(out: &mut String, title: &str, tests: &[LinkedTest]) {
+    out.push_str(&format!("{title} ({}):\n", tests.len()));
+    for test in tests {
+        out.push_str(&format!("  {}\n", linked_test_label(test)));
+        for symbol in &test.symbols {
+            let direct = if symbol.direct { "direct" } else { "indirect" };
+            let heuristic = if symbol.heuristic { " heuristic" } else { "" };
+            out.push_str(&format!(
+                "    {} ({}) L{} distance {} {}{}\n",
+                symbol.name, symbol.kind, symbol.line, symbol.distance, direct, heuristic
+            ));
+            if let Some(evidence) = &symbol.evidence {
+                out.push_str(&format!("      evidence: {evidence}\n"));
+            }
+        }
+    }
 }
 
 fn push_node_section(out: &mut String, title: &str, nodes: &[ImpactNode]) {

@@ -191,6 +191,88 @@ impl Worker { fn start() { Self::next(); } fn next() {} }
 }
 
 #[test]
+fn nested_package_tests_resolve_within_their_package_and_disambiguate_with_file() {
+    let dir = TestDir::new();
+    for package in ["one", "two"] {
+        dir.write(
+            &format!("crates/{package}/Cargo.toml"),
+            format!("[package]\nname = \"{package}\"\nversion = \"0.1.0\"\n"),
+        );
+        dir.write(
+            &format!("crates/{package}/src/lib.rs"),
+            "pub fn entry() {}\nfn helper() { entry(); }\n",
+        );
+    }
+    dir.write(
+        "crates/one/tests/smoke.rs",
+        "use crate::entry;\n\n#[test]\nfn smoke() {\n    entry();\n}\n",
+    );
+    dir.write(
+        "crates/two/tests/smoke.rs",
+        "#[test]\nfn smoke() {\n    entry();\n}\n",
+    );
+    run(&dir, &["index", "--json"]);
+
+    let one = run(
+        &dir,
+        &[
+            "impact",
+            "entry",
+            "--file",
+            "crates/one/src/lib.rs",
+            "--json",
+        ],
+    );
+    assert_eq!(one["target"]["path"], "crates/one/src/lib.rs");
+    let callers = one["direct_callers"].as_array().unwrap();
+    assert!(callers
+        .iter()
+        .any(|node| node["path"] == "crates/one/src/lib.rs" && node["name"] == "helper"));
+    assert!(callers
+        .iter()
+        .any(|node| node["path"] == "crates/one/tests/smoke.rs" && node["name"] == "smoke"));
+    assert!(callers
+        .iter()
+        .all(|node| !node["path"].as_str().unwrap().starts_with("crates/two/")));
+    let tests = one["linked_tests"].as_array().unwrap();
+    assert_eq!(tests.len(), 1, "{one}");
+    assert_eq!(tests[0]["path"], "crates/one/tests/smoke.rs");
+    assert_eq!(tests[0]["package"], "crates/one");
+    assert_eq!(tests[0]["package_name"], "one");
+    assert_eq!(tests[0]["framework"], "cargo");
+    assert_eq!(tests[0]["symbols"][0]["name"], "smoke");
+    assert_eq!(tests[0]["symbols"][0]["heuristic"], false);
+    assert_eq!(tests[0]["symbols"][0]["evidence"]["resolution"], "import");
+
+    let two = run(
+        &dir,
+        &[
+            "impact",
+            "entry",
+            "--file",
+            "crates/two/src/lib.rs",
+            "--json",
+        ],
+    );
+    assert_eq!(two["target"]["path"], "crates/two/src/lib.rs");
+    let callers = two["direct_callers"].as_array().unwrap();
+    assert!(callers
+        .iter()
+        .any(|node| node["path"] == "crates/two/tests/smoke.rs" && node["name"] == "smoke"));
+    assert!(callers
+        .iter()
+        .all(|node| !node["path"].as_str().unwrap().starts_with("crates/one/")));
+    let tests = two["linked_tests"].as_array().unwrap();
+    assert_eq!(tests.len(), 1, "{two}");
+    assert_eq!(tests[0]["path"], "crates/two/tests/smoke.rs");
+    assert_eq!(tests[0]["package"], "crates/two");
+    assert_eq!(tests[0]["framework"], "cargo");
+    assert_eq!(tests[0]["symbols"][0]["name"], "smoke");
+    assert_eq!(tests[0]["symbols"][0]["heuristic"], true);
+    assert_eq!(tests[0]["symbols"][0]["evidence"]["resolution"], "name");
+}
+
+#[test]
 fn receiver_and_unqualified_fallbacks_are_distinct_from_known_owners() {
     let dir = TestDir::new();
     dir.write(

@@ -14,6 +14,7 @@ pub mod references;
 pub(crate) mod reuse;
 pub mod schema;
 pub mod store;
+pub mod test_meta;
 
 use crate::cli::IndexArgs;
 use crate::recovery::{Failure, Recovery};

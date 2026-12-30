@@ -157,7 +157,7 @@ Single JSON object:
 | `type` | `"impact"` |
 | `target` | `{id, name, qualified, kind, path, line, end_line, signature, public}` |
 | `direct_callers`, `transitive_callers`, `callees`, `transitive_callees` | Arrays of `{id, name, qualified, kind, path, line, end_line, distance, score, evidence}` (scores formatted to 6 decimals). `qualified` is always a string (the lexical owner-qualified name when available); `evidence` is an edge-evidence object or `null`. |
-| `linked_tests` | Array of `{path, symbols: [{name, kind, line, distance, direct}]}` grouped by path. |
+| `linked_tests` | Array of `{path, package, package_name, framework, symbols: [{name, kind, line, distance, direct, heuristic, evidence}]}` grouped by path. `package` is the workspace-relative package root (`.` for the workspace root), `package_name` is the nearest manifest name or `null`, `framework` is the adapter identifier (`cargo`, `vitest`, `jest`, `node`, `pytest`, `go`, `maven`, `gradle`, `java`, `rspec`, `minitest`, `phpunit`, or `unknown`), `heuristic` is true when the shortest caller path uses at least one heuristic graph hop, and `evidence` is the representative first-hop edge-evidence object or `null`. |
 | `contracts` | Array of `{kind: "public_api" \| "type_declaration" \| "import", name: string \| null, path, line, signature}`. |
 | `diffusion` | `{time, epsilon, iterations, visited, truncated}` |
 | `counts` | `{direct_callers, transitive_callers, callees, transitive_callees, linked_tests, contracts}` |
@@ -173,7 +173,7 @@ Single JSON object:
 | `symbols` | Array of touched indexed symbols `{id, name, qualified, kind, path, line, end_line, signature, public}`. |
 | `callers` | Array of impact nodes `{id, name, qualified, kind, path, line, end_line, distance, score, evidence}`. |
 | `public_api_contracts` | Array of `{kind, name, path, line, signature}`. |
-| `linked_tests` | Array of `{path, symbols: [{name, kind, line, distance, direct}]}` grouped by path. |
+| `linked_tests` | Array of `{path, package, package_name, framework, symbols: [{name, kind, line, distance, direct, heuristic, evidence}]}` grouped by path; changed-impact aggregation keeps the preferred representative link (shorter distance, then non-heuristic on ties) and annotates metadata from the workspace root. |
 
 ## Test selection JSON (`ripseek test --json`)
 
@@ -183,9 +183,9 @@ Single JSON object:
 | --- | --- |
 | `type` | `"test"` |
 | `dry_run` | Boolean matching `--dry-run`. |
-| `targets` | Array of `{path, command, exit_code?, output?}`. Dry-run targets contain only `path` and `command`; executed targets add `exit_code` and compacted `output`. |
+| `targets` | Array of `{path, package, package_name, framework, command, evidence, heuristic, direct, symbols}`. `command` is an argv string array; `symbols` lists linked symbol names; `evidence` is the representative first-hop edge-evidence object or `null`; `heuristic`/`direct` describe the representative link. Dry-run targets omit `exit_code`/`output`; executed targets add `exit_code` and compacted `output`. Targets are deduplicated and sorted by `(package, framework, command)`. |
 | `exit_code` | `0` for successful selection/dry-run or no linked targets; otherwise the first failing selected command's exit code. |
-| `message` | Present only when no linked Rust test targets exist (`"no linked Rust test targets found"`). |
+| `message` | Present only when no linked test targets exist (`"no linked test targets found"`). |
 
 ## Pack JSON (`ripseek pack --query ... --json`)
 
@@ -213,7 +213,7 @@ Single JSON object:
 
 ### Edge evidence object
 
-`evidence` on impact nodes and pack snippets is either `null` or:
+`evidence` on impact nodes, linked-test symbols, test targets, and pack snippets is either `null` or:
 
 | Field | Type | Description |
 | --- | --- | --- |
