@@ -89,6 +89,16 @@ class PackagingTests(unittest.TestCase):
     def test_validation_catches_manifest_problems(self) -> None:
         scoop, homebrew, winget_dir = self.render_all()
 
+        locale = winget_dir / "VinitShinde.ripseek.locale.en-US.yaml"
+        locale.write_text(
+            locale.read_text(encoding="utf-8").replace(
+                f"PrivacyUrl: {packaging.WINGET_PRIVACY_URL}\n", ""
+            ),
+            encoding="utf-8",
+        )
+        failures = packaging.validate_winget(winget_dir, expected_version="1.2.2")
+        self.assertTrue(any("PrivacyUrl" in item for item in failures))
+
         scoop_data = json.loads(scoop.read_text(encoding="utf-8"))
         scoop_data["hash"] = "0" * 64
         scoop.write_text(json.dumps(scoop_data), encoding="utf-8")

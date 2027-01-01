@@ -56,6 +56,7 @@ RAW_ASSETS = {
 WINGET_IDENTIFIER = "VinitShinde.ripseek"
 WINGET_PUBLISHER = "Vinit Shinde"
 WINGET_PUBLISHER_URL = "https://github.com/vinit-s-shinde"
+WINGET_PRIVACY_URL = f"https://github.com/{REPO}/blob/{DEFAULT_BRANCH}/PRIVACY.md"
 WINGET_SCHEMA_VERSION = "1.6.0"
 WINGET_SHORT_DESCRIPTION = DESCRIPTION + "."
 WINGET_FULL_DESCRIPTION = (
@@ -276,6 +277,7 @@ PackageVersion: {bare}
 PackageLocale: en-US
 Publisher: {WINGET_PUBLISHER}
 PublisherUrl: {WINGET_PUBLISHER_URL}
+PrivacyUrl: {WINGET_PRIVACY_URL}
 PublisherSupportUrl: https://github.com/{REPO}/issues
 PackageName: ripseek
 PackageUrl: https://github.com/{REPO}
@@ -654,6 +656,10 @@ def validate_winget(
                         )
 
         if kind == "locale":
+            if top.get("PrivacyUrl") != WINGET_PRIVACY_URL:
+                failures.append(
+                    f"{label}: PrivacyUrl is {top.get('PrivacyUrl')!r}, expected {WINGET_PRIVACY_URL!r}"
+                )
             if top.get("PackageLocale") != "en-US":
                 failures.append(
                     f"{label}: PackageLocale is {top.get('PackageLocale')!r}, expected 'en-US'"
