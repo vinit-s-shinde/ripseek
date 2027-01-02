@@ -504,17 +504,19 @@ pub fn read_text(
             };
             Some((start, end))
         };
+        let (select_start, select_end, notes) = resolve_range(total_lines, requested_range);
         let file_key = memory::relative_key(root, &resolved_path);
         let content_hash = cached.content_hash.as_deref();
         let unchanged = match (session_state.as_deref_mut(), content_hash) {
-            (Some(state), Some(content_hash)) => {
-                memory::classify_and_record(state, &file_key, content_hash, requested_range)
+            (Some(state), Some(content_hash)) if select_start <= select_end => {
+                let covered_range = requested_range.map(|_| (select_start, select_end));
+                let unchanged =
+                    memory::classify_and_record(state, &file_key, content_hash, covered_range);
+                session_dirty |= !unchanged;
+                unchanged
             }
             _ => false,
         };
-        if session_state.is_some() && !unchanged {
-            session_dirty = true;
-        }
         touched_paths.push(file_key);
 
         if unchanged {
@@ -527,8 +529,12 @@ pub fn read_text(
                 }
                 writeln!(out, "== {} ==", target.raw).map_err(write_error)?;
                 writeln!(out, "{stub}").map_err(write_error)?;
-                let (start, end, _) = resolve_range(total_lines, requested_range);
-                writeln!(out, "{}", line_metadata(total_lines, start, end)).map_err(write_error)?;
+                writeln!(
+                    out,
+                    "{}",
+                    line_metadata(total_lines, select_start, select_end)
+                )
+                .map_err(write_error)?;
                 human_blocks += 1;
             } else {
                 let record = serde_json::json!({
@@ -549,8 +555,6 @@ pub fn read_text(
             }
             writeln!(out, "== {} ==", target.raw).map_err(write_error)?;
         }
-
-        let (select_start, select_end, notes) = resolve_range(total_lines, requested_range);
         if select_start <= select_end {
             for line_number in select_start..=select_end {
                 crate::work::checkpoint()?;

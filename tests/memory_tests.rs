@@ -328,6 +328,86 @@ fn partial_reads_track_merged_ranges_and_stub_only_covered_requests() {
 }
 
 #[test]
+fn empty_session_reads_leave_coverage_untouched() {
+    let dir = TestDir::new();
+    dir.write("lines.txt", "alpha\nbeta\ngamma\n");
+    dir.write("empty.txt", "");
+    let read = |args: &[&str]| {
+        let mut command = vec!["read", "--session", "empty-range"];
+        command.extend_from_slice(args);
+        let result = ripseek(dir.path(), &command);
+        assert!(result.status.success(), "{args:?}: {}", stderr(&result));
+        result
+    };
+
+    let empty = read(&["--limit", "0", "lines.txt"]);
+    assert!(stdout(&empty).contains("-- lines 0 of 3 --"));
+    let wrote_empty_session = session_path(&dir, "empty-range").exists();
+    let first = read(&["lines.txt:1"]);
+    assert!(stdout(&first).contains("1 | alpha"));
+    assert!(!wrote_empty_session);
+
+    let coverage = read_session_json(&dir, "empty-range");
+    let empty_windows: &[&[&str]] = &[
+        &["--limit", "0", "lines.txt"],
+        &["--skip", "1", "--limit", "0", "lines.txt"],
+        &["--skip", "5", "lines.txt"],
+        &["empty.txt"],
+        &["empty.txt:1-3"],
+    ];
+    for args in empty_windows {
+        let output = stdout(&read(args));
+        assert!(output.contains("-- lines 0 of"), "{output}");
+        assert!(!output.contains("unchanged @"), "{output}");
+        assert_eq!(read_session_json(&dir, "empty-range"), coverage);
+    }
+
+    let clamped = read(&["lines.txt:3-10"]);
+    assert!(stdout(&clamped).contains("3 | gamma"));
+    assert!(stderr(&clamped).contains("clamped to 3"));
+    assert_eq!(
+        read_session_json(&dir, "empty-range")["files"]["lines.txt"]["ranges"],
+        json!([[1, 1], [3, 3]])
+    );
+}
+
+#[test]
+fn session_reads_recover_legacy_empty_ranges_and_preserve_valid_coverage() {
+    let dir = TestDir::new();
+    dir.write("lines.txt", "alpha\nbeta\ngamma\n");
+    let read = |target| ripseek(dir.path(), &["read", "--session", "legacy", target]);
+    let initial = read("lines.txt:3");
+    assert!(initial.status.success(), "{}", stderr(&initial));
+    let mut session = read_session_json(&dir, "legacy");
+    let path = session_path(&dir, "legacy");
+    session["files"]["lines.txt"]["ranges"] = json!([[1, 0], [2, 1], [3, 3]]);
+    fs::write(&path, session.to_string()).unwrap();
+
+    let covered = read("lines.txt:3");
+    assert!(covered.status.success(), "{}", stderr(&covered));
+    assert!(stdout(&covered).contains("unchanged @"));
+    let uncovered = read("lines.txt:1");
+    assert!(uncovered.status.success(), "{}", stderr(&uncovered));
+    assert!(stdout(&uncovered).contains("1 | alpha"));
+    assert_eq!(
+        read_session_json(&dir, "legacy")["files"]["lines.txt"]["ranges"],
+        json!([[1, 1], [3, 3]])
+    );
+
+    for range in [json!([0, 0]), json!([3, 1])] {
+        session["files"]["lines.txt"]["ranges"] = json!([[1, 0], range]);
+        fs::write(&path, session.to_string()).unwrap();
+        let invalid = read("lines.txt:1");
+        assert_eq!(invalid.status.code(), Some(2));
+        assert!(
+            stderr(&invalid).contains("invalid range"),
+            "{}",
+            stderr(&invalid)
+        );
+    }
+}
+
+#[test]
 fn read_rejects_invalid_session_ids() {
     let dir = TestDir::new();
     dir.write("a.txt", "abc");
