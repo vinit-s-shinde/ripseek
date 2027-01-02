@@ -560,10 +560,37 @@ fn are_clones(left: &Candidate, right: &Candidate) -> bool {
     if left.content.trim().is_empty() || right.content.trim().is_empty() {
         return false;
     }
-    if left.content.trim() == right.content.trim() {
+    if left.content == right.content {
         return true;
     }
-    jaccard(&left.tokens, &right.tokens) >= dedup::JACCARD_THRESHOLD
+    left.mode == SnippetMode::Full
+        && left.path == right.path
+        && Path::new(&left.path)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("rs"))
+        && jaccard(&left.tokens, &right.tokens) >= dedup::JACCARD_THRESHOLD
+        && rust_function_text_without_name(left)
+            .is_some_and(|text| rust_function_text_without_name(right) == Some(text))
+}
+
+// Preserve the existing treatment of copied Rust functions declared under a
+// different name in the same file. Ignore only the declared name. Every other
+// byte in the declaration and body must agree.
+fn rust_function_text_without_name(candidate: &Candidate) -> Option<(&str, &str)> {
+    if candidate.kind != "function" {
+        return None;
+    }
+    let (prefix, _) = candidate.signature.split_once("fn ")?;
+    let after_name = candidate
+        .content
+        .trim_start()
+        .strip_prefix(prefix)?
+        .strip_prefix("fn ")?
+        .strip_prefix(candidate.name.as_str())?;
+    after_name
+        .trim_start()
+        .starts_with(['(', '<'])
+        .then_some((prefix, after_name))
 }
 
 fn connected(index: &ArchivedIndex, left: u32, right: u32) -> bool {

@@ -1,13 +1,17 @@
-//! Clone and boilerplate collapsing for `--dedup`: collapse near-duplicate
-//! snippets with Jaccard token similarity and down-rank low-signal hits.
+//! Source-aware duplicate collapsing and low-signal ranking for `--dedup`.
 
-use crate::ast::syntax::Symbol;
+use crate::ast::syntax::{LanguageId, Symbol};
 use crate::search::searcher::{HitGroup, HitPath, SearchHit, SimilarLocation};
 use crate::search::shape::is_generated_path;
 use std::collections::{BTreeSet, HashMap};
+use std::fs::File;
+use std::io::Read;
+use std::path::Path;
+use tree_sitter::{Node, Tree};
 
-/// Minimum Jaccard similarity for two snippets to collapse together.
+/// Minimum identifier similarity for considering pack clone candidates.
 pub const JACCARD_THRESHOLD: f64 = 0.6;
+const MAX_FORMAT_FILE_BYTES: u64 = 2 * 1024 * 1024;
 
 const STOPWORDS: &[&str] = &[
     "let",
@@ -69,12 +73,171 @@ struct Candidate {
     symbol: Option<Box<Symbol>>,
     group: HitGroup,
     low_signal: bool,
-    tokens: BTreeSet<String>,
 }
 
 struct CollapsedGroup {
     canonical: Candidate,
     similar: Vec<SimilarLocation>,
+}
+
+type LineTokens = Vec<(u16, String)>;
+
+#[derive(Default)]
+struct FormatGroup {
+    // The first encounter of a formatting key does not need any parsed source.
+    pending: Option<usize>,
+    verified: HashMap<LineTokens, usize>,
+}
+
+struct ParsedSource {
+    source: String,
+    line_starts: Vec<usize>,
+    tree: Tree,
+}
+
+#[derive(Default)]
+struct FormatSourceCache(Option<(HitPath, Option<ParsedSource>)>);
+
+impl FormatSourceCache {
+    fn line_tokens(&mut self, candidate: &Candidate, language: LanguageId) -> Option<LineTokens> {
+        if self
+            .0
+            .as_ref()
+            .is_none_or(|(path, _)| path != &candidate.path)
+        {
+            self.0 = Some((
+                candidate.path.clone(),
+                ParsedSource::load(candidate.path.as_path(), language),
+            ));
+        }
+        let parsed = self.0.as_ref()?.1.as_ref()?;
+        let start = *parsed.line_starts.get(candidate.line_num.checked_sub(1)?)?;
+        let end = *parsed
+            .line_starts
+            .get(candidate.line_num)
+            .unwrap_or(&parsed.source.len());
+        let line = parsed
+            .source
+            .get(start..end)?
+            .trim_end_matches(['\r', '\n']);
+        if line != candidate.text {
+            return None;
+        }
+        let code = line.trim_matches([' ', '\t']);
+        let start = start + line.len() - line.trim_start_matches([' ', '\t']).len();
+        let end = start + code.len();
+        let node = parsed
+            .tree
+            .root_node()
+            .descendant_for_byte_range(start, end)?;
+        let mut ancestor = node.parent();
+        while let Some(node) = ancestor {
+            if is_format_sensitive(node) {
+                return None;
+            }
+            ancestor = node.parent();
+        }
+        let mut tokens = Vec::new();
+        (collect_line_tokens(node, &parsed.source, start, end, &mut tokens, 0)
+            && !tokens.is_empty())
+        .then_some(tokens)
+    }
+}
+
+impl ParsedSource {
+    fn load(path: &Path, language: LanguageId) -> Option<Self> {
+        let file = File::open(path).ok()?;
+        let metadata = file.metadata().ok()?;
+        if !metadata.is_file() || metadata.len() > MAX_FORMAT_FILE_BYTES {
+            return None;
+        }
+        let mut source = String::new();
+        file.take(MAX_FORMAT_FILE_BYTES + 1)
+            .read_to_string(&mut source)
+            .ok()?;
+        if source.len() as u64 > MAX_FORMAT_FILE_BYTES {
+            return None;
+        }
+        let tree = language.parse(&source)?;
+        let line_starts = std::iter::once(0)
+            .chain(memchr::memchr_iter(b'\n', source.as_bytes()).map(|offset| offset + 1))
+            .collect();
+        Some(Self {
+            source,
+            line_starts,
+            tree,
+        })
+    }
+}
+
+fn is_format_sensitive(node: Node<'_>) -> bool {
+    let kind = node.kind();
+    kind.contains("string")
+        || kind.contains("comment")
+        || kind.contains("macro")
+        || kind.starts_with("token_tree")
+}
+
+fn collect_line_tokens(
+    node: Node<'_>,
+    source: &str,
+    start: usize,
+    end: usize,
+    tokens: &mut LineTokens,
+    depth: usize,
+) -> bool {
+    let range = node.byte_range();
+    if range.end <= start || end <= range.start {
+        return true;
+    }
+    if node.is_error() || node.is_missing() || is_format_sensitive(node) || depth == 64 {
+        return false;
+    }
+    if node.child_count() == 0 {
+        // A token crossing a line boundary can contain significant whitespace.
+        if range.start < start || range.end > end {
+            return false;
+        }
+        tokens.push((node.kind_id(), source[range].to_owned()));
+        return true;
+    }
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        if !collect_line_tokens(child, source, start, end, tokens, depth + 1) {
+            return false;
+        }
+    }
+    true
+}
+
+fn formatting_key(candidate: &Candidate) -> Option<(LanguageId, String)> {
+    // Horizontal whitespace is trivia in these languages outside tokens.
+    // Leave quoted text, comments, directives and other languages exact-only.
+    let text = &candidate.text;
+    if text.contains(['\'', '"', '`', '\\', '#'])
+        || text.contains("//")
+        || text.contains("/*")
+        || text.contains("*/")
+    {
+        return None;
+    }
+    let language = match candidate
+        .path
+        .extension()?
+        .to_str()?
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "rs" => LanguageId::Rust,
+        "java" => LanguageId::Java,
+        "go" => LanguageId::Go,
+        _ => return None,
+    };
+    let key: String = text
+        .chars()
+        .filter(|ch| !matches!(ch, ' ' | '\t'))
+        .collect();
+    (!key.is_empty()).then_some((language, key))
 }
 
 /// Collapse near-duplicate hits and down-rank repetitive/generated snippets.
@@ -102,7 +265,6 @@ pub fn dedup_hits(hits: Vec<SearchHit>) -> Vec<SearchHit> {
                 is_context: false,
             } => {
                 let low_signal = is_generated_path(&path) || is_low_entropy(&text);
-                let tokens = tokenize(&text);
                 candidates.push(Candidate {
                     path,
                     line_num,
@@ -111,7 +273,6 @@ pub fn dedup_hits(hits: Vec<SearchHit>) -> Vec<SearchHit> {
                     symbol: None,
                     group: HitGroup::Source,
                     low_signal,
-                    tokens,
                 });
             }
             SearchHit::ShapedLine {
@@ -125,7 +286,6 @@ pub fn dedup_hits(hits: Vec<SearchHit>) -> Vec<SearchHit> {
                 group,
             } => {
                 let low_signal = low_signal || is_generated_path(&path) || is_low_entropy(&text);
-                let tokens = tokenize(&text);
                 candidates.push(Candidate {
                     path,
                     line_num,
@@ -134,7 +294,6 @@ pub fn dedup_hits(hits: Vec<SearchHit>) -> Vec<SearchHit> {
                     symbol,
                     group,
                     low_signal,
-                    tokens,
                 });
             }
             other => passthrough.push(other),
@@ -145,41 +304,48 @@ pub fn dedup_hits(hits: Vec<SearchHit>) -> Vec<SearchHit> {
     candidates.sort_by_key(|candidate| candidate.low_signal);
 
     let mut groups: Vec<CollapsedGroup> = Vec::new();
-    let mut index: HashMap<String, Vec<usize>> = HashMap::new();
+    let mut exact = HashMap::new();
+    let mut formatting = HashMap::<_, FormatGroup>::new();
+    let mut parsed = FormatSourceCache::default();
 
     for candidate in candidates {
-        let keys = index_keys(&candidate);
-        let mut nearby = BTreeSet::new();
-        for key in &keys {
-            if let Some(group_indices) = index.get(key) {
-                nearby.extend(group_indices.iter().copied());
+        let next = groups.len();
+        let mut existing = exact.get(&candidate.text).copied();
+        if existing.is_none() {
+            if let Some((language, key)) = formatting_key(&candidate) {
+                use std::collections::hash_map::Entry;
+                match formatting.entry((language.name(), key)) {
+                    Entry::Vacant(entry) => {
+                        entry.insert(FormatGroup {
+                            pending: Some(next),
+                            verified: HashMap::new(),
+                        });
+                    }
+                    Entry::Occupied(mut entry) => {
+                        let group = entry.get_mut();
+                        if let Some(index) = group.pending.take() {
+                            if let Some(tokens) =
+                                parsed.line_tokens(&groups[index].canonical, language)
+                            {
+                                group.verified.insert(tokens, index);
+                            }
+                        }
+                        if let Some(tokens) = parsed.line_tokens(&candidate, language) {
+                            let index = *group.verified.entry(tokens).or_insert(next);
+                            existing = (index != next).then_some(index);
+                        }
+                    }
+                }
             }
+            exact.insert(candidate.text.clone(), existing.unwrap_or(next));
         }
 
-        let mut best: Option<(usize, f64)> = None;
-        for group_index in nearby {
-            let similarity = similarity(&candidate, &groups[group_index].canonical);
-            if similarity < JACCARD_THRESHOLD {
-                continue;
-            }
-            if best.is_none_or(|(best_index, best_similarity)| {
-                similarity > best_similarity
-                    || (similarity == best_similarity && group_index < best_index)
-            }) {
-                best = Some((group_index, similarity));
-            }
-        }
-
-        if let Some((group_index, _)) = best {
+        if let Some(group_index) = existing {
             groups[group_index].similar.push(SimilarLocation {
                 path: candidate.path,
                 line: candidate.line_num,
             });
         } else {
-            let group_index = groups.len();
-            for key in keys {
-                index.entry(key).or_default().push(group_index);
-            }
             groups.push(CollapsedGroup {
                 canonical: candidate,
                 similar: Vec::new(),
@@ -202,33 +368,6 @@ pub fn dedup_hits(hits: Vec<SearchHit>) -> Vec<SearchHit> {
         .collect();
     out.extend(passthrough);
     out
-}
-
-fn index_keys(candidate: &Candidate) -> Vec<String> {
-    if candidate.tokens.is_empty() {
-        vec![format!("\0{}", candidate.text.trim())]
-    } else {
-        candidate.tokens.iter().cloned().collect()
-    }
-}
-
-fn similarity(candidate: &Candidate, canonical: &Candidate) -> f64 {
-    if candidate.tokens.is_empty() || canonical.tokens.is_empty() {
-        if candidate.tokens.is_empty()
-            && canonical.tokens.is_empty()
-            && candidate.text.trim() == canonical.text.trim()
-        {
-            return 1.0;
-        }
-        return 0.0;
-    }
-    let intersection = candidate.tokens.intersection(&canonical.tokens).count() as f64;
-    let union = candidate.tokens.union(&canonical.tokens).count() as f64;
-    if union == 0.0 {
-        0.0
-    } else {
-        intersection / union
-    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -398,10 +537,10 @@ mod tests {
     }
 
     #[test]
-    fn collapses_near_duplicate_snippets_into_one_canonical() {
+    fn collapses_exact_snippets_into_one_canonical() {
         let hits = vec![
             line("src/a.rs", 10, "let user = make_user(1);"),
-            line("tests/b.rs", 4, "let user = make_user(2);"),
+            line("tests/b.rs", 4, "let user = make_user(1);"),
             line("src/c.rs", 8, "let total = compute_total(items);"),
         ];
         let deduped = dedup_hits(hits);

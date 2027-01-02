@@ -1,6 +1,6 @@
 mod common;
 
-use common::{json_lines, non_empty_lines, ripseek, stdout, TestDir};
+use common::{json_lines, non_empty_lines, ripseek, stderr, stdout, TestDir};
 use std::collections::HashSet;
 
 #[test]
@@ -703,7 +703,7 @@ fn shape_attaches_symbols_groups_noisy_paths_and_keeps_default_output_unchanged(
 fn dedup_collapses_near_duplicates_down_ranks_noise_and_is_deterministic() {
     let dir = TestDir::new();
     dir.write("src/a.rs", "let user = make_user(1);\n");
-    dir.write("src/b.rs", "let user = make_user(2);\n");
+    dir.write("src/b.rs", "let user = make_user(1);\n");
     dir.write("src/c.rs", "let total = compute_total(items, settings);\n");
     dir.write(
         "src/noise.rs",
@@ -713,7 +713,7 @@ fn dedup_collapses_near_duplicates_down_ranks_noise_and_is_deterministic() {
         "generated/client.rs",
         "let response = fetch_client_payload(request);\n",
     );
-    dir.write("generated/wrapper.rs", "let user = make_user(3);\n");
+    dir.write("generated/wrapper.rs", "let user = make_user(1);\n");
 
     let plain = ripseek(dir.path(), &["-a", "--sort", ".", "."]);
     assert!(plain.status.success());
@@ -724,9 +724,7 @@ fn dedup_collapses_near_duplicates_down_ranks_noise_and_is_deterministic() {
     let dedup = ripseek(dir.path(), &["-a", "--dedup", "--sort", ".", "."]);
     assert!(dedup.status.success());
     let out = stdout(&dedup).replace('\\', "/");
-    assert!(out.contains("let user = make_user(1);"), "{out}");
-    assert!(!out.contains("make_user(2)"), "{out}");
-    assert!(!out.contains("make_user(3)"), "{out}");
+    assert_eq!(out.matches("let user = make_user(1);").count(), 1, "{out}");
     assert!(out.contains("+ 2 similar:"), "{out}");
     assert!(
         out.matches("(low-signal: repetitive or generated snippet)")
@@ -843,6 +841,53 @@ fn dedup_collapses_near_duplicates_down_ranks_noise_and_is_deterministic() {
 }
 
 #[test]
+fn dedup_keeps_distinct_operators_literals_and_ambiguous_whitespace() {
+    let dir = TestDir::new();
+    let source = r##"fn run() {
+    let timeout = request_timeout + 100;
+    let timeout=request_timeout+100;
+    let timeout = request_timeout - 100;
+    let timeout = request_timeout + 500;
+    let timeout = remaining < 100 && enabled;
+    let timeout = remaining <= 100 && enabled;
+    let timeout = remaining < 100 || enabled;
+    let timeout = remaining < 100 && false;
+    let timeout = "enabled  by default";
+    let timeout = "enabled by default";
+    let timeout = r#"
+        timeout + threshold
+    "#;
+    let fallback = r#"
+        timeout+threshold
+    "#;
+    let timeout = stringify!(
+        timeout + limit
+    );
+    let fallback = stringify!(
+        timeout+limit
+    );
+}
+"##;
+    dir.write("src/thresholds.rs", source);
+    let args = ["--json", "-F", "--dedup", "--sort", "timeout", "."];
+    let output = ripseek(dir.path(), &args);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let records = json_lines(&output);
+    let content: Vec<_> = records
+        .iter()
+        .map(|record| record["text"].as_str().unwrap())
+        .collect();
+    let expected: Vec<_> = source
+        .lines()
+        .filter(|line| line.contains("timeout") && !line.contains("timeout=request_timeout"))
+        .collect();
+    assert_eq!(content, expected, "{records:?}");
+    assert_eq!(records[0]["similar_count"], 1, "{records:?}");
+    assert_eq!(records[0]["similar"][0]["line"], 3, "{records:?}");
+    assert_eq!(stdout(&ripseek(dir.path(), &args)), stdout(&output));
+}
+
+#[test]
 fn shape_and_dedup_compose_on_the_same_hits() {
     let dir = TestDir::new();
     dir.write(
@@ -851,7 +896,7 @@ fn shape_and_dedup_compose_on_the_same_hits() {
     );
     dir.write(
         "tests/main_test.rs",
-        "fn check() {\n    let token = make_token(2);\n    let total = 2;\n    total\n}\n",
+        "fn check() {\n    let token=make_token ( 1 );\n    let total = 2;\n    total\n}\n",
     );
 
     let output = ripseek(

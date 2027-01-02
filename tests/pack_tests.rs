@@ -190,6 +190,47 @@ fn indexed_pack_recovers_body_evidence_and_keeps_it_current() {
 }
 
 #[test]
+fn pack_keeps_distinct_operators_and_literals_in_nearby_bodies() {
+    let dir = TestDir::new();
+    dir.write(
+        "src/timeout.rs",
+        r#"pub fn timeout_increase(request_timeout: i32) -> i32 {
+    request_timeout + 100
+}
+
+pub fn timeout_decrease(request_timeout: i32) -> i32 {
+    request_timeout - 100
+}
+
+pub fn timeout_extend(request_timeout: i32) -> i32 {
+    request_timeout + 500
+}
+"#,
+    );
+    for indexed in [false, true] {
+        if indexed {
+            build_index(&dir, "");
+        }
+        let output = run_pack(&dir, "", "timeout", 4000, true);
+        assert!(output.status.success(), "{}", stderr(&output));
+        let record = assert_single_json(&output);
+        for (name, expression) in [
+            ("timeout_increase", "request_timeout + 100"),
+            ("timeout_decrease", "request_timeout - 100"),
+            ("timeout_extend", "request_timeout + 500"),
+        ] {
+            let candidate =
+                snippet(&record, name).unwrap_or_else(|| panic!("missing {name}: {record}"));
+            assert_eq!(candidate["mode"], "full", "{candidate}");
+            assert!(
+                candidate["body"].as_str().unwrap().contains(expression),
+                "{candidate}"
+            );
+        }
+    }
+}
+
+#[test]
 fn pack_query_keeps_hot_target_full_and_callers_as_signatures() {
     let dir = TestDir::new();
     write_pack_project(&dir, "");

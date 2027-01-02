@@ -56,6 +56,8 @@ The server advertises 13 typed tools. `err`, `setup`, `test`, `lang`, and `updat
 | `report` | `command`, `error`, `notes`, `timings`, `json` | read-only |
 | `undo` | `list`, `id`, `dry_run`, `force` | destructive |
 
+To list definition lines with `search`, pass `{"outline": true}`. An optional string `pattern` narrows the outline. Ordinary searches require a nonempty string pattern.
+
 `read_only_hint`, `destructive_hint`, `idempotent_hint`, and `open_world_hint = false` are set per tool as shown above.
 
 ## Warm lazy index cache & invalidation
