@@ -213,6 +213,30 @@ fn implicit_delta_is_per_connection_and_named_sessions_are_shared() {
 }
 
 #[test]
+fn named_mcp_session_remains_usable_after_zero_line_read() {
+    let dir = TestDir::new();
+    dir.write("lines.txt", "alpha\nbeta\n");
+    let mut client = McpClient::spawn_default(dir.path());
+    client.handshake();
+
+    let empty = client.call_tool(
+        "read",
+        json!({"targets": ["lines.txt"], "limit": 0, "session": "empty-range"}),
+    );
+    let output = assert_tool_ok(&empty, "zero-line read");
+    assert!(output.contains("-- lines 0 of 2 --"), "{output}");
+
+    let args = json!({"targets": ["lines.txt:1"], "session": "empty-range"});
+    let first = client.call_tool("read", args.clone());
+    let output = assert_tool_ok(&first, "first nonempty read");
+    assert!(output.contains("1 | alpha"), "{output}");
+    let repeat = client.call_tool("read", args);
+    let output = assert_tool_ok(&repeat, "repeated nonempty read");
+    assert!(output.contains("unchanged @"), "{output}");
+    client.close();
+}
+
+#[test]
 fn initialize_exposes_instructions_and_exact_tool_schemas() {
     let dir = TestDir::new();
     dir.write("src/lib.rs", "pub fn demo() {}\n");

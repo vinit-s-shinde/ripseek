@@ -176,15 +176,19 @@ fn parse_session(text: &str) -> Result<SessionState, String> {
                 let end = pair[1].as_u64().ok_or_else(|| {
                     format!("session entry '{key}': range end must be an integer")
                 })?;
+                let start = usize::try_from(start)
+                    .map_err(|_| format!("session entry '{key}': range start is too large"))?;
+                let end = usize::try_from(end)
+                    .map_err(|_| format!("session entry '{key}': range end is too large"))?;
+                // Older versions could record a zero-line window as [start, start - 1].
+                if start.checked_sub(1) == Some(end) {
+                    continue;
+                }
                 if start == 0 || end == 0 || start > end {
                     return Err(format!(
                         "session entry '{key}': invalid range [{start},{end}]"
                     ));
                 }
-                let start = usize::try_from(start)
-                    .map_err(|_| format!("session entry '{key}': range start is too large"))?;
-                let end = usize::try_from(end)
-                    .map_err(|_| format!("session entry '{key}': range end is too large"))?;
                 ranges.push((start, end));
             }
         }
@@ -285,8 +289,8 @@ pub(crate) fn write_atomic(target: &Path, bytes: &[u8]) -> Result<(), String> {
     ))
 }
 
-/// Return true when the session already contains this file hash and requested
-/// range coverage; otherwise record the pending full read and return false.
+/// Return true if this revision already covers the selected lines. Otherwise
+/// record the nonempty selection and return false. `None` means a full-file read.
 pub fn classify_and_record(
     state: &mut SessionState,
     key: &str,
