@@ -65,6 +65,7 @@ fn indexed_pack_borrows_import_sets_and_loads_each_candidate_file_once() {
         "use crate::external::auth;\nfn bison() { let limit = 8; }\n",
     )
     .unwrap();
+    fs::write(root.path().join("unrelated.rs"), "fn rotate_log() {}\n").unwrap();
 
     build::build_index(root.path(), false).unwrap();
     let index = store::load_index(&store::index_path(root.path())).unwrap();
