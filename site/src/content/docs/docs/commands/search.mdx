@@ -212,7 +212,7 @@ Smart-case is the default for regex and fixed-string searches:
 ## `--shape` and `--dedup` deep dive
 
 - `--shape` attaches enclosing symbol details (`[in <kind> <name>]`) and groups noisy test/mock/generated matches under `== test/generated matches ==`. In JSONL, `match` records gain `group` (`"production"` or `"test_or_generated"`), optional `symbol` (`{kind, name?, signature, start_line, end_line}`), and optional `low_signal: true`.
-- `--dedup` collapses near-duplicate matches into one canonical hit plus `similar_count`/`similar` locations. In JSONL, `match` records gain `similar_count` and `similar` (`[{path, line}]`).
+- `--dedup` groups exact copies and verified formatting variants into one canonical hit plus their locations. Matches with different operators, literals, or identifiers remain visible. In JSONL, `match` records gain `similar_count` and `similar` (`[{path, line}]`).
 - Both suppress `-C` context lines and conflict with `-f`, `-l`, `-c`, and `--files-without-match`. They require content mode.
 
 ## `--max-tokens` budget formula

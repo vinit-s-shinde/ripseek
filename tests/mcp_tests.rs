@@ -305,10 +305,17 @@ fn initialize_exposes_instructions_and_exact_tool_schemas() {
         assert!(annotations["title"].is_string(), "{name}: {annotations}");
     }
 
-    assert!(by_name["search"]["inputSchema"]["required"]
+    let search_schema = &by_name["search"]["inputSchema"];
+    assert_eq!(search_schema["properties"]["pattern"]["type"], "string");
+    assert!(search_schema["properties"]["pattern"]
+        .get("default")
+        .is_none());
+    assert!(!search_schema["required"]
         .as_array()
-        .expect("required array")
-        .contains(&json!("pattern")));
+        .is_some_and(|required| required.contains(&json!("pattern"))));
+    assert_eq!(search_schema["if"]["required"], json!(["outline"]));
+    assert_eq!(search_schema["if"]["properties"]["outline"]["const"], true);
+    assert_eq!(search_schema["else"]["required"], json!(["pattern"]));
     assert!(by_name["read"]["inputSchema"]["required"]
         .as_array()
         .expect("required array")
@@ -522,10 +529,13 @@ fn protocol_errors_are_separate_from_tool_errors() {
     let bad_params = client.call_tool_raw("search", json!({}));
     assert!(
         bad_params.get("error").is_none(),
-        "parameter deserialization failure should be a tool error: {bad_params}"
+        "missing search pattern should be a tool error: {bad_params}"
     );
     let text = assert_tool_error(&bad_params["result"], "missing pattern");
-    assert!(text.contains("failed to deserialize parameters"), "{text}");
+    assert!(
+        text.contains("pattern is required unless outline is true"),
+        "{text}"
+    );
 
     let bad_options = client.call_tool_raw(
         "search",
@@ -950,6 +960,53 @@ fn new_grammars_are_available_through_mcp_before_and_after_indexing() {
 
 fn recovery(result: &Value) -> &Value {
     &result["_meta"]["ripseek/recovery"]
+}
+
+#[test]
+fn search_outline_accepts_omitted_pattern_and_keeps_pattern_validation() {
+    let dir = TestDir::new();
+    dir.write(
+        "src/demo.rs",
+        "pub fn demo() {\n    let value = 1;\n}\nstruct Config {}\n",
+    );
+    let mut client = McpClient::spawn_default(dir.path());
+    client.handshake();
+
+    let omitted = client.call_tool("search", json!({"outline": true}));
+    let outline = assert_tool_ok(&omitted, "outline without pattern");
+    assert!(outline.contains("pub fn demo()"), "{outline}");
+    assert!(outline.contains("struct Config"), "{outline}");
+    assert!(!outline.contains("let value"), "{outline}");
+
+    let empty = client.call_tool("search", json!({"outline": true, "pattern": ""}));
+    assert_eq!(
+        assert_tool_ok(&empty, "outline with empty pattern"),
+        outline
+    );
+
+    let filtered = client.call_tool("search", json!({"outline": true, "pattern": "demo"}));
+    let filtered = assert_tool_ok(&filtered, "outline with a filter");
+    assert!(filtered.contains("pub fn demo()"), "{filtered}");
+    assert!(!filtered.contains("struct Config"), "{filtered}");
+
+    let empty = client.call_tool("search", json!({"pattern": ""}));
+    let error = assert_tool_error(&empty, "empty ordinary search pattern");
+    assert!(error.contains("pattern must not be empty"), "{error}");
+    assert_eq!(recovery(&empty)["category"], "invalid_argument");
+    assert_eq!(recovery(&empty)["parameter"], "pattern");
+
+    for pattern in [json!(null), json!(42)] {
+        let invalid = client.call_tool("search", json!({"outline": true, "pattern": pattern}));
+        let error = assert_tool_error(&invalid, "wrong outline pattern type");
+        assert!(error.contains("expected a string"), "{error}");
+        assert_eq!(recovery(&invalid)["category"], "invalid_argument");
+        assert_eq!(recovery(&invalid)["parameter"], "pattern");
+        assert_eq!(
+            recovery(&invalid)["suggestions"],
+            json!(["Supply a JSON value of type `string` for `pattern`."])
+        );
+    }
+    assert!(client.close().is_empty());
 }
 
 #[test]

@@ -627,7 +627,7 @@ fn search_impl(
             .collect::<Result<Vec<_>, _>>()?
     };
     let request = SearchRequest {
-        pattern: params.pattern,
+        pattern: params.pattern.unwrap_or_default(),
         roots,
         ext: params.ext,
         types: params.types,

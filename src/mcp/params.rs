@@ -4,10 +4,10 @@
 //! become JSON Schema descriptions, so MCP clients see the same option names
 //! and validation rules as the CLI.
 
-use crate::recovery::Failure;
+use crate::recovery::{Failure, Recovery};
 use crate::search::searcher::SearchMode;
 use schemars::JsonSchema;
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 
 /// Default `map.max_lines`.
 pub const DEFAULT_MAP_MAX_LINES: usize = 300;
@@ -77,9 +77,15 @@ impl From<SearchModeParam> for SearchMode {
 
 /// Parameters for the `search` tool.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[schemars(extend(
+    "if" = { "required": ["outline"], "properties": { "outline": { "const": true } } },
+    "else" = { "required": ["pattern"] }
+))]
 pub struct SearchParams {
-    /// Regex or literal pattern to search for. May be empty only with `outline` enabled.
-    pub pattern: String,
+    /// Regex or literal pattern to search for. Omit it or use an empty string when `outline` is true.
+    #[serde(default, deserialize_with = "deserialize_search_pattern")]
+    #[schemars(with = "String", skip_serializing_if = "Option::is_none")]
+    pub pattern: Option<String>,
     /// Files or directories to search, relative to the workspace root (default: workspace root).
     #[serde(default)]
     pub paths: Vec<String>,
@@ -102,7 +108,7 @@ pub struct SearchParams {
     pub explain_no_match: bool,
     /// Estimated output token budget; output stops cleanly when reached.
     pub max_tokens: Option<usize>,
-    /// Show only common symbol definitions (a quick codebase outline).
+    /// Show only common symbol definitions. Omit `pattern` to list all matching definitions.
     #[serde(default)]
     pub outline: bool,
     /// Maximum number of results (defaults to 100 in agent mode).
@@ -155,6 +161,12 @@ fn default_true() -> bool {
     true
 }
 
+fn deserialize_search_pattern<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    String::deserialize(deserializer).map(Some)
+}
+
 impl SearchParams {
     /// Validate option combinations before invoking the search engine.
     pub fn validate(&self) -> Result<(), String> {
@@ -162,12 +174,24 @@ impl SearchParams {
     }
 
     pub(crate) fn validate_recovery(&self) -> Result<(), Failure> {
-        if self.pattern.trim().is_empty() && !self.outline {
-            return Err(Failure::invalid(
-                "pattern",
-                "pattern must not be empty unless outline is true",
-                "Provide a non-empty pattern.",
-            ));
+        if !self.outline {
+            let pattern = self.pattern.as_deref().ok_or_else(|| {
+                Failure::with(
+                    "pattern is required unless outline is true",
+                    Recovery::new(
+                        "missing_argument",
+                        "pattern",
+                        "Supply the required `pattern` argument.",
+                    ),
+                )
+            })?;
+            if pattern.trim().is_empty() {
+                return Err(Failure::invalid(
+                    "pattern",
+                    "pattern must not be empty unless outline is true",
+                    "Provide a non-empty pattern.",
+                ));
+            }
         }
         if self.ignore_case && self.case_sensitive {
             return Err(Failure::invalid(
