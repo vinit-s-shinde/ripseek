@@ -107,6 +107,89 @@ fn has_path_containing(record: &Value, needle: &str) -> bool {
 }
 
 #[test]
+fn indexed_pack_recovers_body_evidence_and_keeps_it_current() {
+    let dir = TestDir::new();
+    dir.write(
+        "src/request.rs",
+        r#"fn process_request() -> usize {
+    let cause = "connection_pool_exhausted";
+    cause.len()
+}
+"#,
+    );
+    dir.write(
+        "src/entry.rs",
+        "fn forward_request() -> usize { process_request() }\n",
+    );
+    dir.write(
+        "src/jobs.rs",
+        "fn run_scheduler() -> bool {\n    let reconcileLedger = true;\n    reconcileLedger\n}\n",
+    );
+    dir.write("src/api.rs", "fn scheduler_status() -> i32 { 42 }\n");
+
+    let pack = |query| {
+        let output = run_pack(&dir, "", query, 4000, true);
+        assert!(output.status.success(), "{query}: {}", stderr(&output));
+        assert_single_json(&output)
+    };
+    let queries = [
+        (
+            "connection_pool_exhausted",
+            "process_request",
+            "connection_pool_exhausted",
+        ),
+        ("reconcileLedger", "run_scheduler", "reconcileLedger"),
+        ("reconcil", "run_scheduler", "reconcileLedger"),
+        ("oncile", "run_scheduler", "reconcileLedger"),
+        ("scheduler ledger", "run_scheduler", "reconcileLedger"),
+    ];
+    let assert_evidence = |record: &Value, name, expected| {
+        let found = snippet(record, name).unwrap_or_else(|| panic!("missing {name}: {record}"));
+        assert_eq!(found["mode"], "full", "{found}");
+        assert!(
+            found["body"].as_str().unwrap().contains(expected),
+            "{found}"
+        );
+    };
+    for (query, name, expected) in queries {
+        assert_evidence(&pack(query), name, expected);
+    }
+
+    build_index(&dir, "");
+    for (query, name, expected) in queries {
+        let record = pack(query);
+        assert_evidence(&record, name, expected);
+        assert!(snippet(&record, name).unwrap()["qualified"].is_string());
+        assert_eq!(pack(query), record, "{query}");
+    }
+    let literal = pack("connection_pool_exhausted");
+    let caller = snippet(&literal, "forward_request").expect("caller discovered from body seed");
+    assert_eq!(caller["mode"], "signature", "{caller}");
+    assert!(caller["evidence"].is_object(), "{caller}");
+    assert!(snippet(&pack("scheduler ledger"), "scheduler_status").is_some());
+
+    dir.write(
+        "src/request.rs",
+        r#"fn process_request() -> usize {
+    let cause = "upstream_connection_refused";
+    cause.len()
+}
+"#,
+    );
+    for rebuild in [false, true] {
+        if rebuild {
+            build_index(&dir, "");
+        }
+        assert_evidence(
+            &pack("upstream_connection_refused"),
+            "process_request",
+            "upstream_connection_refused",
+        );
+        assert!(snippets(&pack("exhausted")).is_empty());
+    }
+}
+
+#[test]
 fn pack_query_keeps_hot_target_full_and_callers_as_signatures() {
     let dir = TestDir::new();
     write_pack_project(&dir, "");

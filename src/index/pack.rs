@@ -45,6 +45,7 @@ const DUPLICATE_PENALTY: f64 = -1000.0;
 const PAIR_GRAPH_BONUS: f64 = 0.18;
 const PAIR_TYPE_BONUS: f64 = 0.35;
 const RELEVANCE_WEIGHT: f64 = 2.0;
+const BODY_LEXICAL_WEIGHT: f64 = 0.3;
 const MOVE_EPSILON: f64 = 1e-12;
 
 const QUERY_STOPWORDS: &[&str] = &[
@@ -399,49 +400,128 @@ fn best_match(query: &str, tokens: &BTreeSet<String>) -> f64 {
         .fold(0.0, f64::max)
 }
 
-fn lexical_raw(
-    query_tokens: &[String],
-    name_tokens: &BTreeSet<String>,
-    signature_tokens: &BTreeSet<String>,
-    path_tokens: &BTreeSet<String>,
-    import_tokens: &BTreeSet<String>,
-) -> f64 {
-    #[cfg(test)]
-    perf_tests::record_import_lookup(import_tokens);
-    if query_tokens.is_empty() {
-        return 0.0;
-    }
-    let mut sum = 0.0;
-    for query in query_tokens {
-        let mut best = best_match(query, name_tokens);
-        best = best.max(best_match(query, signature_tokens) * 0.55);
-        best = best.max(best_match(query, path_tokens) * 0.4);
-        best = best.max(best_match(query, import_tokens) * 0.2);
-        sum += best;
-    }
-    sum / query_tokens.len() as f64
+struct LexicalScore {
+    metadata: f64,
+    with_body: f64,
+    metadata_covers_query: bool,
 }
 
-fn lexical_raw_with_body(
+fn lexical_score(
     query_tokens: &[String],
     name_tokens: &BTreeSet<String>,
     signature_tokens: &BTreeSet<String>,
     path_tokens: &BTreeSet<String>,
-    body_tokens: &BTreeSet<String>,
-) -> f64 {
-    if query_tokens.is_empty() {
-        return 0.0;
+    import_tokens: Option<&BTreeSet<String>>,
+    body_tokens: Option<&BTreeSet<String>>,
+) -> LexicalScore {
+    #[cfg(test)]
+    if let Some(tokens) = import_tokens {
+        perf_tests::record_import_lookup(tokens);
     }
-    query_tokens
-        .iter()
-        .map(|query| {
-            best_match(query, name_tokens)
-                .max(best_match(query, signature_tokens) * 0.55)
-                .max(best_match(query, path_tokens) * 0.4)
-                .max(best_match(query, body_tokens) * 0.3)
-        })
-        .sum::<f64>()
-        / query_tokens.len() as f64
+    let mut metadata = 0.0;
+    let mut with_body = 0.0;
+    let mut metadata_covers_query = !query_tokens.is_empty();
+    for query in query_tokens {
+        let best_metadata = best_match(query, name_tokens)
+            .max(best_match(query, signature_tokens) * 0.55)
+            .max(best_match(query, path_tokens) * 0.4)
+            .max(import_tokens.map_or(0.0, |tokens| best_match(query, tokens) * 0.2));
+        let body = body_tokens.map_or(0.0, |tokens| {
+            best_match(query, tokens) * BODY_LEXICAL_WEIGHT
+        });
+        metadata += best_metadata;
+        with_body += best_metadata.max(body);
+        metadata_covers_query &= best_metadata >= BODY_LEXICAL_WEIGHT;
+    }
+    let terms = query_tokens.len().max(1) as f64;
+    LexicalScore {
+        metadata: metadata / terms,
+        with_body: with_body / terms,
+        metadata_covers_query,
+    }
+}
+
+fn sort_lexical_hits(hits: &mut [(u32, f64)]) {
+    hits.sort_unstable_by(|left, right| {
+        right
+            .1
+            .total_cmp(&left.1)
+            .then_with(|| left.0.cmp(&right.0))
+    });
+}
+
+/// Score bodies using archived spans without reparsing. Retain one file and a bounded
+/// shortlist at a time. A changed file invalidates the probe's snapshot.
+fn indexed_body_hits(
+    index: &ArchivedIndex,
+    root: &Path,
+    query_tokens: &[String],
+    path_tokens: &[BTreeSet<String>],
+    import_tokens: &[BTreeSet<String>],
+) -> Result<Option<HashMap<u32, f64>>, String> {
+    let mut hits = Vec::with_capacity(MAX_LEXICAL_CANDIDATES * 2);
+    for symbols in index
+        .symbols
+        .as_slice()
+        .chunk_by(|a, b| a.file_id == b.file_id)
+    {
+        crate::work::checkpoint()?;
+        let file_id = symbols[0].file_id.to_native() as usize;
+        let file = &index.files[file_id];
+        let path = file.path.as_str();
+        if shape::is_generated_path(Path::new(path)) {
+            continue;
+        }
+        #[cfg(test)]
+        perf_tests::record_source_read(path);
+        let Some(read) = build::read_text_candidate(&root.join(path)) else {
+            return Ok(None);
+        };
+        if read.hash != file.hash.as_str() {
+            return Ok(None);
+        }
+        let source = read.source;
+        let may_match = {
+            let file_tokens = dedup::tokenize(&source);
+            query_tokens
+                .iter()
+                .any(|query| best_match(query, &file_tokens) > 0.0)
+        };
+        if !may_match {
+            continue;
+        }
+        let line_starts: Vec<_> = std::iter::once(0)
+            .chain(memchr::memchr_iter(b'\n', source.as_bytes()).map(|offset| offset + 1))
+            .collect();
+        for symbol in symbols {
+            crate::work::checkpoint()?;
+            let start = (symbol.start_line.to_native() as usize).saturating_sub(1);
+            let end = symbol.end_line.to_native() as usize;
+            let Some(&start_offset) = line_starts.get(start) else {
+                return Ok(None);
+            };
+            let end_offset = line_starts.get(end).copied().unwrap_or(source.len());
+            let body_tokens = dedup::tokenize(&source[start_offset..end_offset]);
+            let score = lexical_score(
+                query_tokens,
+                &dedup::tokenize(symbol.name.as_str()),
+                &dedup::tokenize(symbol.signature.as_str()),
+                &path_tokens[file_id],
+                Some(&import_tokens[file_id]),
+                Some(&body_tokens),
+            );
+            if score.with_body > score.metadata {
+                hits.push((symbol.id.to_native(), score.with_body));
+                if hits.len() == MAX_LEXICAL_CANDIDATES * 2 {
+                    sort_lexical_hits(&mut hits);
+                    hits.truncate(MAX_LEXICAL_CANDIDATES);
+                }
+            }
+        }
+    }
+    sort_lexical_hits(&mut hits);
+    hits.truncate(MAX_LEXICAL_CANDIDATES);
+    Ok(Some(hits.into_iter().collect()))
 }
 
 fn density_score(content: &str, tokens: &BTreeSet<String>, noisy: bool) -> (f64, bool) {
@@ -739,27 +819,47 @@ pub(crate) fn pack_output(
 
     #[cfg(test)]
     perf_tests::record_import_sets(&import_tokens);
+    let is_generated_symbol = |id: u32| {
+        let symbol = &index.symbols[id as usize];
+        let file = &files[symbol.file_id.to_native() as usize];
+        shape::is_generated_path(Path::new(file.path.as_str()))
+    };
+    let mut metadata_covers_query = false;
     let mut lexical_hits: Vec<(u32, f64)> = Vec::new();
-    for (idx, symbol) in index.symbols.as_slice().iter().enumerate() {
+    for symbol in index.symbols.as_slice() {
         crate::work::checkpoint()?;
+        let id = symbol.id.to_native();
         let file_id = symbol.file_id.to_native() as usize;
-        let Some(path_tokens) = path_tokens.get(file_id) else {
-            continue;
-        };
-        let import_tokens = &import_tokens[file_id];
         let name_tokens = dedup::tokenize(symbol.name.as_str());
         let signature_tokens = dedup::tokenize(symbol.signature.as_str());
-        let raw = lexical_raw(
+        let score = lexical_score(
             query_tokens,
             &name_tokens,
             &signature_tokens,
-            path_tokens,
-            import_tokens,
+            &path_tokens[file_id],
+            Some(&import_tokens[file_id]),
+            None,
         );
-        if raw > 0.0 {
-            lexical_hits.push((u32::try_from(idx).unwrap_or(u32::MAX), raw));
+        if score.metadata > 0.0 {
+            lexical_hits.push((id, score.metadata));
         }
+        metadata_covers_query =
+            metadata_covers_query || (score.metadata_covers_query && !is_generated_symbol(id));
     }
+    // Skip the body probe when one non-generated declaration already has
+    // metadata evidence as strong as an exact body match for every term.
+    let body_hits = if metadata_covers_query {
+        HashMap::new()
+    } else {
+        let Some(hits) =
+            indexed_body_hits(index, root, query_tokens, &path_tokens, &import_tokens)?
+        else {
+            return fallback_pack_output(root, query, query_tokens, max_tokens, json_output);
+        };
+        lexical_hits.retain(|(id, _)| !hits.contains_key(id));
+        lexical_hits.extend(hits.iter().map(|(&id, &score)| (id, score)));
+        hits
+    };
     let max_lexical = lexical_hits
         .iter()
         .map(|(_, score)| *score)
@@ -769,21 +869,8 @@ pub(crate) fn pack_output(
             *score /= max_lexical;
         }
     }
-    lexical_hits.sort_by(|left, right| {
-        right
-            .1
-            .total_cmp(&left.1)
-            .then_with(|| left.0.cmp(&right.0))
-    });
+    sort_lexical_hits(&mut lexical_hits);
     let lexical_scores: HashMap<u32, f64> = lexical_hits.iter().copied().collect();
-    let is_generated_symbol = |id: u32| -> bool {
-        index
-            .symbols
-            .as_slice()
-            .get(id as usize)
-            .and_then(|symbol| files.get(symbol.file_id.to_native() as usize))
-            .is_some_and(|file| shape::is_generated_path(Path::new(file.path.as_str())))
-    };
     let seeds: Vec<u32> = lexical_hits
         .iter()
         .filter(|(id, _)| !is_generated_symbol(*id))
@@ -833,9 +920,7 @@ pub(crate) fn pack_output(
     for &(id, _) in lexical_hits.iter().take(MAX_LEXICAL_CANDIDATES) {
         let role = roles.entry(id).or_default();
         role.lexical = true;
-        if hot_ids.contains(&id) {
-            role.force_full = true;
-        }
+        role.force_full = hot_ids.contains(&id) || body_hits.contains_key(&id);
     }
     let mut caller_queue: VecDeque<(u32, usize)> = VecDeque::new();
     let mut callee_queue: VecDeque<(u32, usize)> = VecDeque::new();
@@ -1390,13 +1475,15 @@ fn scan_fallback_candidates(
                 content
             };
             let body_tokens = dedup::tokenize(&content);
-            let raw = lexical_raw_with_body(
+            let raw = lexical_score(
                 query_tokens,
                 &dedup::tokenize(name),
                 &dedup::tokenize(&signature),
                 &path_tokens,
-                &body_tokens,
-            );
+                None,
+                Some(&body_tokens),
+            )
+            .with_body;
             if raw <= 0.0 {
                 continue;
             }
